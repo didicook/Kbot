@@ -171,6 +171,8 @@ export function Composer({
         <textarea
           ref={box}
           rows={1}
+          spellCheck={false}
+          autoCorrect="off"
           value={text}
           role="combobox"
           aria-expanded={open}
