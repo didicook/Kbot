@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ClearIcon, EditIcon, MicIcon, SendIcon, SmallPlusIcon, StopIcon, TrashIcon } from "./Icons";
+import { ClearIcon, EditIcon, SendIcon, SmallPlusIcon, StopIcon, TrashIcon } from "./Icons";
 
 export type CommandName = "setup" | "clear-history" | "delete";
 
@@ -220,13 +220,13 @@ export function Composer({
             <StopIcon />
           </button>
         ) : (
-          // Voice input is not wired yet; once there is text the button sends
           <button
-            type={canSend ? "submit" : "button"}
-            aria-label={canSend ? "Send" : "Voice input"}
-            className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ink-strong"
+            type="submit"
+            aria-label="Send"
+            disabled={!canSend}
+            className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ink-strong disabled:opacity-30"
           >
-            {canSend ? <SendIcon /> : <MicIcon />}
+            <SendIcon />
           </button>
         )}
       </form>
