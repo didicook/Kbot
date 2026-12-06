@@ -7,13 +7,16 @@ import type { Bot, Tag, Team } from "../lib/types";
 import { BotAvatar } from "./avatars/BotAvatar";
 import { ClearHistoryDialog, ConfirmDialog, DeleteBotDialog } from "./ConfirmDialog";
 import { EditBotDialog } from "./EditBotDialog";
+import { ImportDialog } from "./ImportDialog";
 import { describeSchedule } from "./fields";
 import {
   ChevronDownIcon,
   ClearIcon,
   ClockIcon,
   EditIcon,
+  ExportIcon,
   GearIcon,
+  ImportIcon,
   PlusIcon,
   SearchIcon,
   SpinnerIcon,
@@ -80,6 +83,13 @@ export function Sidebar({
     return entries.sort((a, b) => b.at - a.at);
   }, [bots, teams, tags, query, filter]);
   const [plusOpen, setPlusOpen] = useState(false);
+  // The file picked with "Import…", shown for confirming.
+  const [importPath, setImportPath] = useState<string>();
+  const pickImport = () =>
+    void backend
+      .pickImportFile()
+      .then((path) => path && setImportPath(path))
+      .catch((e) => console.error(e));
 
   const [width, setWidth] = useSidebarWidth();
 
@@ -114,6 +124,7 @@ export function Sidebar({
               onClose={() => setPlusOpen(false)}
               onNewBot={onNewBot}
               onNewTeam={() => onNewTeam()}
+              onImport={pickImport}
             />
           )}
         </div>
@@ -160,6 +171,9 @@ export function Sidebar({
           ),
         )}
       </nav>
+      {importPath && (
+        <ImportDialog path={importPath} onClose={() => setImportPath(undefined)} onImported={(imported) => onSelect(imported.id)} />
+      )}
     </aside>
   );
 }
@@ -270,8 +284,18 @@ function ResizeHandle({ width, onResize }: { width: number; onResize: (width: nu
   );
 }
 
-/** The + menu: a bot of its own, or a team. */
-function PlusMenu({ onClose, onNewBot, onNewTeam }: { onClose: () => void; onNewBot: () => void; onNewTeam: () => void }) {
+/** The + menu: a bot of its own, a team, or one imported from a file. */
+function PlusMenu({
+  onClose,
+  onNewBot,
+  onNewTeam,
+  onImport,
+}: {
+  onClose: () => void;
+  onNewBot: () => void;
+  onNewTeam: () => void;
+  onImport: () => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const outside = (e: Event) => ref.current?.parentElement?.contains(e.target as Node) || onClose();
@@ -286,6 +310,7 @@ function PlusMenu({ onClose, onNewBot, onNewTeam }: { onClose: () => void; onNew
   const items = [
     { label: "New bot", hint: "One agent with its own chat", icon: <PlusIcon />, onSelect: onNewBot },
     { label: "New team", hint: "An orchestrator + agents working together", icon: <TeamAvatar color="var(--color-ink)" size={18} />, onSelect: onNewTeam },
+    { label: "Import…", hint: "An agent or team from a shared file", icon: <ImportIcon color="var(--color-ink)" />, onSelect: onImport },
   ];
   return (
     <div
@@ -344,6 +369,7 @@ function TeamGroup({
 }) {
   const [menuAt, setMenuAt] = useState<{ x: number; y: number }>();
   const [dialog, setDialog] = useState<"clear" | "disband">();
+  const [error, setError] = useState<string>();
   const busy = running.has(team.id) || !!team.activity;
   const active = selectedId === team.id;
   const collapsed = team.collapsed;
@@ -403,6 +429,7 @@ function TeamGroup({
             )}
           </div>
           {lead && <TagLabels tags={tagsOf(lead.tags, tags)} />}
+          {error && <p className="text-[12px] text-danger">{error}</p>}
         </div>
       </div>
       {!collapsed && (
@@ -448,6 +475,14 @@ function TeamGroup({
             { label: "Open chat", icon: <EditIcon />, onSelect: () => onSelect(team.id) },
             { label: "Team settings", icon: <GearIcon />, onSelect: onSettings },
             { label: collapsed ? "Show members" : "Hide members", icon: <ChevronDownIcon />, onSelect: toggle },
+            {
+              label: "Export team…",
+              icon: <ExportIcon />,
+              onSelect: () => {
+                setError(undefined);
+                backend.exportTeam(team.id).catch((e) => setError(errorText(e)));
+              },
+            },
             { label: "Clear History", icon: <ClearIcon />, disabled: busy, onSelect: () => setDialog("clear") },
             { label: "Disband team", icon: <TrashIcon />, danger: true, disabled: busy, onSelect: () => setDialog("disband") },
           ]}
@@ -569,6 +604,14 @@ function TeamMemberRow({
                 backend.removeTeamMember(team.id, bot.id).catch((e) => setError(errorText(e)));
               },
             },
+            {
+              label: "Export…",
+              icon: <ExportIcon />,
+              onSelect: () => {
+                setError(undefined);
+                backend.exportBot(bot.id).catch((e) => setError(errorText(e)));
+              },
+            },
             { label: "Clear History", icon: <ClearIcon />, onSelect: () => setDialog("clear") },
             { label: "Delete Chat", icon: <TrashIcon />, danger: true, disabled: live, onSelect: () => setDialog("delete") },
           ]}
@@ -675,6 +718,14 @@ function BotRow({
                 })),
                 { label: "New team with this bot…", icon: <PlusIcon />, divided: teams.length > 0, onSelect: onNewTeam },
               ],
+            },
+            {
+              label: "Export…",
+              icon: <ExportIcon />,
+              onSelect: () => {
+                setError(undefined);
+                backend.exportBot(bot.id).catch((e) => setError(errorText(e)));
+              },
             },
             { label: "Clear History", icon: <ClearIcon />, onSelect: () => setDialog("clear") },
             { label: "Delete Chat", icon: <TrashIcon />, danger: true, onSelect: () => setDialog("delete") },

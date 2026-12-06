@@ -6,7 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { mockBackend } from "./mockBackend";
 import type {
   AgentConfig,
@@ -17,6 +17,8 @@ import type {
   CodexModels,
   CodexStatus,
   Control,
+  Imported,
+  ImportPreview,
   Message,
   MessageEvent,
   NewTeam,
@@ -86,6 +88,16 @@ export interface Backend {
   pauseTeam(teamId: string, paused: boolean): Promise<void>;
   editTeamPlan(teamId: string, edits: PlanEdit[]): Promise<void>;
   answerTeamTask(teamId: string, taskId: string, action: TaskAction): Promise<void>;
+  /** "Export…": asks where to save the bot as JSON; false when cancelled. */
+  exportBot(botId: string): Promise<boolean>;
+  /** "Export team…": asks where to save the team, its orchestrator and members as JSON; false when cancelled. */
+  exportTeam(teamId: string): Promise<boolean>;
+  /** "Import…": picks an exported file; null when cancelled. */
+  pickImportFile(): Promise<string | null>;
+  /** What the picked file holds, for the user to confirm. */
+  previewImport(path: string): Promise<ImportPreview>;
+  /** Makes new bots, or a team, from the picked file. */
+  importFile(path: string): Promise<Imported>;
   /** Native folder picker; null when cancelled. */
   pickFolder(): Promise<string | null>;
   onBots(cb: (bots: Bot[]) => void): () => void;
@@ -110,6 +122,17 @@ export const isTauri = "__TAURI_INTERNALS__" in window;
 function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
   const unlisten = listen<T>(event, (e) => cb(e.payload));
   return () => void unlisten.then((off) => off());
+}
+
+const EXPORT_FILTER = { name: "Kbot export", extensions: ["json"] };
+
+/** Asks where to save (suggesting the bot's or team's name), then has `command` write the file there. */
+async function exportTo(command: string, args: Record<string, string>, id: string): Promise<boolean> {
+  const defaultPath = await invoke<string>("export_file_name", { id });
+  const path = await save({ defaultPath, filters: [EXPORT_FILTER] });
+  if (!path) return false;
+  await invoke(command, { ...args, path });
+  return true;
 }
 
 const tauriBackend: Backend = {
@@ -158,6 +181,14 @@ const tauriBackend: Backend = {
   pauseTeam: (teamId, paused) => invoke("pause_team", { teamId, paused }),
   editTeamPlan: (teamId, edits) => invoke("edit_team_plan", { teamId, edits }),
   answerTeamTask: (teamId, taskId, action) => invoke("answer_team_task", { teamId, taskId, action }),
+  exportBot: (botId) => exportTo("export_bot", { botId }, botId),
+  exportTeam: (teamId) => exportTo("export_team", { teamId }, teamId),
+  pickImportFile: async () => {
+    const picked = await open({ multiple: false, filters: [EXPORT_FILTER] });
+    return typeof picked === "string" ? picked : null;
+  },
+  previewImport: (path) => invoke("preview_import", { path }),
+  importFile: (path) => invoke("import_file", { path }),
   pickFolder: async () => {
     const picked = await open({ directory: true, multiple: false });
     return typeof picked === "string" ? picked : null;

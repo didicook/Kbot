@@ -8,11 +8,13 @@ import type { Backend } from "./api";
 import {
   type AgentConfig,
   type AppSettings,
+  type Avatar,
   type Bot,
   type BotImage,
   type ClaudeStatus,
   type CodexModels,
   type CodexStatus,
+  type Flow,
   dateSchedule,
   DEFAULT_APP_SETTINGS,
   DEFAULT_SCHEDULE,
@@ -31,12 +33,14 @@ import {
   type PlanEdit,
   type PlanTask,
   type RunEvent,
+  type SetupState,
   type Tag,
   TAG_COLORS,
   type TaskAction,
   type TaskStatus,
   type Team,
   type TeamActivity,
+  type TeamMode,
 } from "./types";
 
 type Step = "kind" | "description" | "schedule" | "web" | "workspace" | "clarify" | "review" | "edit";
@@ -898,7 +902,195 @@ function runDirect(teamId: string, member: Bot, ask: string) {
 const working = (teamId: string, memberId: string) =>
   live.get(teamId)?.card.tasks.some((t) => t.memberId === memberId && (t.status === "working" || t.status === "review")) ?? false;
 
+
+// Export and import (`share.rs`). A picked file is held in memory under a made-up path.
+type AgentExport = { name: string; avatar: Avatar; setupState: SetupState; config: AgentConfig; tags: { name: string; color: string }[] };
+type TeamExport = {
+  name: string;
+  purpose: string;
+  color: string;
+  mode: TeamMode;
+  flow: Flow;
+  lead: AgentExport;
+  members: { key: string; role: string; agent: AgentExport }[];
+};
+type ExportFile = { format: string; version: number; exportedAt: string } & (
+  | { kind: "agent"; agent: AgentExport }
+  | { kind: "team"; team: TeamExport }
+);
+const pickedFiles = new Map<string, string>();
+
+function agentExport(b: Bot): AgentExport {
+  return {
+    name: b.name,
+    avatar: structuredClone(b.avatar),
+    setupState: b.setupState,
+    config: structuredClone(b.config),
+    tags: b.tags.flatMap((id) => tags.filter((t) => t.id === id).map((t) => ({ name: t.name, color: t.color }))),
+  };
+}
+
+function download(name: string, file: ExportFile) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${name.replace(/[/\\:*?"<>|]/g, "-").trim() || "Kbot export"}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/** `share::parse`. */
+function parseExport(path: string): ExportFile {
+  const text = pickedFiles.get(path);
+  if (text === undefined) throw new Error("Couldn't open the file.");
+  let file: ExportFile;
+  try {
+    file = JSON.parse(text);
+  } catch {
+    throw new Error("This file isn't valid JSON.");
+  }
+  if (file?.format !== "kbot") throw new Error("This file isn't a Kbot agent or team export.");
+  if (typeof file.version !== "number") throw new Error("This file has no version.");
+  if (file.version > 1) throw new Error("This file was exported by a newer version of Kbot. Update Kbot to import it.");
+  if (file.kind === "agent" ? !file.agent?.name : !file.team?.lead?.name) throw new Error("This Kbot file is damaged.");
+  return file;
+}
+
+/** `share::check_agent`: the bot an agent becomes, not saved yet. */
+function importedBot(a: AgentExport): Bot {
+  const b = teamBot(a.name, "bot01", "", "");
+  const config: AgentConfig = { ...structuredClone(EMPTY_CONFIG), ...structuredClone(a.config) };
+  if (config.schedule) validateSchedule(config.schedule);
+  return { ...b, avatar: structuredClone(a.avatar), setupState: a.setupState ?? "pending", config, lastRunAt: config.schedule ? Date.now() : null };
+}
+
+/** Saves an imported bot and gives it its tags, reusing tags of the same name. */
+function addImported(b: Bot, a: AgentExport) {
+  addBot(b);
+  for (const t of a.tags ?? []) {
+    const name = t.name?.trim();
+    if (!name || name.length > MAX_TAG_NAME) continue;
+    let found = tags.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (!found) {
+      const used = tags.map((x) => x.color);
+      const color = (TAG_COLORS as readonly string[]).includes(t.color)
+        ? t.color
+        : (TAG_COLORS.find((c) => !used.includes(c)) ?? TAG_COLORS[0]);
+      found = { id: crypto.randomUUID(), name, color };
+      tags.push(found);
+    }
+    b.tags.push(found.id);
+  }
+}
+
+const shareBackend: Pick<Backend, "exportBot" | "exportTeam" | "pickImportFile" | "previewImport" | "importFile"> = {
+  exportBot: async (botId) => {
+    const b = bot(botId);
+    download(b.name, { format: "kbot", version: 1, exportedAt: new Date().toISOString(), kind: "agent", agent: agentExport(b) });
+    return true;
+  },
+  exportTeam: async (teamId) => {
+    const t = team(teamId);
+    const keys = new Map(t.members.map((id, i) => [id, `member${i + 1}`]));
+    download(t.name, {
+      format: "kbot",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      kind: "team",
+      team: {
+        name: t.name,
+        purpose: t.purpose,
+        color: t.color,
+        mode: t.mode,
+        flow: { ...t.flow, nodes: t.flow.nodes.map((n) => ({ ...n, memberId: keys.get(n.memberId) ?? "" })) },
+        lead: agentExport(bot(t.leadId)),
+        members: t.members.map((id) => ({ key: keys.get(id)!, role: bot(id).teamRole, agent: agentExport(bot(id)) })),
+      },
+    });
+    return true;
+  },
+  pickImportFile: () =>
+    new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".json,application/json";
+      input.onchange = async () => {
+        const f = input.files?.[0];
+        if (!f) return resolve(null);
+        const path = `mock://${crypto.randomUUID()}/${f.name}`;
+        pickedFiles.set(path, await f.text());
+        resolve(path);
+      };
+      input.oncancel = () => resolve(null);
+      input.click();
+    }),
+  previewImport: async (path) => {
+    const file = parseExport(path);
+    const summary = (a: AgentExport, about: string) => ({
+      name: a.name,
+      avatar: a.avatar,
+      about: about.trim(),
+      scheduled: !!a.config?.schedule,
+      webAccess: !!a.config?.webAccess,
+      extendedTools: !!a.config?.extendedTools,
+    });
+    return file.kind === "agent"
+      ? { kind: "agent", name: file.agent.name, agents: [summary(file.agent, file.agent.config?.description ?? "")], missingFolders: [] }
+      : {
+          kind: "team",
+          name: file.team.name,
+          agents: [summary(file.team.lead, "Orchestrator"), ...file.team.members.map((m) => summary(m.agent, m.role))],
+          missingFolders: [],
+        };
+  },
+  importFile: async (path) => {
+    const file = parseExport(path);
+    if (file.kind === "agent") {
+      const b = importedBot(file.agent);
+      addImported(b, file.agent);
+      emitTags();
+      emitBots();
+      if (b.setupState === "pending") enter(b.id, "kind");
+      return { kind: "agent", id: b.id };
+    }
+    const name = cleanTeamName(file.team.name);
+    const lead = importedBot(file.team.lead);
+    const members = file.team.members.map((m) => ({ m, b: importedBot(m.agent) }));
+    addImported(lead, file.team.lead);
+    const t: Team = {
+      id: crypto.randomUUID(),
+      name,
+      purpose: (file.team.purpose ?? "").trim(),
+      color: (TAG_COLORS as readonly string[]).includes(file.team.color) ? file.team.color : TAG_COLORS[7],
+      leadId: lead.id,
+      mode: file.team.mode ?? "auto",
+      flow: { nodes: [], skipUnneeded: !!file.team.flow?.skipUnneeded },
+      collapsed: false,
+      updatedAt: Date.now(),
+      preview: "",
+      unread: false,
+      members: [],
+      activity: null,
+    };
+    teams.push(t);
+    conversations.set(t.id, []);
+    lead.teamId = t.id;
+    const ids = new Map<string, string>();
+    for (const { m, b } of members) {
+      addImported(b, m.agent);
+      joinTeam(t.id, b.id, m.role ?? "");
+      ids.set(m.key, b.id);
+    }
+    t.flow.nodes = structuredClone(file.team.flow?.nodes ?? []).map((n) => ({ ...n, memberId: ids.get(n.memberId) ?? "" }));
+    normalizeFlow(t);
+    emitTags();
+    teamChanged(t.id);
+    return { kind: "team", id: t.id };
+  },
+};
+
 export const mockBackend: Backend = {
+  ...shareBackend,
   listBots: async () => structuredClone(bots),
   getMessages: async (botId) => structuredClone(conversations.get(botId) ?? []),
   createBot: async (name, image) => {

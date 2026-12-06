@@ -490,3 +490,30 @@ export type ClaudeStatus =
   | { state: "loggedOut" }
   | { state: "notSubscription"; authMethod: string }
   | { state: "ready"; subscription: string; email: string | null };
+
+/** One agent in a file about to be imported (`share::AgentSummary`). */
+export interface AgentSummary {
+  name: string;
+  avatar: Avatar;
+  /** The member's role, or the agent's description. */
+  about: string;
+  scheduled: boolean;
+  webAccess: boolean;
+  extendedTools: boolean;
+}
+
+/** What an exported file holds, shown before importing it (`share::ImportPreview`). */
+export interface ImportPreview {
+  kind: "agent" | "team";
+  name: string;
+  /** The agent, or the orchestrator then the members. */
+  agents: AgentSummary[];
+  /** Folders that don't exist on this computer; they're left out. */
+  missingFolders: string[];
+}
+
+/** What an import made: the bot or team to open. */
+export interface Imported {
+  kind: "agent" | "team";
+  id: string;
+}

@@ -8,6 +8,7 @@ mod models;
 mod runs;
 mod scheduler;
 mod setup;
+mod share;
 mod store;
 mod teams;
 
@@ -128,6 +129,11 @@ pub fn run() {
             commands::pause_team,
             commands::edit_team_plan,
             commands::answer_team_task,
+            commands::export_file_name,
+            commands::export_bot,
+            commands::export_team,
+            commands::preview_import,
+            commands::import_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

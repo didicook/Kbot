@@ -14,6 +14,7 @@ use crate::models::{
     PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
 };
 use crate::setup;
+use crate::share;
 use crate::store::Store;
 use crate::teams::{self, Signal};
 use crate::AppState;
@@ -860,4 +861,56 @@ pub fn edit_team_plan(state: State<AppState>, team_id: String, edits: Vec<PlanEd
 #[tauri::command]
 pub fn answer_team_task(state: State<AppState>, team_id: String, task_id: String, action: TaskAction) -> CmdResult<()> {
     state.teams.send(&team_id, Signal::Answer { task_id, action }).then_some(()).ok_or(NOT_RUNNING.into())
+}
+
+// Export and import
+
+/// The file name "Export…" suggests for a bot or team.
+#[tauri::command]
+pub fn export_file_name(state: State<AppState>, id: String) -> CmdResult<String> {
+    let store = state.store.lock().unwrap();
+    let name = match store.team(&id) {
+        Ok(team) => team.name,
+        Err(_) => store.bot(&id)?.name,
+    };
+    Ok(share::file_name(&name))
+}
+
+/// "Export…" in a bot's menu: saves it to `path` as JSON.
+#[tauri::command]
+pub fn export_bot(state: State<AppState>, bot_id: String, path: String) -> CmdResult<()> {
+    let export = share::export_bot(&state.store.lock().unwrap(), &bot_id)?;
+    share::write(std::path::Path::new(&path), &export)
+}
+
+/// "Export team…": saves the team, its orchestrator and members to `path` as JSON.
+#[tauri::command]
+pub fn export_team(state: State<AppState>, team_id: String, path: String) -> CmdResult<()> {
+    let export = share::export_team(&state.store.lock().unwrap(), &team_id)?;
+    share::write(std::path::Path::new(&path), &export)
+}
+
+/// What an exported file holds, for the user to confirm before importing.
+#[tauri::command]
+pub fn preview_import(path: String) -> CmdResult<share::ImportPreview> {
+    Ok(share::preview(&share::read(std::path::Path::new(&path))?))
+}
+
+/// "Import…": makes new bots, or a team, from an exported file.
+#[tauri::command]
+pub fn import_file(app: AppHandle, state: State<AppState>, path: String) -> CmdResult<share::Imported> {
+    let export = share::read(std::path::Path::new(&path))?;
+    let (imported, tags) = {
+        let mut store = state.store.lock().unwrap();
+        let imported = share::import(&mut store, &export)?;
+        (imported, store.tags())
+    };
+    events::tags_changed(&app, tags);
+    events::bots_changed(&app);
+    events::teams_changed(&app);
+    // A bot that wasn't set up starts its setup, as a new bot does.
+    if imported.kind == "agent" {
+        setup::ensure(&app, &imported.id)?;
+    }
+    Ok(imported)
 }
