@@ -233,3 +233,13 @@ export const CheckIcon = ({ color = "var(--color-ink-inverse)", className }: Ico
 export const TinyCloseIcon = ({ color = "var(--color-hint)", className }: IconProps) => (
   <Stroke w={7} h={7} d="M0 0L7 7M7 0L0 7" color={color} width={1.3} round className={className} />
 );
+
+/** "Export…" in a bot's or team's menu: an arrow out of a tray (14px). */
+export const ExportIcon = ({ color = "var(--color-ink)", className }: IconProps) => (
+  <Stroke w={14} h={14} d="M7 9V0.75M3.75 4L7 0.75L10.25 4M0.75 8.5V13.25H13.25V8.5" color={color} width={1.3} round className={className} />
+);
+
+/** "Import" in the + menu: an arrow into a tray (14px). */
+export const ImportIcon = ({ color = "var(--color-ink)", className }: IconProps) => (
+  <Stroke w={14} h={14} d="M7 0.75V9M3.75 5.75L7 9L10.25 5.75M0.75 8.5V13.25H13.25V8.5" color={color} width={1.3} round className={className} />
+);
