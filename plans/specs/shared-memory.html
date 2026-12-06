@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="vi" xml:lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>Plan: Bộ nhớ chung cho bot</title>
+  <style>
+    /* Default styles provided by pandoc.
+    ** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+    */
+    html {
+      color: #1a1a1a;
+      background-color: #fdfdfd;
+    }
+    body {
+      margin: 0 auto;
+      max-width: 36em;
+      padding-left: 50px;
+      padding-right: 50px;
+      padding-top: 50px;
+      padding-bottom: 50px;
+      hyphens: auto;
+      overflow-wrap: break-word;
+      text-rendering: optimizeLegibility;
+      font-kerning: normal;
+    }
+    @media (max-width: 600px) {
+      body {
+        font-size: 0.9em;
+        padding: 12px;
+      }
+      h1 {
+        font-size: 1.8em;
+      }
+    }
+    @media print {
+      html {
+        background-color: white;
+      }
+      body {
+        background-color: transparent;
+        color: black;
+        font-size: 12pt;
+      }
+      p, h2, h3 {
+        orphans: 3;
+        widows: 3;
+      }
+      h2, h3, h4 {
+        page-break-after: avoid;
+      }
+    }
+    p {
+      margin: 1em 0;
+    }
+    a {
+      color: #1a1a1a;
+    }
+    a:visited {
+      color: #1a1a1a;
+    }
+    img {
+      max-width: 100%;
+    }
+    svg {
+      height: auto;
+      max-width: 100%;
+    }
+    h1, h2, h3, h4, h5, h6 {
+      margin-top: 1.4em;
+    }
+    h5, h6 {
+      font-size: 1em;
+      font-style: italic;
+    }
+    h6 {
+      font-weight: normal;
+    }
+    ol, ul {
+      padding-left: 1.7em;
+      margin-top: 1em;
+    }
+    li > ol, li > ul {
+      margin-top: 0;
+    }
+    blockquote {
+      margin: 1em 0 1em 1.7em;
+      padding-left: 1em;
+      border-left: 2px solid #e6e6e6;
+      color: #606060;
+    }
+    code {
+      font-family: Menlo, Monaco, Consolas, 'Lucida Console', monospace;
+      font-size: 85%;
+      margin: 0;
+      hyphens: manual;
+    }
+    pre {
+      margin: 1em 0;
+      overflow: auto;
+    }
+    pre code {
+      padding: 0;
+      overflow: visible;
+      overflow-wrap: normal;
+    }
+    .sourceCode {
+     background-color: transparent;
+     overflow: visible;
+    }
+    hr {
+      border: none;
+      border-top: 1px solid #1a1a1a;
+      height: 1px;
+      margin: 1em 0;
+    }
+    table {
+      margin: 1em 0;
+      border-collapse: collapse;
+      width: 100%;
+      overflow-x: auto;
+      display: block;
+      font-variant-numeric: lining-nums tabular-nums;
+    }
+    table caption {
+      margin-bottom: 0.75em;
+    }
+    tbody {
+      margin-top: 0.5em;
+      border-top: 1px solid #1a1a1a;
+      border-bottom: 1px solid #1a1a1a;
+    }
+    th {
+      border-top: 1px solid #1a1a1a;
+      padding: 0.25em 0.5em 0.25em 0.5em;
+    }
+    td {
+      padding: 0.125em 0.5em 0.25em 0.5em;
+    }
+    header {
+      margin-bottom: 4em;
+      text-align: center;
+    }
+    #TOC li {
+      list-style: none;
+    }
+    #TOC ul {
+      padding-left: 1.3em;
+    }
+    #TOC > ul {
+      padding-left: 0;
+    }
+    #TOC a:not(:hover) {
+      text-decoration: none;
+    }
+    code{white-space: pre-wrap;}
+    span.smallcaps{font-variant: small-caps;}
+    div.columns{display: flex; gap: min(4vw, 1.5em);}
+    div.column{flex: auto; overflow-x: auto;}
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    /* The extra [class] is a hack that increases specificity enough to
+       override a similar rule in reveal.js */
+    ul.task-list[class]{list-style: none;}
+    ul.task-list li input[type="checkbox"] {
+      font-size: inherit;
+      width: 0.8em;
+      margin: 0 0.8em 0.2em -1.6em;
+      vertical-align: middle;
+    }
+    .display.math{display: block; text-align: center; margin: 0.5rem auto;}
+    /* CSS for syntax highlighting */
+    html { -webkit-text-size-adjust: 100%; }
+    pre > code.sourceCode { white-space: pre; position: relative; }
+    pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+    pre > code.sourceCode > span:empty { height: 1.2em; }
+    .sourceCode { overflow: visible; }
+    code.sourceCode > span { color: inherit; text-decoration: inherit; }
+    div.sourceCode { margin: 1em 0; }
+    pre.sourceCode { margin: 0; }
+    @media screen {
+    div.sourceCode { overflow: auto; }
+    }
+    @media print {
+    pre > code.sourceCode { white-space: pre-wrap; }
+    pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+    }
+    pre.numberSource code
+      { counter-reset: source-line 0; }
+    pre.numberSource code > span
+      { position: relative; left: -4em; counter-increment: source-line; }
+    pre.numberSource code > span > a:first-child::before
+      { content: counter(source-line);
+        position: relative; left: -1em; text-align: right; vertical-align: baseline;
+        border: none; display: inline-block;
+        -webkit-touch-callout: none; -webkit-user-select: none;
+        -khtml-user-select: none; -moz-user-select: none;
+        -ms-user-select: none; user-select: none;
+        padding: 0 4px; width: 4em;
+        color: #aaaaaa;
+      }
+    pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+    div.sourceCode
+      {   }
+    @media screen {
+    pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+    }
+    code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+    code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+    code span.at { color: #7d9029; } /* Attribute */
+    code span.bn { color: #40a070; } /* BaseN */
+    code span.bu { color: #008000; } /* BuiltIn */
+    code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+    code span.ch { color: #4070a0; } /* Char */
+    code span.cn { color: #880000; } /* Constant */
+    code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+    code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+    code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+    code span.dt { color: #902000; } /* DataType */
+    code span.dv { color: #40a070; } /* DecVal */
+    code span.er { color: #ff0000; font-weight: bold; } /* Error */
+    code span.ex { } /* Extension */
+    code span.fl { color: #40a070; } /* Float */
+    code span.fu { color: #06287e; } /* Function */
+    code span.im { color: #008000; font-weight: bold; } /* Import */
+    code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+    code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+    code span.op { color: #666666; } /* Operator */
+    code span.ot { color: #007020; } /* Other */
+    code span.pp { color: #bc7a00; } /* Preprocessor */
+    code span.sc { color: #4070a0; } /* SpecialChar */
+    code span.ss { color: #bb6688; } /* SpecialString */
+    code span.st { color: #4070a0; } /* String */
+    code span.va { color: #19177c; } /* Variable */
+    code span.vs { color: #4070a0; } /* VerbatimString */
+    code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+  </style>
+  <style>
+  :root{--bg:#fbfaf8;--fg:#1f2328;--muted:#656d76;--line:#e4e1dc;--card:#ffffff;--accent:#2f6feb;--code:#f3f1ed;}
+  @media (prefers-color-scheme: dark){:root{--bg:#16181c;--fg:#e6e6e6;--muted:#9aa1a9;--line:#2e3238;--card:#1d2025;--accent:#6ea0ff;--code:#23272e;}}
+  *{box-sizing:border-box}
+  body{max-width:none;padding:0;margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+  main{max-width:860px;margin:0 auto;padding:40px 16px 80px}
+  header#title-block-header{display:none}
+  h1{font-size:2rem;line-height:1.25;margin:0 0 .25em}
+  h2{font-size:1.4rem;margin:2.2em 0 .6em;padding-top:.6em;border-top:1px solid var(--line)}
+  h3{font-size:1.1rem;margin:1.6em 0 .5em}
+  a{color:var(--accent)}
+  p,li{max-width:72ch}
+  code{font:13.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1em .35em;border-radius:4px}
+  pre{background:var(--code);padding:14px 16px;border-radius:8px;overflow-x:auto;border:1px solid var(--line)}
+  pre code{background:none;padding:0}
+  .table-wrap{overflow-x:auto;margin:1em 0}
+  table{border-collapse:collapse;width:100%;font-size:14.5px;background:var(--card)}
+  th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+  th{background:var(--code);font-weight:600}
+  nav#TOC{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 18px;margin:1.5em 0;font-size:14.5px}
+  nav#TOC ul{padding-left:1.2em;margin:.2em 0}
+  nav#TOC>ul{padding-left:.6em}
+  nav#TOC a{text-decoration:none}
+  </style>
+  <script>document.addEventListener('DOMContentLoaded',()=>{document.querySelectorAll('table').forEach(t=>{const w=document.createElement('div');w.className='table-wrap';t.parentNode.insertBefore(w,t);w.appendChild(t);});});</script>
+</head>
+<body><main>
+<header id="title-block-header">
+<h1 class="title">Plan: Bộ nhớ chung cho bot</h1>
+</header>
+<nav id="TOC" role="doc-toc">
+<ul>
+<li><a href="#plan-bộ-nhớ-chung-cho-bot-không-phụ-thuộc-cli"
+id="toc-plan-bộ-nhớ-chung-cho-bot-không-phụ-thuộc-cli">Plan: Bộ nhớ
+chung cho bot, không phụ thuộc CLI</a>
+<ul>
+<li><a href="#tóm-tắt" id="toc-tóm-tắt">Tóm tắt</a></li>
+<li><a href="#hiện-trạng" id="toc-hiện-trạng">Hiện trạng</a></li>
+<li><a href="#mục-tiêu" id="toc-mục-tiêu">Mục tiêu</a></li>
+<li><a href="#quyết-định-chính" id="toc-quyết-định-chính">Quyết định
+chính</a></li>
+<li><a href="#thiết-kế" id="toc-thiết-kế">Thiết kế</a></li>
+<li><a href="#hiệu-năng" id="toc-hiệu-năng">Hiệu năng</a></li>
+<li><a href="#migration-db-0007_memorysql"
+id="toc-migration-db-0007_memorysql">Migration DB:
+<code>0007_memory.sql</code></a></li>
+<li><a href="#các-phase" id="toc-các-phase">Các phase</a></li>
+<li><a href="#kiểm-thử-end-to-end" id="toc-kiểm-thử-end-to-end">Kiểm thử
+end-to-end</a></li>
+<li><a href="#đã-chốt-2026-12-01" id="toc-đã-chốt-2026-12-01">Đã chốt
+(2026-12-01)</a></li>
+</ul></li>
+</ul>
+</nav>
+<h1 id="plan-bộ-nhớ-chung-cho-bot-không-phụ-thuộc-cli">Plan: Bộ nhớ
+chung cho bot, không phụ thuộc CLI</h1>
+<p>Status: draft · 2026-12-01</p>
+<h2 id="tóm-tắt">Tóm tắt</h2>
+<p>Hiện tại "trí nhớ" của bot nằm trong session file của từng CLI
+(Claude Code, Codex), còn <code>kbot.db</code> chỉ dùng để hiển thị
+chat. Plan này đổi lại: <strong><code>kbot.db</code> là nguồn sự thật
+cho trí nhớ của bot</strong>, session của CLI chỉ còn là cache để chạy
+nhanh hơn. Nhờ vậy:</p>
+<ul>
+<li>Đổi provider (Claude ↔︎ Codex), mất session file, hay đổi config thì
+bot vẫn nhớ cuộc hội thoại.</li>
+<li>Thêm một CLI mới chỉ cần viết một adapter, không phải lo chuyện trí
+nhớ.</li>
+<li>Tốc độ gần như không đổi so với bây giờ.</li>
+</ul>
+<h2 id="hiện-trạng">Hiện trạng</h2>
+<table>
+<thead>
+<tr>
+<th>Phần</th>
+<th>Đang làm gì</th>
+<th>File</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Lưu chat</td>
+<td>Bảng <code>messages</code> (<code>id</code>, <code>bot_id</code>,
+<code>created_at</code>, <code>body</code> JSON). Chỉ dùng để UI hiển
+thị, onboarding đọc lại card setup.</td>
+<td><code>migrations/0001</code>, <code>0006</code>,
+<code>src/store.rs</code></td>
+</tr>
+<tr>
+<td>Trí nhớ của bot đơn</td>
+<td>Không đọc từ DB. Lưu <code>claude_session_id</code> /
+<code>codex_session_id</code> trên bảng <code>bots</code>, mỗi lượt chạy
+CLI với <code>--resume &lt;id&gt;</code> (Claude) hoặc
+<code>resume &lt;id&gt;</code> (Codex).</td>
+<td><code>src/agent.rs:203-236</code>,
+<code>src/claude.rs:288-292</code>,
+<code>src/codex.rs:341-346</code></td>
+</tr>
+<tr>
+<td>Session của Claude</td>
+<td><code>~/.claude/projects/&lt;cwd&gt;/&lt;session-id&gt;.jsonl</code>,
+cwd là <code>agents/&lt;bot_id&gt;</code>, nên mỗi bot một folder.</td>
+<td><code>src/agent.rs:56</code></td>
+</tr>
+<tr>
+<td>Session của Codex</td>
+<td><code>~/.codex/sessions/YYYY/MM/DD/rollout-…-&lt;thread-id&gt;.jsonl</code>,
+tất cả bot lẫn chung theo ngày.</td>
+<td><code>src/codex.rs:104</code></td>
+</tr>
+<tr>
+<td>Team chat</td>
+<td><strong>Đã</strong> lấy context từ DB: <code>history()</code> lấy 12
+message gần nhất, mỗi cái cắt 1500 ký tự, nhét vào prompt của lead.</td>
+<td><code>src/teams.rs:36</code>, <code>src/teams.rs:211-231</code></td>
+</tr>
+<tr>
+<td>Hoạt động tool</td>
+<td>Mỗi tool call đã được lưu thành <code>System</code> message dạng
+"Reading X…", "Searching the web for …" (không có kết quả tool).</td>
+<td><code>src/agent.rs:380</code>, <code>src/agent.rs:514</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="vấn-đề">Vấn đề</h3>
+<ol type="1">
+<li><strong>Đổi provider là mất trí nhớ.</strong> Claude và Codex mỗi
+bên một session riêng, không biết bên kia đã nói gì.</li>
+<li><strong>Session file mất thì bot quên hết</strong>, dù chat trên màn
+hình vẫn còn (<code>agent.rs:232-236</code> chỉ tạo session mới
+trống).</li>
+<li><strong>Đổi config là quên hết.</strong>
+<code>update_bot_config</code> gọi <code>forget_sessions</code> vì
+<code>--resume</code> giữ system prompt cũ
+(<code>commands.rs:320-333</code>).</li>
+<li><strong>Thêm CLI mới</strong> phải tự xử lý resume/session theo kiểu
+riêng của CLI đó; CLI nào không có resume thì bot không có trí nhớ.</li>
+<li>Hai bản lưu (DB và session file) có thể lệch nhau mà không ai
+biết.</li>
+</ol>
+<h2 id="mục-tiêu">Mục tiêu</h2>
+<ol type="1">
+<li><code>kbot.db</code> là nguồn sự thật cho trí nhớ của bot.</li>
+<li>Bot vẫn nhớ khi: đổi provider, mất session file, đổi config.</li>
+<li>Thêm CLI mới = thêm một file adapter, không đụng logic trí nhớ.</li>
+<li>Không chậm hơn hiện tại; giữ được prompt cache.</li>
+</ol>
+<h3 id="không-làm-lần-này">Không làm (lần này)</h3>
+<ul>
+<li>Vector search / embedding. Dùng SQLite FTS5 trước, khi nào cần mới
+tính.</li>
+<li>Đồng bộ trí nhớ lên cloud.</li>
+<li>Chia sẻ trí nhớ giữa các bot khác nhau (để câu hỏi mở, xem cuối
+file).</li>
+<li>Dọn các session file cũ của CLI.</li>
+</ul>
+<h2 id="quyết-định-chính">Quyết định chính</h2>
+<table>
+<thead>
+<tr>
+<th>Vấn đề</th>
+<th>Quyết định</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Nguồn sự thật</td>
+<td><code>kbot.db</code>. Session của CLI chỉ là cache.</td>
+</tr>
+<tr>
+<td>Có build context mỗi lượt không</td>
+<td><strong>Không.</strong> Cách lai (hybrid): bình thường vẫn
+<code>--resume</code>; chỉ build context từ DB khi không resume được
+hoặc session bị lệch.</td>
+</tr>
+<tr>
+<td>Lưu session</td>
+<td>Bảng mới
+<code>provider_sessions (bot_id, provider, session_id, synced_until)</code>
+thay cho mỗi provider một cột trên <code>bots</code>. Thêm CLI mới không
+cần migration.</td>
+</tr>
+<tr>
+<td>Session bị lệch (provider khác đã chat thêm)</td>
+<td>Vẫn resume, nhưng kèm <strong>phần chênh lệch</strong> (các message
+session chưa thấy) vào đầu prompt.</td>
+</tr>
+<tr>
+<td>Không có session / session mất / đổi config</td>
+<td>Tạo session mới, <strong>seed</strong> bằng context từ DB.</td>
+</tr>
+<tr>
+<td>Lịch sử dài</td>
+<td>Rolling summary: gộp phần cũ thành tóm tắt theo <strong>từng
+cụm</strong> (không trượt từng message) để giữ prompt cache. Chạy nền
+sau khi trả lời xong.</td>
+</tr>
+<tr>
+<td>Trí nhớ dài hạn (fact)</td>
+<td>Bảng <code>memories</code> + FTS5, bot tự ghi qua MCP server do Kbot
+cung cấp (<code>remember</code> / <code>recall</code> /
+<code>forget</code>). Mọi CLI có MCP đều dùng được.</td>
+</tr>
+<tr>
+<td>Đa CLI</td>
+<td>Rust trait <code>Provider</code> (adapter) thay cho
+<code>match</code> gọi thẳng <code>claude::run</code> /
+<code>codex::run</code>.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="thiết-kế">Thiết kế</h2>
+<h3 id="1-context-builder">1. Context builder</h3>
+<p>Hàm mới
+<code>memory::context(store, bot_id, since: Option&lt;i64&gt;) -&gt; String</code>,
+mở rộng từ <code>teams::history()</code> để bot đơn cũng dùng.</p>
+<p>Thứ tự (phần ổn định đặt trước để prompt cache trúng):</p>
+<ol type="1">
+<li><strong>Fact dài hạn</strong> của bot (từ bảng
+<code>memories</code>, tối đa ~50 dòng).</li>
+<li><strong>Tóm tắt</strong> phần lịch sử cũ
+(<code>bot_memory.summary</code>).</li>
+<li><strong>Message gần đây</strong> nguyên văn, sau mốc đã tóm
+tắt.</li>
+<li>Message mới của user (đã có sẵn, do <code>agent::prompt()</code>
+tạo).</li>
+</ol>
+<p>Message nào được đưa vào:</p>
+<table>
+<thead>
+<tr>
+<th><code>MessageBody</code></th>
+<th>Đưa vào?</th>
+<th>Dạng</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>User</code></td>
+<td>Có</td>
+<td><code>User: …</code></td>
+</tr>
+<tr>
+<td><code>Agent</code></td>
+<td>Có</td>
+<td><code>&lt;tên bot&gt;: …</code></td>
+</tr>
+<tr>
+<td><code>Member</code> (team)</td>
+<td>Có</td>
+<td><code>&lt;tên&gt; (asked directly): …</code></td>
+</tr>
+<tr>
+<td><code>System</code> hoạt động tool ("Reading X…")</td>
+<td>Có, gộp gọn</td>
+<td><code>[đã làm] Reading X; Searching the web for "Y"</code></td>
+</tr>
+<tr>
+<td><code>System</code> khác ("Stopped", "Daily job · 08:00")</td>
+<td>Có, nếu ngắn</td>
+<td>giữ nguyên</td>
+</tr>
+<tr>
+<td>Card setup, <code>Computer</code>, permission card,
+<code>Plan</code></td>
+<td>Không</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>Giới hạn tính theo <strong>số lượng</strong>, không đặt một con số
+token cố định:</p>
+<table>
+<thead>
+<tr>
+<th>Phần</th>
+<th>Giới hạn</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Message gần đây</td>
+<td>tối đa <strong>50 message</strong> (chưa tóm tắt), mỗi cái cắt 1500
+ký tự</td>
+</tr>
+<tr>
+<td>Summary</td>
+<td>≤ 4000 ký tự</td>
+</tr>
+<tr>
+<td>Fact</td>
+<td>tối đa 50 fact</td>
+</tr>
+<tr>
+<td>Chặn an toàn</td>
+<td>nếu context ước tính &gt; ~40k token thì gộp sớm phần cũ vào
+summary</td>
+</tr>
+</tbody>
+</table>
+<p>Lý do không chốt 8k token: con số đó chỉ là tổng các giới hạn trên
+tính theo tiếng Anh (~4 ký tự/token). Tiếng Việt tốn token hơn (~2–3 ký
+tự/token). Với 50 message, trường hợp xấu nhất (message nào cũng dài
+1500 ký tự tiếng Việt) là ~30k token; thực tế phần lớn message ngắn hơn
+nhiều, nên thường chỉ vài nghìn token. Chặn an toàn ~40k token để trường
+hợp xấu nhất vẫn lọt, cộng thêm summary và fact. Context seed chỉ gửi ở
+lượt đầu của một session mới (sau đó là <code>--resume</code>), mà model
+có context 200k+, nên không cần ép nhỏ. Giới hạn chủ yếu để model không
+bị loãng bởi chi tiết cũ và để CLI không có resume không tốn quá nhiều
+token mỗi lượt. User không chỉnh giới hạn này.</p>
+<p>Context được đặt trong <strong>user prompt</strong> (không phải
+system prompt), bọc trong thẻ rõ ràng:</p>
+<pre><code>&lt;memory&gt;
+&lt;facts&gt;…&lt;/facts&gt;
+&lt;summary&gt;…&lt;/summary&gt;
+&lt;recent&gt;…&lt;/recent&gt;
+&lt;/memory&gt;
+
+[Monday, December 1, 2026, 09:00 (UTC+07:00)]
+&lt;message mới&gt;</code></pre>
+<p>Lý do: Claude Code giữ system prompt đầu tiên khi
+<code>--resume</code>, nên system prompt phải giữ nguyên; context là thứ
+thay đổi theo thời gian.</p>
+<h3 id="2-session-lai-hybrid-resume">2. Session lai (hybrid resume)</h3>
+<p>Bảng <code>provider_sessions</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Cột</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>bot_id</code></td>
+<td>bot (hoặc team)</td>
+</tr>
+<tr>
+<td><code>provider</code></td>
+<td><code>claude</code>, <code>codex</code>, … (text, không phải enum,
+để thêm CLI dễ)</td>
+</tr>
+<tr>
+<td><code>session_id</code></td>
+<td>id của CLI</td>
+</tr>
+<tr>
+<td><code>synced_until</code></td>
+<td><code>created_at</code> của message cuối cùng mà session này đã
+"thấy"</td>
+</tr>
+</tbody>
+</table>
+<p>Logic trong <code>agent::run_turn</code> (thay cho
+<code>agent.rs:203-207</code>):</p>
+<pre><code>last = created_at của message cuối trong DB (trước message mới)
+s    = provider_sessions[bot, provider]
+
+nếu s có và s.synced_until == last:
+    Resume(s.session_id), prompt = message mới                // đường thường, như hiện tại
+nếu s có và s.synced_until &lt;  last:
+    Resume(s.session_id), prompt = delta(s.synced_until) + message mới
+nếu không có s (hoặc session mất / đã reset vì đổi config):
+    New(uuid), prompt = context(bot) + message mới            // seed
+
+sau khi chạy thành công: s.synced_until = created_at message cuối</code></pre>
+<ul>
+<li><strong>Session mất</strong> (<code>reply.session_missing</code>,
+<code>agent.rs:233</code>): xóa dòng <code>provider_sessions</code> rồi
+chạy lại theo nhánh seed, thay vì session trống như bây giờ.</li>
+<li><strong>Đổi config</strong> (<code>forget_sessions</code>): vẫn xóa
+session (system prompt phải mới), nhưng lượt sau sẽ được seed, nên bot
+không quên.</li>
+<li><strong>Clear chat</strong> (<code>clear_messages</code>): xóa
+message, session, summary. <strong>Giữ fact dài hạn</strong>; muốn xóa
+fact thì dùng tab Memory.</li>
+<li><strong>User sửa summary hoặc xóa fact</strong> trong tab Memory:
+xóa session của mọi provider (<code>forget_sessions</code>), để lượt sau
+seed lại với nội dung mới. Nếu không, session đang resume vẫn còn nhớ
+thứ user vừa xóa.</li>
+<li><strong>Delta quá dài</strong> (vd. đã chat rất nhiều bằng provider
+khác): nếu delta vượt giới hạn context thì bỏ session, seed lại từ
+đầu.</li>
+<li><strong>Lượt chạy thất bại / bị Stop:</strong> vẫn cập nhật
+<code>synced_until</code> đến message cuối mà CLI đã nhận (message của
+user), vì session file đã ghi nó.</li>
+</ul>
+<h3 id="3-rolling-summary">3. Rolling summary</h3>
+<p>Bảng
+<code>bot_memory (bot_id PK, summary TEXT, summarized_until INTEGER, updated_at INTEGER)</code>.</p>
+<ul>
+<li>Sau mỗi lượt trả lời xong, nếu số message sau
+<code>summarized_until</code> &gt; <strong>70</strong>: chạy nền một
+call ephemeral (<code>Session::Ephemeral</code>) gộp
+<code>summary cũ + 20 message cũ nhất</code> thành summary mới, rồi đẩy
+<code>summarized_until</code> lên. Luôn để lại <strong>50
+message</strong> gần nhất nguyên văn.</li>
+<li>Gộp theo cụm 20 message, nên phần đầu prompt chỉ đổi một lần mỗi ~20
+message; các lượt ở giữa vẫn trúng prompt cache.</li>
+<li>Không chạy khi user đang chờ, không chặn lượt chạy tiếp theo. Nếu
+call tóm tắt lỗi thì bỏ qua, lần sau thử lại.</li>
+<li>Dùng đúng provider, model và effort mà bot đang cấu hình
+(<code>settings.provider_for</code> / <code>model_for</code> /
+<code>effort_for</code>), không thêm model riêng.</li>
+</ul>
+<h3 id="4-trí-nhớ-dài-hạn-qua-mcp">4. Trí nhớ dài hạn qua MCP</h3>
+<p>Bảng <code>memories (id, bot_id, text, created_at, updated_at)</code>
++ bảng ảo FTS5 <code>memories_fts(text)</code>.</p>
+<p>Kbot cung cấp một <strong>MCP server stdio</strong> chạy bằng chính
+binary của Kbot:
+<code>Kbot --mcp-memory --bot &lt;bot_id&gt; --db &lt;path&gt;</code>.
+Server mở <code>kbot.db</code> trực tiếp (DB đang chạy WAL nên đọc/ghi
+đồng thời được).</p>
+<p>Tool:</p>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Việc</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>remember(text)</code></td>
+<td>Lưu một fact ngắn (sở thích, quyết định, thông tin lâu dài).</td>
+</tr>
+<tr>
+<td><code>recall(query)</code></td>
+<td>Tìm fact bằng FTS5, trả tối đa 10 kết quả.</td>
+</tr>
+<tr>
+<td><code>forget(id)</code></td>
+<td>Xóa một fact.</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><code>bot_id</code> gắn cứng lúc spawn, <strong>không</strong> phải
+tham số của tool, nên bot không đọc được trí nhớ của bot khác.</li>
+<li>Claude: truyền qua <code>--mcp-config</code> (vẫn dùng được với
+<code>--strict-mcp-config</code> ở chế độ không extended). Codex:
+<code>-c mcp_servers.kbot_memory…</code>. Cần kiểm chứng ở Phase 0.</li>
+<li>System prompt thêm một đoạn ngắn hướng dẫn khi nào nên
+<code>remember</code>.</li>
+<li>Fact cũng được nhét sẵn vào context (mục 1), nên bot không cần gọi
+<code>recall</code> cho những thứ cơ bản.</li>
+<li>UI: tab "Memory" trong dialog Edit bot:
+<ul>
+<li>Danh sách fact: xem, sửa, xóa từng fact.</li>
+<li>Summary: xem và sửa (textarea), lưu vào
+<code>bot_memory.summary</code>.</li>
+<li>Sửa/xóa xong thì reset session như mục 2.</li>
+</ul></li>
+<li>Mỗi bot có trí nhớ riêng (fact, summary, session). Chưa có trí nhớ
+chung giữa các bot hay của team.</li>
+</ul>
+<h3 id="5-provider-adapter-trait">5. Provider adapter (trait)</h3>
+<p>Thay
+<code>match provider { Claude =&gt; claude::run, Codex =&gt; codex::run }</code>
+trong <code>agent.rs</code> bằng một trait:</p>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">trait</span> ProviderAdapter <span class="op">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> id(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> <span class="op">&amp;</span><span class="ot">&#39;static</span> <span class="dt">str</span><span class="op">;</span>                    <span class="co">// &quot;claude&quot;, &quot;codex&quot;, …</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> supports_resume(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> <span class="dt">bool</span><span class="op">;</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> supports_mcp(<span class="op">&amp;</span><span class="kw">self</span>) <span class="op">-&gt;</span> <span class="dt">bool</span><span class="op">;</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> build_args(<span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span> spec<span class="op">:</span> <span class="op">&amp;</span>RunSpec<span class="op">,</span> mcp<span class="op">:</span> <span class="dt">Option</span><span class="op">&lt;&amp;</span>McpServer<span class="op">&gt;</span>) <span class="op">-&gt;</span> <span class="dt">Vec</span><span class="op">&lt;</span><span class="dt">String</span><span class="op">&gt;;</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> parse_line(<span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span> line<span class="op">:</span> <span class="op">&amp;</span><span class="dt">str</span>) <span class="op">-&gt;</span> <span class="dt">Vec</span><span class="op">&lt;</span>Event<span class="op">&gt;;</span>  <span class="co">// về chung một enum Event</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> session_missing(<span class="op">&amp;</span><span class="kw">self</span><span class="op">,</span> stderr<span class="op">:</span> <span class="op">&amp;</span><span class="dt">str</span>) <span class="op">-&gt;</span> <span class="dt">bool</span><span class="op">;</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<ul>
+<li>CLI không hỗ trợ resume: lượt nào cũng seed bằng context từ DB. Lúc
+này thứ tự ổn định ở mục 1 là thứ giữ prompt cache.</li>
+<li>CLI không hỗ trợ MCP: vẫn có fact trong context (chỉ đọc), không tự
+ghi được.</li>
+<li><code>Provider</code> enum trong <code>models.rs</code> vẫn giữ cho
+config của user, map sang adapter.</li>
+</ul>
+<h2 id="hiệu-năng">Hiệu năng</h2>
+<ul>
+<li>Query SQLite lấy 20–50 message: ~1 ms, có index
+<code>(bot_id, created_at)</code>.</li>
+<li>Spawn CLI ~1 s, model trả lời vài giây: phần build context không
+đáng kể.</li>
+<li>Đường thường vẫn là <code>--resume</code>, y như hiện tại. Seed chỉ
+xảy ra khi đổi provider, mất session, đổi config: vài lần trong đời một
+bot.</li>
+<li>Ngay cả khi <code>--resume</code>, CLI vẫn gửi lại toàn bộ
+transcript lên API mỗi lượt. Context seed (summary + gần đây) thường
+<strong>nhỏ hơn</strong> transcript đầy đủ có kết quả tool.</li>
+<li>Prompt cache: phần ổn định đặt trước, gộp summary theo cụm, tóm tắt
+chạy nền.</li>
+</ul>
+<h2 id="migration-db-0007_memorysql">Migration DB:
+<code>0007_memory.sql</code></h2>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode sql"><code class="sourceCode sql"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="kw">CREATE</span> <span class="kw">TABLE</span> provider_sessions (</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    bot_id        TEXT <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>    provider      TEXT <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>    session_id    TEXT <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>    synced_until  <span class="dt">INTEGER</span> <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="dv">0</span>,</span>
+<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a>    <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (bot_id, provider)</span>
+<span id="cb4-7"><a href="#cb4-7" aria-hidden="true" tabindex="-1"></a>);</span>
+<span id="cb4-8"><a href="#cb4-8" aria-hidden="true" tabindex="-1"></a><span class="co">-- Chuyển session cũ sang. synced_until = message cuối, vì session cũ đã thấy hết.</span></span>
+<span id="cb4-9"><a href="#cb4-9" aria-hidden="true" tabindex="-1"></a><span class="kw">INSERT</span> <span class="kw">INTO</span> provider_sessions (bot_id, provider, session_id, synced_until)</span>
+<span id="cb4-10"><a href="#cb4-10" aria-hidden="true" tabindex="-1"></a><span class="kw">SELECT</span> <span class="kw">id</span>, <span class="st">&#39;claude&#39;</span>, claude_session_id,</span>
+<span id="cb4-11"><a href="#cb4-11" aria-hidden="true" tabindex="-1"></a>       <span class="fu">COALESCE</span>((<span class="kw">SELECT</span> <span class="fu">MAX</span>(created_at) <span class="kw">FROM</span> messages <span class="kw">WHERE</span> bot_id <span class="op">=</span> bots.<span class="kw">id</span>), <span class="dv">0</span>)</span>
+<span id="cb4-12"><a href="#cb4-12" aria-hidden="true" tabindex="-1"></a><span class="kw">FROM</span> bots <span class="kw">WHERE</span> claude_session_id <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>;</span>
+<span id="cb4-13"><a href="#cb4-13" aria-hidden="true" tabindex="-1"></a><span class="kw">INSERT</span> <span class="kw">INTO</span> provider_sessions (bot_id, provider, session_id, synced_until)</span>
+<span id="cb4-14"><a href="#cb4-14" aria-hidden="true" tabindex="-1"></a><span class="kw">SELECT</span> <span class="kw">id</span>, <span class="st">&#39;codex&#39;</span>, codex_session_id,</span>
+<span id="cb4-15"><a href="#cb4-15" aria-hidden="true" tabindex="-1"></a>       <span class="fu">COALESCE</span>((<span class="kw">SELECT</span> <span class="fu">MAX</span>(created_at) <span class="kw">FROM</span> messages <span class="kw">WHERE</span> bot_id <span class="op">=</span> bots.<span class="kw">id</span>), <span class="dv">0</span>)</span>
+<span id="cb4-16"><a href="#cb4-16" aria-hidden="true" tabindex="-1"></a><span class="kw">FROM</span> bots <span class="kw">WHERE</span> codex_session_id <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>;</span>
+<span id="cb4-17"><a href="#cb4-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb4-18"><a href="#cb4-18" aria-hidden="true" tabindex="-1"></a><span class="kw">CREATE</span> <span class="kw">TABLE</span> bot_memory (</span>
+<span id="cb4-19"><a href="#cb4-19" aria-hidden="true" tabindex="-1"></a>    bot_id            TEXT <span class="kw">PRIMARY</span> <span class="kw">KEY</span> <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-20"><a href="#cb4-20" aria-hidden="true" tabindex="-1"></a>    <span class="kw">summary</span>           TEXT <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="st">&#39;&#39;</span>,</span>
+<span id="cb4-21"><a href="#cb4-21" aria-hidden="true" tabindex="-1"></a>    summarized_until  <span class="dt">INTEGER</span> <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="dv">0</span>,</span>
+<span id="cb4-22"><a href="#cb4-22" aria-hidden="true" tabindex="-1"></a>    updated_at        <span class="dt">INTEGER</span> <span class="kw">NOT</span> <span class="kw">NULL</span></span>
+<span id="cb4-23"><a href="#cb4-23" aria-hidden="true" tabindex="-1"></a>);</span>
+<span id="cb4-24"><a href="#cb4-24" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb4-25"><a href="#cb4-25" aria-hidden="true" tabindex="-1"></a><span class="kw">CREATE</span> <span class="kw">TABLE</span> memories (</span>
+<span id="cb4-26"><a href="#cb4-26" aria-hidden="true" tabindex="-1"></a>    <span class="kw">id</span>          TEXT <span class="kw">PRIMARY</span> <span class="kw">KEY</span> <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-27"><a href="#cb4-27" aria-hidden="true" tabindex="-1"></a>    bot_id      TEXT <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-28"><a href="#cb4-28" aria-hidden="true" tabindex="-1"></a>    text        TEXT <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-29"><a href="#cb4-29" aria-hidden="true" tabindex="-1"></a>    created_at  <span class="dt">INTEGER</span> <span class="kw">NOT</span> <span class="kw">NULL</span>,</span>
+<span id="cb4-30"><a href="#cb4-30" aria-hidden="true" tabindex="-1"></a>    updated_at  <span class="dt">INTEGER</span> <span class="kw">NOT</span> <span class="kw">NULL</span></span>
+<span id="cb4-31"><a href="#cb4-31" aria-hidden="true" tabindex="-1"></a>);</span>
+<span id="cb4-32"><a href="#cb4-32" aria-hidden="true" tabindex="-1"></a><span class="kw">CREATE</span> <span class="kw">INDEX</span> memories_bot <span class="kw">ON</span> memories (bot_id);</span>
+<span id="cb4-33"><a href="#cb4-33" aria-hidden="true" tabindex="-1"></a><span class="kw">CREATE</span> VIRTUAL <span class="kw">TABLE</span> memories_fts <span class="kw">USING</span> fts5 (text, content <span class="op">=</span> <span class="st">&#39;memories&#39;</span>, content_rowid <span class="op">=</span> <span class="st">&#39;rowid&#39;</span>);</span>
+<span id="cb4-34"><a href="#cb4-34" aria-hidden="true" tabindex="-1"></a><span class="co">-- + trigger đồng bộ memories_fts, và trigger xóa provider_sessions / bot_memory /</span></span>
+<span id="cb4-35"><a href="#cb4-35" aria-hidden="true" tabindex="-1"></a><span class="co">--   memories khi xóa bot hoặc team (giống bots_delete_messages).</span></span></code></pre></div>
+<p>Cột <code>claude_session_id</code> / <code>codex_session_id</code>
+trên <code>bots</code> để lại một bản rồi mới xóa, cho an toàn khi
+rollback.</p>
+<h2 id="các-phase">Các phase</h2>
+<h3 id="phase-0-spike-nửa-ngày">Phase 0: Spike (nửa ngày)</h3>
+<ol type="1">
+<li>Claude: prompt seed dài (~8k token) có vấn đề gì không;
+<code>--mcp-config</code> có chạy cùng <code>--strict-mcp-config</code>
+và <code>--setting-sources ""</code> không.</li>
+<li>Codex: cấu hình MCP server qua <code>-c mcp_servers…</code> trong
+<code>codex exec</code>; có bị các flag <code>--disable …</code> trong
+<code>codex.rs:330-334</code> chặn không.</li>
+<li><code>rusqlite</code> bundled có bật FTS5 không (nếu không thì bật
+feature hoặc dùng <code>LIKE</code> tạm).</li>
+<li>Đo: thời gian lượt đầu khi seed so với resume.</li>
+</ol>
+<h3 id="phase-1-db-là-nguồn-sự-thật-quan-trọng-nhất">Phase 1: DB là
+nguồn sự thật (quan trọng nhất)</h3>
+<ul>
+<li>Migration <code>0007</code> (<code>provider_sessions</code>,
+<code>bot_memory</code>, <code>memories</code>).</li>
+<li><code>src/memory.rs</code>: <code>context()</code>,
+<code>delta()</code>, gộp dòng hoạt động tool.</li>
+<li><code>agent::run_turn</code>: logic hybrid ở mục 2; sửa nhánh
+<code>session_missing</code>.</li>
+<li><code>store.rs</code>: thay <code>session_id</code> /
+<code>set_session_id</code> / <code>forget_sessions</code> bằng API trên
+<code>provider_sessions</code>; <code>clear_messages</code> xóa thêm
+summary.</li>
+<li><code>teams::history()</code> chuyển sang dùng chung
+<code>memory::context()</code>.</li>
+<li>Test: thứ tự và cắt context; bỏ card setup; chọn đúng nhánh
+resume/delta/seed; migration chuyển session cũ đúng.</li>
+</ul>
+<p>Xong Phase 1 là đã giải quyết vấn đề 1, 2, 3 và 5.</p>
+<h3 id="phase-2-rolling-summary">Phase 2: Rolling summary</h3>
+<ul>
+<li><code>bot_memory</code> + job tóm tắt nền sau mỗi lượt.</li>
+<li>Context dùng summary + message sau
+<code>summarized_until</code>.</li>
+<li>Test: gộp theo cụm, không chạy song song hai lần cho cùng một bot,
+lỗi thì bỏ qua.</li>
+</ul>
+<h3 id="phase-3-provider-adapter">Phase 3: Provider adapter</h3>
+<ul>
+<li>Trait <code>ProviderAdapter</code>, chuyển <code>claude.rs</code>,
+<code>codex.rs</code> thành adapter.</li>
+<li><code>agent.rs</code>, <code>teams.rs</code> gọi qua trait.</li>
+<li>Test hiện có của <code>claude.rs</code> / <code>codex.rs</code>
+(args, parse line) giữ nguyên, chỉ đổi chỗ gọi.</li>
+</ul>
+<p>Xong Phase 3 là giải quyết vấn đề 4.</p>
+<h3 id="phase-4-trí-nhớ-dài-hạn-qua-mcp--ui">Phase 4: Trí nhớ dài hạn
+qua MCP + UI</h3>
+<ul>
+<li>Chế độ <code>--mcp-memory</code> trong binary Kbot (stdio JSON-RPC,
+3 tool).</li>
+<li>Adapter thêm MCP server vào args.</li>
+<li>Đoạn hướng dẫn <code>remember</code> trong system prompt.</li>
+<li>Tab Memory trong dialog Edit: sửa/xóa fact, xem/sửa summary; lưu
+xong thì reset session.</li>
+<li>e2e: bot nhớ một fact, đổi provider, hỏi lại vẫn trả lời đúng.</li>
+</ul>
+<h2 id="kiểm-thử-end-to-end">Kiểm thử end-to-end</h2>
+<ol type="1">
+<li>Chat với bot bằng Claude, nói "tên con chó của tôi là Mực". Đổi
+provider sang Codex, hỏi "con chó của tôi tên gì?" → phải trả lời
+Mực.</li>
+<li>Xóa session file của bot trong <code>~/.claude/projects/…</code>,
+hỏi lại → vẫn nhớ.</li>
+<li>Sửa instruction của bot trong dialog Edit, hỏi lại → vẫn nhớ, và
+dùng instruction mới.</li>
+<li>Clear chat → bot không còn nhớ lịch sử, nhưng vẫn nhớ fact đã
+<code>remember</code>.</li>
+<li>Chat &gt; 70 message → có summary, lượt sau vẫn nhớ chuyện đầu cuộc
+hội thoại.</li>
+<li>Xóa fact "Mực" trong tab Memory, hỏi lại → bot không còn biết tên
+con chó.</li>
+<li>Sửa summary trong tab Memory, hỏi lại → bot trả lời theo summary
+mới.</li>
+</ol>
+<h2 id="đã-chốt-2026-12-01">Đã chốt (2026-12-01)</h2>
+<table>
+<thead>
+<tr>
+<th>Câu hỏi</th>
+<th>Quyết định</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Clear chat có xóa fact dài hạn không?</td>
+<td><strong>Không.</strong> Xóa fact trong tab Memory.</td>
+</tr>
+<tr>
+<td>Trí nhớ của bot trong team</td>
+<td><strong>Mỗi bot giữ trí nhớ riêng.</strong> Team chat vẫn dùng
+context của team như hiện tại.</td>
+</tr>
+<tr>
+<td>Model dùng để tóm tắt</td>
+<td><strong>Model mà bot đang cấu hình</strong>, không thêm model
+riêng.</td>
+</tr>
+<tr>
+<td>Giới hạn context</td>
+<td>Theo số lượng (<strong>50 message</strong> gần nhất, summary ≤ 4000
+ký tự, 50 fact), chặn an toàn ~40k token. User không chỉnh. Xem mục
+1.</td>
+</tr>
+<tr>
+<td>User xem / sửa summary</td>
+<td><strong>Có</strong>, trong tab Memory. Sửa xong thì reset
+session.</td>
+</tr>
+<tr>
+<td>README</td>
+<td><strong>Sửa</strong>: nói rõ dữ liệu lưu trên máy, nhưng nội dung
+chat được gửi tới Anthropic / OpenAI mỗi lượt để model xử lý.</td>
+</tr>
+</tbody>
+</table>
+</main></body>
+</html>
