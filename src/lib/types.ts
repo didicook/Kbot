@@ -236,6 +236,63 @@ export interface TeamInfo {
   flow: Flow;
 }
 
+/** An agent in a shared file (`sharing::AgentFile`): no chats, ids or sessions. */
+export interface AgentFile {
+  name: string;
+  avatar: Avatar;
+  /** "pending": exported before setup was done; it's set up again on import. */
+  setupState: SetupState;
+  /** By name: importing uses the tag of that name, or makes it in `color`. */
+  tags: { name: string; color: string }[];
+  config: AgentConfig;
+}
+
+/** A team in a shared file (`sharing::TeamFile`). Flow nodes name members by `key`. */
+export interface TeamFile {
+  name: string;
+  purpose: string;
+  color: string;
+  mode: TeamMode;
+  flow: Flow;
+  lead: AgentFile;
+  members: { key: string; role: string; agent: AgentFile }[];
+}
+
+/** Mirrors `sharing::FORMAT` and `sharing::VERSION`. */
+export const KBOT_FORMAT = "kbot";
+export const KBOT_VERSION = 1;
+
+/** An exported agent or team, as saved to a .json file (`sharing::KbotFile`). */
+export type KbotFile = {
+  format: typeof KBOT_FORMAT;
+  version: number;
+  exportedAt: string;
+  appVersion: string;
+} & ({ kind: "agent"; agent: AgentFile } | { kind: "team"; team: TeamFile });
+
+/** A file picked in "Import…", before anything is made. */
+export interface ImportPreview {
+  file: KbotFile;
+  /** Workspace folders that aren't on this computer; they're left out. */
+  missingFolders: string[];
+}
+
+/** What an import made; `id` is the new bot or team, to open. */
+export interface Imported {
+  id: string;
+  botIds: string[];
+  teamId: string | null;
+}
+
+/** "Research Team.kbot-team.json": the name the save dialog suggests. */
+export function exportFileName(name: string, kind: "agent" | "team"): string {
+  const safe = name
+    .replace(/[^\p{L}\p{N} ._-]/gu, "-")
+    .trim()
+    .replace(/^\.+|\.+$/g, "");
+  return `${safe || kind}.kbot-${kind}.json`;
+}
+
 /** A label for grouping bots, shared by all of them. */
 export interface Tag {
   id: string;

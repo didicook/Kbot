@@ -148,7 +148,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn open_in_memory() -> Result<Self, String> {
+    pub(crate) fn open_in_memory() -> Result<Self, String> {
         Self::init(Connection::open_in_memory().map_err(err)?)
     }
 

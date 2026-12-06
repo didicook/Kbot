@@ -77,7 +77,7 @@ pub enum BotShape {
     Cross,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Avatar {
     /// A full-color bot picture.

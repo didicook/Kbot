@@ -6,7 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { mockBackend } from "./mockBackend";
 import type {
   AgentConfig,
@@ -17,6 +17,9 @@ import type {
   CodexModels,
   CodexStatus,
   Control,
+  Imported,
+  ImportPreview,
+  KbotFile,
   Message,
   MessageEvent,
   NewTeam,
@@ -29,6 +32,7 @@ import type {
   Team,
   TeamInfo,
 } from "./types";
+import { exportFileName } from "./types";
 
 export interface Backend {
   listBots(): Promise<Bot[]>;
@@ -88,6 +92,14 @@ export interface Backend {
   answerTeamTask(teamId: string, taskId: string, action: TaskAction): Promise<void>;
   /** Native folder picker; null when cancelled. */
   pickFolder(): Promise<string | null>;
+  /** Saves the bot as a shareable .json file; false when the save dialog was cancelled. */
+  exportBot(botId: string, name: string): Promise<boolean>;
+  /** Saves the team, its orchestrator, members, roles and flow as a .json file. */
+  exportTeam(teamId: string, name: string): Promise<boolean>;
+  /** Picks an exported file and reads it; null when cancelled. Rejects on a file that isn't one. */
+  pickImport(): Promise<ImportPreview | null>;
+  /** Makes new bots (and a team) from a file read by `pickImport`. */
+  importKbot(file: KbotFile): Promise<Imported>;
   onBots(cb: (bots: Bot[]) => void): () => void;
   /** All teams, with what running ones are doing (`kbot://teams`). */
   onTeams(cb: (teams: Team[]) => void): () => void;
@@ -111,6 +123,8 @@ function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
   const unlisten = listen<T>(event, (e) => cb(e.payload));
   return () => void unlisten.then((off) => off());
 }
+
+const KBOT_FILES = { name: "Kbot agent or team", extensions: ["json"] };
 
 const tauriBackend: Backend = {
   listBots: () => invoke("list_bots"),
@@ -162,6 +176,23 @@ const tauriBackend: Backend = {
     const picked = await open({ directory: true, multiple: false });
     return typeof picked === "string" ? picked : null;
   },
+  exportBot: async (botId, name) => {
+    const path = await save({ defaultPath: exportFileName(name, "agent"), filters: [KBOT_FILES] });
+    if (!path) return false;
+    await invoke("export_bot", { botId, path });
+    return true;
+  },
+  exportTeam: async (teamId, name) => {
+    const path = await save({ defaultPath: exportFileName(name, "team"), filters: [KBOT_FILES] });
+    if (!path) return false;
+    await invoke("export_team", { teamId, path });
+    return true;
+  },
+  pickImport: async () => {
+    const path = await open({ directory: false, multiple: false, filters: [KBOT_FILES] });
+    return typeof path === "string" ? invoke<ImportPreview>("read_import", { path }) : null;
+  },
+  importKbot: (file) => invoke("import_kbot", { file }),
   onBots: (cb) => subscribe("kbot://bots", cb),
   onTeams: (cb) => subscribe("kbot://teams", cb),
   onTags: (cb) => subscribe("kbot://tags", cb),
