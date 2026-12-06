@@ -28,7 +28,9 @@ name, give a picture and put to work, right from your desktop.
   with its own name, look and conversation history.
 - **Your data stays on your machine.** Kbot is a native desktop app. Your
   agents and conversations are stored in a local database on your computer and
-  are never stored in the cloud.
+  are never stored in the cloud by Kbot. To answer, each message and the
+  conversation so far are sent to the AI provider your agent uses (Anthropic
+  for Claude, OpenAI for Codex), under that provider's data policy.
 
 Agents run on [Claude Code](https://docs.claude.com/en/docs/claude-code),
 using your own Claude subscription. Built with [Tauri 2](https://tauri.app)
