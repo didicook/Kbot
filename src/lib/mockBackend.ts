@@ -88,6 +88,7 @@ const settingsListeners = new Set<(settings: AppSettings) => void>();
 const tags: Tag[] = [];
 const tagListeners = new Set<(tags: Tag[]) => void>();
 let appSettings: AppSettings = { ...DEFAULT_APP_SETTINGS };
+let sidebarTag: string | null = null;
 let viewing: string | null = null;
 
 const wanted = new URLSearchParams(location.search).get("claude");
@@ -1339,6 +1340,10 @@ export const mockBackend: Backend = {
     appSettings = { ...settings, defaultModel, codexModel };
     settingsListeners.forEach((cb) => cb({ ...appSettings }));
     return { ...appSettings };
+  },
+  getSidebarTag: async () => sidebarTag,
+  setSidebarTag: async (tagId) => {
+    sidebarTag = tagId;
   },
   listTeams: async () => listTeams(),
   createTeam: async (input) => {

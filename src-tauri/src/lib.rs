@@ -115,6 +115,8 @@ pub fn run() {
             commands::set_viewing,
             commands::get_app_settings,
             commands::update_app_settings,
+            commands::get_sidebar_tag,
+            commands::set_sidebar_tag,
             commands::list_teams,
             commands::create_team,
             commands::update_team,

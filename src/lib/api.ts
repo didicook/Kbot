@@ -73,6 +73,9 @@ export interface Backend {
   setViewing(botId: string | null): Promise<void>;
   getAppSettings(): Promise<AppSettings>;
   updateAppSettings(settings: AppSettings): Promise<AppSettings>;
+  /** The tag chip picked under Search, kept across launches; null = "All". */
+  getSidebarTag(): Promise<string | null>;
+  setSidebarTag(tagId: string | null): Promise<void>;
   listTeams(): Promise<Team[]>;
   createTeam(team: NewTeam): Promise<Team>;
   updateTeam(teamId: string, info: TeamInfo): Promise<Team>;
@@ -158,6 +161,8 @@ const tauriBackend: Backend = {
   setViewing: (botId) => invoke("set_viewing", { botId }),
   getAppSettings: () => invoke("get_app_settings"),
   updateAppSettings: (settings) => invoke("update_app_settings", { settings }),
+  getSidebarTag: () => invoke("get_sidebar_tag"),
+  setSidebarTag: (tagId) => invoke("set_sidebar_tag", { tagId }),
   listTeams: () => invoke("list_teams"),
   createTeam: (team) => invoke("create_team", { team }),
   updateTeam: (teamId, info) => invoke("update_team", { teamId, info }),

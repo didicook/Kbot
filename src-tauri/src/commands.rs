@@ -464,6 +464,18 @@ pub fn get_app_settings(state: State<AppState>) -> AppSettings {
     state.store.lock().unwrap().app_settings()
 }
 
+/// The tag chip picked under Search, kept across launches; `None` = "All".
+#[tauri::command]
+pub fn get_sidebar_tag(state: State<AppState>) -> Option<String> {
+    state.store.lock().unwrap().sidebar_tag()
+}
+
+#[tauri::command]
+pub fn set_sidebar_tag(state: State<AppState>, tag_id: Option<String>) -> CmdResult<()> {
+    state.store.lock().unwrap().set_sidebar_tag(tag_id.as_deref())?;
+    Ok(())
+}
+
 /// Saves Kbot > Settings… and tells every window (the provider decides
 /// which Connect screen and model field show).
 #[tauri::command]

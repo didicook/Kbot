@@ -55,8 +55,9 @@ export function Sidebar({
 }) {
   const tags = useTags();
   const [query, setQuery] = useState("");
-  // The tag chip picked under Search; forgotten if the tag is deleted.
-  const [tagId, setTagId] = useState<string>();
+  // The tag chip picked under Search, remembered across launches; if the tag
+  // is deleted (or not loaded yet), every bot shows.
+  const [tagId, setTagId] = useSavedTagId();
   const filter = tags.find((t) => t.id === tagId);
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -170,7 +171,7 @@ export function Sidebar({
   );
 }
 
-/** Tag chips under Search; picking one shows only the bots with that tag. */
+/** Tag chips under Search: "All" shows every bot, a tag only the bots with it. */
 function TagFilter({
   tags,
   selected,
@@ -180,8 +181,20 @@ function TagFilter({
   selected: string | undefined;
   onSelect: (id: string | undefined) => void;
 }) {
+  const all = selected === undefined;
   return (
     <div role="group" aria-label="Filter by tag" className="-mt-1 flex flex-wrap gap-1.5 px-0.5">
+      <button
+        type="button"
+        aria-pressed={all}
+        onClick={() => onSelect(undefined)}
+        style={all ? undefined : tagStyle(ALL_COLOR)}
+        className={`shrink-0 rounded-full px-2.5 py-[3px] text-[12px] font-medium ${
+          all ? "bg-ink-strong text-surface" : "tag-tint hover:brightness-95"
+        }`}
+      >
+        All
+      </button>
       {tags.map((tag) => {
         const on = tag.id === selected;
         return (
@@ -201,6 +214,34 @@ function TagFilter({
       })}
     </div>
   );
+}
+
+/** The "All" chip's tint when it's not picked: a neutral gray. */
+const ALL_COLOR = "#8f8f8c";
+/**
+ * The tag id picked under Search, saved in kbot.db so it survives a quit right
+ * after picking; undefined is "All".
+ */
+function useSavedTagId() {
+  const [tagId, setTagId] = useState<string>();
+  // A pick made before the saved one loads wins over it.
+  const picked = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    backend
+      .getSidebarTag()
+      .then((id) => alive && !picked.current && setTagId(id ?? undefined))
+      .catch((e) => console.error(e));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const pick = (id: string | undefined) => {
+    picked.current = true;
+    setTagId(id);
+    backend.setSidebarTag(id ?? null).catch((e) => console.error(e));
+  };
+  return [tagId, pick] as const;
 }
 
 const DEFAULT_WIDTH = 290;

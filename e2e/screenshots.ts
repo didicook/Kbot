@@ -1,4 +1,4 @@
-// Regenerates the README screenshots in docs/screenshots from the real app.
+// Regenerates the README screenshots in specs/docs/screenshots from the real app.
 //
 // Run with `npm run screenshots`.
 
@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { button, createBot, launch, send, sidebarRow, waitForText } from "./app.ts";
 
-const OUT = join(import.meta.dirname, "../docs/screenshots");
+const OUT = join(import.meta.dirname, "../specs/docs/screenshots");
 mkdirSync(OUT, { recursive: true });
 
 const dataDir = mkdtempSync(join(tmpdir(), "kbot-shots-"));
