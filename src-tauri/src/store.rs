@@ -619,6 +619,15 @@ impl Store {
             .map_err(err)
     }
 
+    /// The tag picked to filter the sidebar; `None` = "All".
+    pub fn sidebar_tag(&self) -> Option<String> {
+        self.app_setting("sidebar_tag").filter(|t| !t.is_empty())
+    }
+
+    pub fn set_sidebar_tag(&self, tag_id: Option<&str>) -> Result<(), String> {
+        self.set_app_setting("sidebar_tag", tag_id.unwrap_or(""))
+    }
+
     /// A setting saved with `to_text`; `None` when missing or unknown.
     fn app_setting_enum<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         serde_json::from_value(self.app_setting(key)?.into()).ok()
@@ -709,6 +718,16 @@ mod tests {
         assert_eq!(store.app_settings(), saved);
         store.set_app_settings(&AppSettings { codex_model: None, ..saved }).unwrap();
         assert_eq!(store.app_settings().codex_model, None);
+    }
+
+    #[test]
+    fn sidebar_tag_is_saved_and_cleared() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.sidebar_tag(), None);
+        store.set_sidebar_tag(Some("tag-1")).unwrap();
+        assert_eq!(store.sidebar_tag().as_deref(), Some("tag-1"));
+        store.set_sidebar_tag(None).unwrap();
+        assert_eq!(store.sidebar_tag(), None);
     }
 
     #[test]
