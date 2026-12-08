@@ -15,9 +15,9 @@ name, give a picture and put to work, right from your desktop.
 
 | Build your agent | Put it to work |
 | --- | --- |
-| ![Create New Bot dialog](docs/screenshots/new-bot.png) | ![Chat with a bot](docs/screenshots/chat.png) |
+| ![Create New Bot dialog](specs/docs/screenshots/new-bot.png) | ![Chat with a bot](specs/docs/screenshots/chat.png) |
 
-<p align="center"><img src="docs/screenshots/empty.png" alt="First launch" width="49%"></p>
+<p align="center"><img src="specs/docs/screenshots/empty.png" alt="First launch" width="49%"></p>
 
 ## Why Kbot
 
@@ -141,7 +141,7 @@ src-tauri/
   src/runs.rs            one run per bot at a time, cancellation
 e2e/                     end-to-end tests, fake `claude` CLI, screenshot script
 icon.png                 the logo; app icons in src-tauri/icons/ are generated from it
-docs/screenshots/        README images
+specs/docs/screenshots/  README images
 ```
 
 ## Database and migrations
