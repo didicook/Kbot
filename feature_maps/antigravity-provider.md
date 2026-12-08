@@ -1,6 +1,6 @@
 # Antigravity as an AI agent
 
-> Not released yet · Bots can run on Google's Antigravity CLI (`agy`) as a third AI agent next to Claude and Codex, picked in Settings › AI Providers or per bot in Edit › AI Provider. Claude stays the default.
+> Released in v1.0.6 · Bots can run on Google's Antigravity CLI (`agy`) as a third AI agent next to Claude and Codex, picked in Settings › AI Providers or per bot in Edit › AI Provider. Claude stays the default.
 
 ## What it does
 - Settings › AI Providers › AI agent has three choices: **Claude** (default), **Codex** and **Antigravity**.

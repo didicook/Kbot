@@ -1,6 +1,6 @@
 # Feature maps
 
-One file per feature from the Kbot release notes (1.0.0 to 1.0.5). Each one says what the feature does, how it works end to end, which files and symbols to open, and which e2e tests cover it.
+One file per feature from the Kbot release notes (1.0.0 to 1.0.6). Each one says what the feature does, how it works end to end, which files and symbols to open, and which e2e tests cover it.
 
 Read the feature's file before changing it. Then run only the tests it lists.
 
@@ -22,7 +22,7 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [Agent Teams](agent-teams.md) | 1.0.4 | 1 |
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
-| [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
+| [Antigravity as an AI agent](antigravity-provider.md) | 1.0.6 | 3 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 

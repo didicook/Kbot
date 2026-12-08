@@ -181,9 +181,9 @@ try { var t = localStorage.getItem('kbot-theme'); if (t) document.documentElemen
     <h1>Don't just chat with AI. <span>Put it to work.</span></h1>
     <p class="lead">Kbot is a desktop app for personal AI agents. Make a bot for a job, and it chats with you, runs every morning, follows a schedule, or works with other bots as a team. It runs on Claude or Codex, and your bots and chats are stored on your computer.</p>
     <div class="ctas">
-      <a class="btn primary" href="https://github.com/didicook/Kbot/releases/download/v1.0.5/Kbot_1.0.5_universal.dmg">
+      <a class="btn primary" href="https://github.com/didicook/Kbot/releases/download/v1.0.6/Kbot_1.0.6_universal.dmg">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c-.02-2.3 1.88-3.4 1.96-3.46-1.07-1.56-2.73-1.78-3.32-1.8-1.41-.14-2.76.83-3.47.83-.72 0-1.82-.81-2.99-.79-1.54.02-2.96.9-3.75 2.27-1.6 2.78-.41 6.89 1.15 9.14.76 1.1 1.67 2.34 2.86 2.3 1.15-.05 1.58-.74 2.97-.74 1.38 0 1.77.74 2.98.72 1.24-.02 2.02-1.12 2.77-2.23.88-1.28 1.24-2.52 1.26-2.59-.03-.01-2.41-.93-2.44-3.65zM14.1 5.86c.63-.77 1.06-1.83.94-2.9-.91.04-2.02.61-2.67 1.37-.58.67-1.1 1.76-.96 2.8 1.02.08 2.06-.52 2.69-1.27z"/></svg>
-        Download for macOS <small>v1.0.5</small>
+        Download for macOS <small>v1.0.6</small>
       </a>
       <span class="btn disabled" aria-disabled="true">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5 10.5 4.5v7H3zm0 13 7.5 1v-7H3zm8.5 1.1L21 21v-8.5h-9.5zm0-15.2V11.5H21V3z"/></svg>
@@ -371,6 +371,12 @@ try { var t = localStorage.getItem('kbot-theme'); if (t) document.documentElemen
         <p>Give any bot its own provider, model and effort in Edit › AI Provider. Chats, jobs and teams all use it, and changing it keeps the conversation.</p>
         <span class="since">1.0.5</span>
       </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8l-6.2 4.5 2.4-7.4L2 9.4h7.6z"/></svg></div>
+        <h3>Run on Antigravity</h3>
+        <p>A third AI agent next to Claude and Codex: Google's Antigravity CLI (<code>agy</code>) with your Google account. Pick its models in Settings › AI Providers or for one bot.</p>
+        <span class="since">1.0.6</span>
+      </div>
     </div>
   </div>
 </section>
@@ -384,7 +390,16 @@ try { var t = localStorage.getItem('kbot-theme'); if (t) document.documentElemen
     </div>
     <ol class="timeline">
       <li>
-        <div class="ver"><h3>1.0.5</h3><time datetime="2026-11-13">Nov 13, 2026</time><span class="tag">Latest</span></div>
+        <div class="ver"><h3>1.0.6</h3><time datetime="2026-12-08">Dec 8, 2026</time><span class="tag">Latest</span></div>
+        <ul>
+          <li><b>Run on Antigravity.</b> Pick Claude, Codex or Antigravity (Google's <code>agy</code> CLI) in Settings › AI Providers, or for one bot in Edit › AI Provider. Claude is still the default.</li>
+          <li>The Antigravity model list comes from your account, one row per model, and Reasoning effort sets how long it thinks. Connect Antigravity shows the steps until <code>agy</code> is installed and signed in.</li>
+          <li>Each bot keeps its own Antigravity conversation, so switching providers and back picks up where it left off.</li>
+          <li>Also new: export agents and teams to a file and import them back, a chat box that takes more than one line, replies that use the whole chat width with tables drawn as grids, and an "All" tag chip that remembers your pick.</li>
+        </ul>
+      </li>
+      <li>
+        <div class="ver"><h3>1.0.5</h3><time datetime="2026-11-13">Nov 13, 2026</time></div>
         <ul>
           <li><b>Each bot picks its own AI.</b> A new AI Provider tab in Edit sets the provider (Claude or Codex), model and reasoning effort for one bot. "Use Kbot Settings" goes back to the app default.</li>
           <li>Chats, jobs, onboarding and team planning all run on the bot's own choice. Changing only the model keeps the conversation.</li>
@@ -447,7 +462,7 @@ try { var t = localStorage.getItem('kbot-theme'); if (t) document.documentElemen
       <div class="card">
         <h3><span class="num" style="display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:var(--accent-soft);color:var(--accent);font-size:13px">1</span>Download and install</h3>
         <ol>
-          <li><a href="https://github.com/didicook/Kbot/releases/download/v1.0.5/Kbot_1.0.5_universal.dmg">Download Kbot_1.0.5_universal.dmg</a>.</li>
+          <li><a href="https://github.com/didicook/Kbot/releases/download/v1.0.6/Kbot_1.0.6_universal.dmg">Download Kbot_1.0.6_universal.dmg</a>.</li>
           <li>Open it and drag <b>Kbot</b> into <b>Applications</b>.</li>
         </ol>
       </div>
@@ -480,7 +495,7 @@ codex login</code></pre>
     <h2>Put your first bot to work</h2>
     <p>Free and open source under the MIT license.</p>
     <div class="ctas">
-      <a class="btn primary" href="https://github.com/didicook/Kbot/releases/download/v1.0.5/Kbot_1.0.5_universal.dmg">
+      <a class="btn primary" href="https://github.com/didicook/Kbot/releases/download/v1.0.6/Kbot_1.0.6_universal.dmg">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c-.02-2.3 1.88-3.4 1.96-3.46-1.07-1.56-2.73-1.78-3.32-1.8-1.41-.14-2.76.83-3.47.83-.72 0-1.82-.81-2.99-.79-1.54.02-2.96.9-3.75 2.27-1.6 2.78-.41 6.89 1.15 9.14.76 1.1 1.67 2.34 2.86 2.3 1.15-.05 1.58-.74 2.97-.74 1.38 0 1.77.74 2.98.72 1.24-.02 2.02-1.12 2.77-2.23.88-1.28 1.24-2.52 1.26-2.59-.03-.01-2.41-.93-2.44-3.65zM14.1 5.86c.63-.77 1.06-1.83.94-2.9-.91.04-2.02.61-2.67 1.37-.58.67-1.1 1.76-.96 2.8 1.02.08 2.06-.52 2.69-1.27z"/></svg>
         Download for macOS
       </a>
