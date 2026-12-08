@@ -137,7 +137,13 @@ function AgentCard({ agent, avatar, role }: { agent: AgentFile; avatar: ReactNod
     c.webAccess && "Web access",
     c.extendedTools && "MCP servers & tools",
     c.workspaceFolders.length > 0 && (c.workspaceFolders.length === 1 ? "1 folder" : `${c.workspaceFolders.length} folders`),
-    c.provider === "codex" ? `Codex${c.codexModel ? ` · ${c.codexModel}` : ""}` : c.model ? claudeModelName(c.model) : c.provider === "claude" && "Claude",
+    c.provider === "codex"
+      ? `Codex${c.codexModel ? ` · ${c.codexModel}` : ""}`
+      : c.provider === "antigravity"
+        ? `Antigravity${c.antigravityModel ? ` · ${c.antigravityModel}` : ""}`
+        : c.model
+          ? claudeModelName(c.model)
+          : c.provider === "claude" && "Claude",
     c.effort && `${c.effort[0].toUpperCase()}${c.effort.slice(1)} effort`,
   ].filter((p): p is string => !!p);
   return (

@@ -2,12 +2,15 @@
 // behaviour of src-tauri/src/{store,commands,agent,setup}.rs closely enough
 // for UI work. `?claude=loggedOut` (or notInstalled / notSubscription) shows
 // the Connect Claude screen, `?codex=loggedOut` (or notInstalled) the Connect
-// Codex one once Codex is picked in Settings.
+// Codex one once Codex is picked in Settings, `?antigravity=loggedOut` (or
+// notInstalled) the Connect Antigravity one once Antigravity is picked.
 
 import type { Backend } from "./api";
 import {
   type AgentConfig,
   type AgentFile,
+  type AntigravityModels,
+  type AntigravityStatus,
   type AppSettings,
   type Bot,
   type BotImage,
@@ -109,6 +112,19 @@ const CODEX_MODELS: CodexModels = {
     { id: "gpt-5.2", description: "General reasoning, research and writing" },
     { id: "gpt-5.1-codex-max", description: "Long, multi-step tasks. Slower" },
     { id: "gpt-5.1-codex-mini", description: "Faster and cheaper, for light tasks" },
+  ],
+};
+
+const wantedAgy = new URLSearchParams(location.search).get("antigravity");
+let antigravity: AntigravityStatus =
+  wantedAgy === "notInstalled" || wantedAgy === "loggedOut" ? { state: wantedAgy } : { state: "ready" };
+const ANTIGRAVITY_MODELS: AntigravityModels = {
+  configured: "Gemini 4 Hydrogen (High)",
+  models: [
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+    { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
   ],
 };
 
@@ -399,8 +415,8 @@ function setupCommand(botId: string) {
   // Like `setup::has_setup`: team members and bots with instructions are set up too.
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
-    const { provider, model, codexModel, effort } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, effort };
+    const { provider, model, codexModel, antigravityModel, effort } = b.config;
+    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -1156,6 +1172,16 @@ export const mockBackend: Backend = {
     return codex;
   },
   codexModels: async () => structuredClone(CODEX_MODELS),
+  antigravityStatus: async (refresh) => {
+    await new Promise((r) => setTimeout(r, 300));
+    if (refresh) antigravity = { state: "ready" };
+    return antigravity;
+  },
+  antigravityModels: async () => {
+    // `agy models` asks Google's servers.
+    await new Promise((r) => setTimeout(r, 600));
+    return structuredClone(ANTIGRAVITY_MODELS);
+  },
   runningBots: async () => [...running.keys()],
   cancelRun: async (botId) => {
     running.get(botId)?.();
@@ -1337,7 +1363,8 @@ export const mockBackend: Backend = {
     const defaultModel = settings.defaultModel.trim();
     if (!defaultModel) throw new Error("Choose a model");
     const codexModel = settings.codexModel?.trim() || null;
-    appSettings = { ...settings, defaultModel, codexModel };
+    const antigravityModel = settings.antigravityModel?.trim() || null;
+    appSettings = { ...settings, defaultModel, codexModel, antigravityModel };
     settingsListeners.forEach((cb) => cb({ ...appSettings }));
     return { ...appSettings };
   },
@@ -1586,6 +1613,7 @@ export const mockBackend: Backend = {
   },
   onClaudeStatus: () => () => {},
   onCodexStatus: () => () => {},
+  onAntigravityStatus: () => () => {},
   onAppSettings: (cb) => {
     settingsListeners.add(cb);
     return () => settingsListeners.delete(cb);

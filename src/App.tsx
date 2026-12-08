@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AppSettingsDialog } from "./components/AppSettingsDialog";
 import { ChatView } from "./components/ChatView";
+import { ConnectAntigravity } from "./components/ConnectAntigravity";
 import { ConnectClaude } from "./components/ConnectClaude";
 import { ConnectCodex } from "./components/ConnectCodex";
 import { ImportDialog } from "./components/ImportDialog";
@@ -11,6 +12,7 @@ import { TeamChatView } from "./components/teams/TeamChatView";
 import { TeamSettingsDialog, type TeamSettingsTab } from "./components/teams/TeamSettingsDialog";
 import { backend, errorText } from "./lib/api";
 import {
+  useAntigravityStatus,
   useAppSettings,
   useBots,
   useClaudeStatus,
@@ -29,6 +31,7 @@ export default function App() {
   const settings = useAppSettings();
   const claude = useClaudeStatus(settings?.provider === "claude");
   const codex = useCodexStatus(settings?.provider === "codex");
+  const antigravity = useAntigravityStatus(settings?.provider === "antigravity");
   const focused = useWindowFocused();
   const [selectedId, setSelectedId] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -95,6 +98,13 @@ export default function App() {
       <ConnectClaude status={claude.status} checking={claude.checking} onCheck={claude.check} onSettings={() => setSettingsOpen(true)} />
     ) : codex.status && codex.status.state !== "ready" ? (
       <ConnectCodex status={codex.status} checking={codex.checking} onCheck={codex.check} onSettings={() => setSettingsOpen(true)} />
+    ) : antigravity.status && antigravity.status.state !== "ready" ? (
+      <ConnectAntigravity
+        status={antigravity.status}
+        checking={antigravity.checking}
+        onCheck={antigravity.check}
+        onSettings={() => setSettingsOpen(true)}
+      />
     ) : null;
   const chatShown = !!(selected || selectedTeam) && !connect;
 

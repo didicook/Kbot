@@ -22,12 +22,13 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [Agent Teams](agent-teams.md) | 1.0.4 | 1 |
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
+| [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 
 ## Running e2e tests
 
-The tests drive the real app through WebDriver, with `e2e/fake-claude.ts` in place of the `claude` CLI. There is no fake Codex.
+The tests drive the real app through WebDriver, with `e2e/fake-claude.ts` in place of the `claude` CLI and `e2e/fake-agy.ts` in place of Antigravity's `agy`. There is no fake Codex.
 
 ```sh
 npm run test:e2e                      # everything
@@ -45,6 +46,9 @@ Use this when a test fails, or to see what a test protects.
 
 | Test file | Test | Features |
 |---|---|---|
+| `antigravity.test.ts` | Antigravity is picked in Settings, then a new bot is set up and chats through agy | antigravity-provider, setup-in-chat |
+| `antigravity.test.ts` | Connect Antigravity is shown until agy is signed in | antigravity-provider |
+| `antigravity.test.ts` | a bot runs on its own Antigravity model while Kbot stays on Claude, and a lost conversation starts over | antigravity-provider, ai-model-per-bot |
 | `app-settings.test.ts` | runs use Sonnet 5.5 until another default model is saved | claude-or-codex-dark-mode, ai-model-per-bot |
 | `chat-menu.test.ts` | clearing a chat deletes its messages and starts a new Claude session | chat-commands, personal-agents, setup-in-chat, local-data |
 | `chat-menu.test.ts` | deleting a chat removes the bot, its Claude Code state, and opens another one | chat-commands, local-data |
@@ -68,7 +72,7 @@ Use this when a test fails, or to see what a test protects.
 Each feature file's Notes has the details. The largest gaps:
 
 - **Agent Teams:** no test runs a team. Planning, review, the Plan card controls, @mentions, Team settings and disbanding are covered only by Rust unit tests in `teams.rs`.
-- **Codex:** never tested end to end. The AI Provider tab in Edit, dark mode and resizing the sidebar have no e2e tests either.
+- **Codex:** never tested end to end. Dark mode and resizing the sidebar have no e2e tests either.
 - **Dock badge:** WebDriver can't read it, so it isn't tested.
 - **Scheduler:** daily and interval jobs firing on time are tested only by unit tests in `scheduler.rs`.
 

@@ -18,7 +18,7 @@ export function ConnectClaude({
   status: Exclude<ClaudeStatus, { state: "ready" }>;
   checking: boolean;
   onCheck: () => void;
-  /** Opens Kbot > Settings…, where Codex can be picked instead. */
+  /** Opens Kbot > Settings…, where Codex or Antigravity can be picked instead. */
   onSettings: () => void;
 }) {
   return (
@@ -30,7 +30,7 @@ export function ConnectClaude({
           sent anywhere else, and API keys are never used.
         </p>
         <Steps status={status} />
-        <Actions checking={checking} onCheck={onCheck} onSettings={onSettings} other="Use Codex instead" />
+        <Actions checking={checking} onCheck={onCheck} onSettings={onSettings} other="Use another AI agent" />
       </div>
     </main>
   );

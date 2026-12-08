@@ -67,7 +67,7 @@ npm run build:e2e
 node --test --test-concurrency=1 --test-name-pattern="runs use Sonnet 5.5|exported to a file and imported as a new bot" e2e/app-settings.test.ts e2e/sharing.test.ts
 ```
 
-No e2e test uses the Edit › AI Provider tab or runs a bot on its own provider, model or effort. Also untested end to end: "Use Kbot Settings", keeping the session after an AI-only change, and the "isn't set up yet" message. The resolution rules have a Rust unit test (`cd src-tauri && cargo test a_bot_overrides`), and per-provider sessions have `store.rs` `sessions_are_kept_per_provider`.
+`e2e/antigravity.test.ts` uses the Edit › AI Provider tab to run a bot on Antigravity and back on Kbot Settings (see [antigravity-provider.md](antigravity-provider.md)). No e2e test runs a bot on its own Claude or Codex model or effort. Also untested end to end: "Use Kbot Settings", keeping the session after an AI-only change, and the "isn't set up yet" message. The resolution rules have a Rust unit test (`cd src-tauri && cargo test a_bot_overrides`), and per-provider sessions have `store.rs` `sessions_are_kept_per_provider`.
 
 ## Notes
 - The Connect Claude / Connect Codex screen follows only the app-wide provider. A bot on another provider that isn't ready fails in its chat with the message above. It is not blocked up front.
