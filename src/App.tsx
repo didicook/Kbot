@@ -1,15 +1,18 @@
 import { useEffect, useState } from "react";
 import { AppSettingsDialog } from "./components/AppSettingsDialog";
 import { ChatView } from "./components/ChatView";
+import { ConnectAntigravity } from "./components/ConnectAntigravity";
 import { ConnectClaude } from "./components/ConnectClaude";
 import { ConnectCodex } from "./components/ConnectCodex";
+import { ImportDialog } from "./components/ImportDialog";
 import { NewBotModal } from "./components/NewBotModal";
 import { Sidebar } from "./components/Sidebar";
 import { NewTeamWizard } from "./components/teams/NewTeamWizard";
 import { TeamChatView } from "./components/teams/TeamChatView";
 import { TeamSettingsDialog, type TeamSettingsTab } from "./components/teams/TeamSettingsDialog";
-import { backend } from "./lib/api";
+import { backend, errorText } from "./lib/api";
 import {
+  useAntigravityStatus,
   useAppSettings,
   useBots,
   useClaudeStatus,
@@ -19,6 +22,7 @@ import {
   useWindowFocused,
 } from "./lib/hooks";
 import { applyTheme } from "./lib/theme";
+import type { ImportPreview } from "./lib/types";
 
 export default function App() {
   const bots = useBots();
@@ -27,6 +31,7 @@ export default function App() {
   const settings = useAppSettings();
   const claude = useClaudeStatus(settings?.provider === "claude");
   const codex = useCodexStatus(settings?.provider === "codex");
+  const antigravity = useAntigravityStatus(settings?.provider === "antigravity");
   const focused = useWindowFocused();
   const [selectedId, setSelectedId] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -34,6 +39,13 @@ export default function App() {
   // "New team", with the bot it starts from ("New team with this bot…").
   const [newTeam, setNewTeam] = useState<{ botId?: string }>();
   const [teamSettings, setTeamSettings] = useState<{ teamId: string; tab?: TeamSettingsTab }>();
+  const [importing, setImporting] = useState<ImportPreview | { error: string }>();
+  // "Import…": the file picker, then what's in the file. Cancelling the picker keeps what was open.
+  const pickImport = () =>
+    void backend
+      .pickImport()
+      .then((picked) => picked && setImporting(picked))
+      .catch((e) => setImporting({ error: errorText(e) }));
 
   // A team's orchestrator is talked to in the team chat.
   const select = (id: string) => setSelectedId(teams.find((t) => t.leadId === id)?.id ?? id);
@@ -86,6 +98,13 @@ export default function App() {
       <ConnectClaude status={claude.status} checking={claude.checking} onCheck={claude.check} onSettings={() => setSettingsOpen(true)} />
     ) : codex.status && codex.status.state !== "ready" ? (
       <ConnectCodex status={codex.status} checking={codex.checking} onCheck={codex.check} onSettings={() => setSettingsOpen(true)} />
+    ) : antigravity.status && antigravity.status.state !== "ready" ? (
+      <ConnectAntigravity
+        status={antigravity.status}
+        checking={antigravity.checking}
+        onCheck={antigravity.check}
+        onSettings={() => setSettingsOpen(true)}
+      />
     ) : null;
   const chatShown = !!(selected || selectedTeam) && !connect;
 
@@ -106,6 +125,7 @@ export default function App() {
         onNewBot={() => setCreating(true)}
         onNewTeam={(botId) => setNewTeam({ botId })}
         onTeamSettings={(teamId) => setTeamSettings({ teamId })}
+        onImport={pickImport}
       />
       {connect ? (
         connect
@@ -137,6 +157,9 @@ export default function App() {
               >
                 Create New Bot
               </button>
+              <button type="button" onClick={pickImport} className="text-[13px] font-medium text-subtle hover:text-ink">
+                or import an agent or team
+              </button>
             </>
           )}
         </main>
@@ -147,6 +170,17 @@ export default function App() {
           onCreated={(bot) => {
             setCreating(false);
             setSelectedId(bot.id);
+          }}
+        />
+      )}
+      {importing && (
+        <ImportDialog
+          picked={importing}
+          onPickAgain={pickImport}
+          onClose={() => setImporting(undefined)}
+          onImported={(result) => {
+            setImporting(undefined);
+            setSelectedId(result.id);
           }}
         />
       )}

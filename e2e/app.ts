@@ -16,10 +16,14 @@ const PORT = 4455;
 /** Stands in for Claude Code; see the file for the env vars it reads. */
 export const FAKE_CLAUDE = join(import.meta.dirname, "fake-claude.ts");
 
+/** Stands in for the Antigravity CLI (`agy`); see the file for the env vars it reads. */
+export const FAKE_AGY = join(import.meta.dirname, "fake-agy.ts");
+
 /**
  * Starts the app with its database in `dataDir` and opens a WebDriver session
  * to its window. Claude Code is replaced by `fake-claude.ts`; `env` adds or
- * overrides variables (e.g. FAKE_CLAUDE_STATE).
+ * overrides variables (e.g. FAKE_CLAUDE_STATE). Antigravity's `agy` is replaced
+ * by `fake-agy.ts`.
  */
 export async function launch(dataDir: string, env: Record<string, string> = {}) {
   const app: ChildProcess = spawn(APP, {
@@ -28,6 +32,8 @@ export async function launch(dataDir: string, env: Record<string, string> = {}) 
       KBOT_DATA_DIR: dataDir,
       TAURI_WEBDRIVER_PORT: String(PORT),
       KBOT_CLAUDE_BIN: FAKE_CLAUDE,
+      // Never the user's real `agy`, even in tests that don't pick Antigravity.
+      KBOT_AGY_BIN: FAKE_AGY,
       ...env,
     },
     stdio: "inherit",
@@ -88,7 +94,7 @@ export const button = (label: string) => `(//button[normalize-space()="${label}"
 
 /** Types into the composer and sends. */
 export async function send(browser: Browser, botName: string, text: string) {
-  await browser.$(`input[placeholder="Message ${botName}"]`).setValue(text);
+  await browser.$(`textarea[placeholder="Message ${botName}"]`).setValue(text);
   await browser.$('button[aria-label="Send"]').click();
 }
 

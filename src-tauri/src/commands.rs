@@ -7,6 +7,7 @@ use tauri::{AppHandle, State};
 
 use crate::agent::{self, Trigger};
 use crate::claude::{self, ClaudeStatus};
+use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
 use crate::models::{
@@ -14,6 +15,7 @@ use crate::models::{
     PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
 };
 use crate::setup;
+use crate::sharing;
 use crate::store::Store;
 use crate::teams::{self, Signal};
 use crate::AppState;
@@ -199,6 +201,18 @@ pub async fn codex_models() -> CodexModels {
     tauri::async_runtime::spawn_blocking(codex::models).await.unwrap_or(CodexModels { configured: None, models: Vec::new() })
 }
 
+/// Whether the Antigravity CLI (`agy`) is installed and signed in; `refresh` skips the cache.
+#[tauri::command]
+pub async fn antigravity_status(app: AppHandle, refresh: bool) -> AntigravityStatus {
+    antigravity::status(&app, refresh).await
+}
+
+/// The Antigravity models to offer in Kbot > Settings… (asks `agy models`).
+#[tauri::command]
+pub async fn antigravity_models(app: AppHandle) -> AntigravityModels {
+    antigravity::models(&app).await
+}
+
 /// Bots with a reply, job or setup step in progress.
 #[tauri::command]
 pub fn running_bots(state: State<AppState>) -> Vec<String> {
@@ -306,6 +320,7 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     let clean = |model: Option<String>| model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     config.model = clean(config.model);
     config.codex_model = clean(config.codex_model);
+    config.antigravity_model = clean(config.antigravity_model);
     if let Some(schedule) = &config.schedule {
         schedule.validate()?;
     }
@@ -325,6 +340,7 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
                 provider: None,
                 model: None,
                 codex_model: None,
+                antigravity_model: None,
                 effort: None,
                 ..c.clone()
             };
@@ -463,6 +479,18 @@ pub fn get_app_settings(state: State<AppState>) -> AppSettings {
     state.store.lock().unwrap().app_settings()
 }
 
+/// The tag chip picked under Search, kept across launches; `None` = "All".
+#[tauri::command]
+pub fn get_sidebar_tag(state: State<AppState>) -> Option<String> {
+    state.store.lock().unwrap().sidebar_tag()
+}
+
+#[tauri::command]
+pub fn set_sidebar_tag(state: State<AppState>, tag_id: Option<String>) -> CmdResult<()> {
+    state.store.lock().unwrap().set_sidebar_tag(tag_id.as_deref())?;
+    Ok(())
+}
+
 /// Saves Kbot > Settings… and tells every window (the provider decides
 /// which Connect screen and model field show).
 #[tauri::command]
@@ -471,10 +499,12 @@ pub fn update_app_settings(app: AppHandle, state: State<AppState>, settings: App
     if default_model.is_empty() {
         return Err("Choose a model".into());
     }
-    let codex_model = settings.codex_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let clean = |model: Option<String>| model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let codex_model = clean(settings.codex_model.clone());
+    let antigravity_model = clean(settings.antigravity_model.clone());
     let saved = {
         let store = state.store.lock().unwrap();
-        store.set_app_settings(&AppSettings { default_model, codex_model, ..settings })?;
+        store.set_app_settings(&AppSettings { default_model, codex_model, antigravity_model, ..settings })?;
         store.app_settings()
     };
     events::settings_changed(&app, &saved);
@@ -860,4 +890,71 @@ pub fn edit_team_plan(state: State<AppState>, team_id: String, edits: Vec<PlanEd
 #[tauri::command]
 pub fn answer_team_task(state: State<AppState>, team_id: String, task_id: String, action: TaskAction) -> CmdResult<()> {
     state.teams.send(&team_id, Signal::Answer { task_id, action }).then_some(()).ok_or(NOT_RUNNING.into())
+}
+
+
+// Sharing (see `sharing`)
+
+fn app_version(app: &AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+fn write_export(path: &str, file: &sharing::KbotFile) -> CmdResult<()> {
+    std::fs::write(path, file.to_json()).map_err(|e| format!("Couldn't save {path}: {e}"))
+}
+
+/// "Export…" in a bot's menu: writes the bot to `path` (from the save dialog).
+#[tauri::command]
+pub fn export_bot(app: AppHandle, state: State<AppState>, bot_id: String, path: String) -> CmdResult<()> {
+    let file = {
+        let store = state.store.lock().unwrap();
+        sharing::export_bot(&store.bot(&bot_id)?, &store.tags(), &app_version(&app))
+    };
+    write_export(&path, &file)
+}
+
+/// "Export team…" in a team's menu: the orchestrator, members, roles and flow.
+#[tauri::command]
+pub fn export_team(app: AppHandle, state: State<AppState>, team_id: String, path: String) -> CmdResult<()> {
+    let file = {
+        let store = state.store.lock().unwrap();
+        let team = store.team(&team_id)?;
+        sharing::export_team(&team, &store.team_bots(&team_id), &store.tags(), &app_version(&app))?
+    };
+    write_export(&path, &file)
+}
+
+/// Biggest file "Import…" reads; real ones are a few KB.
+const MAX_IMPORT_BYTES: u64 = 5 * 1024 * 1024;
+
+/// "Import…": reads the picked file for the dialog that shows what's in it.
+#[tauri::command]
+pub fn read_import(path: String) -> CmdResult<sharing::ImportPreview> {
+    let size = std::fs::metadata(&path).map_err(|e| format!("Couldn't open {path}: {e}"))?.len();
+    if size > MAX_IMPORT_BYTES {
+        return Err("This file is too big to be a Kbot agent or team.".into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| "This isn't a Kbot agent or team file.".to_string())?;
+    Ok(sharing::KbotFile::parse(&text)?.preview(sharing::is_dir))
+}
+
+/// "Import" in that dialog: makes the file's bots and team.
+#[tauri::command]
+pub fn import_kbot(app: AppHandle, state: State<AppState>, file: sharing::KbotFile) -> CmdResult<sharing::Imported> {
+    let (imported, tags, pending) = {
+        let mut store = state.store.lock().unwrap();
+        let imported = sharing::import(&mut store, &file, sharing::is_dir)?;
+        let pending = imported.team_id.is_none() && store.bot(&imported.id)?.setup_state == SetupState::Pending;
+        (imported, store.tags(), pending)
+    };
+    events::tags_changed(&app, tags);
+    events::bots_changed(&app);
+    if imported.team_id.is_some() {
+        events::teams_changed(&app);
+    }
+    // Exported before its setup was done: it starts onboarding, like a new bot.
+    if pending {
+        setup::ensure(&app, &imported.id)?;
+    }
+    Ok(imported)
 }

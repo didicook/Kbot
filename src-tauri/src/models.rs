@@ -77,7 +77,7 @@ pub enum BotShape {
     Cross,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Avatar {
     /// A full-color bot picture.
@@ -448,6 +448,8 @@ pub struct AgentConfig {
     pub model: Option<String>,
     /// Codex `--model` value; `None` = `AppSettings::codex_model`.
     pub codex_model: Option<String>,
+    /// Antigravity `--model` value; `None` = `AppSettings::antigravity_model`.
+    pub antigravity_model: Option<String>,
     /// `None` = `AppSettings::effort`.
     pub effort: Option<Effort>,
     /// Runs the CLI the way the user's own does: their settings, CLAUDE.md,
@@ -467,6 +469,8 @@ pub enum Provider {
     #[default]
     Claude,
     Codex,
+    /// Google's Antigravity CLI (`agy`).
+    Antigravity,
 }
 
 impl Provider {
@@ -475,6 +479,7 @@ impl Provider {
         match self {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
+            Provider::Antigravity => "Antigravity",
         }
     }
 
@@ -483,11 +488,13 @@ impl Provider {
         match self {
             Provider::Claude => "Claude Code",
             Provider::Codex => "Codex",
+            Provider::Antigravity => "Antigravity",
         }
     }
 }
 
-/// How long the model thinks before acting: Claude Code `--effort`, Codex `model_reasoning_effort`.
+/// How long the model thinks before acting: Claude Code and Antigravity
+/// `--effort`, Codex `model_reasoning_effort`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
@@ -525,6 +532,10 @@ pub struct AppSettings {
     /// Codex `--model` for bots whose `AgentConfig::codex_model` is `None`;
     /// `None` = the model in the user's Codex config.
     pub codex_model: Option<String>,
+    /// Antigravity `--model` for bots whose `AgentConfig::antigravity_model`
+    /// is `None`; `None` = the model in Antigravity's own settings.
+    #[serde(default)]
+    pub antigravity_model: Option<String>,
     pub effort: Effort,
     pub theme: Theme,
 }
@@ -536,11 +547,12 @@ impl AppSettings {
     }
 
     /// The model a bot runs with on its provider: its own, else the
-    /// default; `None` lets Codex use its configured model.
+    /// default; `None` lets Codex or Antigravity use its configured model.
     pub fn model_for(&self, config: &AgentConfig) -> Option<String> {
         match self.provider_for(config) {
             Provider::Claude => Some(config.model.clone().unwrap_or_else(|| self.default_model.clone())),
             Provider::Codex => config.codex_model.clone().or_else(|| self.codex_model.clone()),
+            Provider::Antigravity => config.antigravity_model.clone().or_else(|| self.antigravity_model.clone()),
         }
     }
 
@@ -864,6 +876,7 @@ mod tests {
             provider: Provider::Claude,
             default_model: "claude-opus-5-5".into(),
             codex_model: Some("gpt-5.2-codex".into()),
+            antigravity_model: None,
             effort: Effort::Medium,
             theme: Theme::Light,
         };
@@ -877,9 +890,20 @@ mod tests {
         assert_eq!(settings.effort_for(&sonnet), Effort::High);
 
         // On Codex, the Claude model is ignored and Codex's is used.
-        let codex = AgentConfig { provider: Some(Provider::Codex), ..sonnet };
+        let codex = AgentConfig { provider: Some(Provider::Codex), ..sonnet.clone() };
         assert_eq!(settings.provider_for(&codex), Provider::Codex);
         assert_eq!(settings.model_for(&codex).as_deref(), Some("gpt-5.2-codex"));
+
+        // Antigravity follows its own settings unless a model is named.
+        let agy = AgentConfig { provider: Some(Provider::Antigravity), ..sonnet };
+        assert_eq!(settings.provider_for(&agy), Provider::Antigravity);
+        assert_eq!(settings.model_for(&agy), None);
+        let neon = AgentConfig { antigravity_model: Some("gemini-4-neon".into()), ..agy };
+        assert_eq!(settings.model_for(&neon).as_deref(), Some("gemini-4-neon"));
+        let app_agy = AppSettings { antigravity_model: Some("claude-opus-5-5".into()), ..settings.clone() };
+        let follows_agy = AgentConfig { provider: Some(Provider::Antigravity), ..follows.clone() };
+        assert_eq!(app_agy.model_for(&follows_agy).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(serde_json::to_value(Provider::Antigravity).unwrap(), "antigravity");
 
         // Old configs without the new fields follow the app.
         let old: AgentConfig = serde_json::from_str(r#"{"model":"opus"}"#).unwrap();

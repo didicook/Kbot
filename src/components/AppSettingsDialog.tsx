@@ -1,17 +1,21 @@
 import { useEffect, useState } from "react";
 import { backend, errorText } from "../lib/api";
-import { useClaudeStatus, useCodexStatus } from "../lib/hooks";
+import { useProviderStatus } from "../lib/hooks";
 import { applyTheme } from "../lib/theme";
 import { type AppSettings, DEFAULT_MODEL, type Effort, type Provider, type Theme } from "../lib/types";
 import {
+  antigravityOptions,
   CLAUDE_MODELS,
   codexOptions,
   EFFORTS,
   ModelList,
+  ModelsLoading,
+  PROVIDERS,
   SectionLabel,
   Segmented,
   SettingCard,
   StatusLine,
+  useAntigravityModels,
   useCodexModels,
   withSaved,
 } from "./aiFields";
@@ -140,11 +144,10 @@ function General({ settings, save }: TabProps) {
 
 function Providers({ settings, save }: TabProps) {
   const { provider } = settings;
-  const claude = useClaudeStatus(provider === "claude");
-  const codex = useCodexStatus(provider === "codex");
-  const cli = provider === "claude" ? claude : codex;
+  const cli = useProviderStatus(provider);
 
   const codexModels = useCodexModels(provider === "codex");
+  const antigravityModels = useAntigravityModels(provider === "antigravity");
 
   return (
     <>
@@ -152,10 +155,7 @@ function Providers({ settings, save }: TabProps) {
       <Segmented<Provider>
         label="AI agent"
         value={provider}
-        options={[
-          { id: "claude", label: "Claude" },
-          { id: "codex", label: "Codex" },
-        ]}
+        options={PROVIDERS}
         onChange={(provider) => void save({ provider })}
       />
       <StatusLine
@@ -179,7 +179,7 @@ function Providers({ settings, save }: TabProps) {
             onChange={(defaultModel) => defaultModel && void save({ defaultModel })}
           />
         </>
-      ) : (
+      ) : provider === "codex" ? (
         <>
           <SectionLabel>Codex model</SectionLabel>
           {codexModels && (
@@ -189,6 +189,20 @@ function Providers({ settings, save }: TabProps) {
               value={settings.codexModel}
               onChange={(codexModel) => void save({ codexModel })}
             />
+          )}
+        </>
+      ) : (
+        <>
+          <SectionLabel>Antigravity model</SectionLabel>
+          {antigravityModels ? (
+            <ModelList
+              label="Antigravity model"
+              options={withSaved(antigravityOptions(antigravityModels), settings.antigravityModel)}
+              value={settings.antigravityModel}
+              onChange={(antigravityModel) => void save({ antigravityModel })}
+            />
+          ) : (
+            <ModelsLoading />
           )}
         </>
       )}

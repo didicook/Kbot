@@ -3,6 +3,7 @@
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::claude::ClaudeStatus;
+use crate::antigravity::AntigravityStatus;
 use crate::codex::CodexStatus;
 use crate::models::{AppSettings, Message, MessageEvent, RunEvent, Tag};
 use crate::AppState;
@@ -14,6 +15,7 @@ pub const MESSAGE: &str = "kbot://message";
 pub const RUN: &str = "kbot://run";
 pub const CLAUDE: &str = "kbot://claude";
 pub const CODEX: &str = "kbot://codex";
+pub const ANTIGRAVITY: &str = "kbot://antigravity";
 pub const SETTINGS: &str = "kbot://settings";
 pub const CLEARED: &str = "kbot://cleared";
 pub const OPEN_SETTINGS: &str = "kbot://open-settings";
@@ -73,6 +75,10 @@ pub fn claude_status(app: &AppHandle, status: &ClaudeStatus) {
 
 pub fn codex_status(app: &AppHandle, status: &CodexStatus) {
     let _ = app.emit(CODEX, status);
+}
+
+pub fn antigravity_status(app: &AppHandle, status: &AntigravityStatus) {
+    let _ = app.emit(ANTIGRAVITY, status);
 }
 
 /// Kbot > Settings… were saved.

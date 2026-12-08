@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { backend } from "../lib/api";
-import type { ClaudeStatus, CodexModels, CodexStatus, Effort } from "../lib/types";
+import type { AnyCliStatus } from "../lib/hooks";
+import type { AntigravityModels, CodexModels, Effort, Provider } from "../lib/types";
 
 // The AI agent, model and effort pickers of Kbot > Settings…, also used by a
 // bot's Edit > AI Provider to pick its own.
@@ -13,6 +14,15 @@ export interface ModelOption {
   /** A tag at the end of the row, like "Default". */
   badge?: string;
 }
+
+/** The AI agents to pick from; Claude is the default. */
+export const PROVIDERS: { id: Provider; label: string }[] = [
+  { id: "claude", label: "Claude" },
+  { id: "codex", label: "Codex" },
+  { id: "antigravity", label: "Antigravity" },
+];
+
+export const providerLabel = (provider: Provider) => PROVIDERS.find((p) => p.id === provider)?.label ?? provider;
 
 export const CLAUDE_MODELS: ModelOption[] = [
   { id: "claude-opus-5-5", name: "Opus 5.5", description: "Most capable, for complex, long-running work" },
@@ -57,16 +67,46 @@ export function codexOptions({ configured, models }: CodexModels, badge = "Defau
   ];
 }
 
+/** The models Antigravity offers (`agy models`, a few seconds), loaded while `enabled`. */
+export function useAntigravityModels(enabled: boolean): AntigravityModels | undefined {
+  const [models, setModels] = useState<AntigravityModels>();
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    backend
+      .antigravityModels()
+      .then((m) => alive && setModels(m))
+      .catch((e) => console.error(e));
+    return () => {
+      alive = false;
+    };
+  }, [enabled]);
+  return models;
+}
+
+/** Antigravity's own pick (from its settings) as the default, then the models it offers. */
+export function antigravityOptions({ configured, models }: AntigravityModels, badge = "Default"): ModelOption[] {
+  const fallback: ModelOption = configured
+    ? { id: null, name: configured, description: "From your Antigravity settings", badge }
+    : { id: null, name: "Antigravity default", description: "The model Antigravity picks", badge };
+  return [fallback, ...models.map((m) => ({ id: m.id, name: m.name, description: m.id }))];
+}
+
+/** "Gemini 4 Neon" for a listed Antigravity model, else the id as typed. */
+export const antigravityModelName = (id: string, models: AntigravityModels | undefined) =>
+  models?.models.find((m) => m.id === id)?.name ?? id;
+
 /** Adds a row for a saved model that isn't listed (typed in before, or no longer offered). */
 export function withSaved(options: ModelOption[], saved: string | null): ModelOption[] {
   if (saved === null || options.some((o) => o.id === saved)) return options;
   return [...options, { id: saved, name: saved, description: "Custom model" }];
 }
 
-function statusText(status: ClaudeStatus | CodexStatus, setupHint: string): string {
+function statusText(status: AnyCliStatus, setupHint: string): string {
   switch (status.state) {
     case "ready":
       if ("subscription" in status) return "Claude Code is installed and signed in";
+      if (!("account" in status)) return "Antigravity CLI is installed and signed in";
       return status.account === "ChatGPT" || status.account === "an API key"
         ? "Codex CLI is installed and signed in"
         : `Codex CLI is installed and set up with ${status.account}`;
@@ -77,6 +117,15 @@ function statusText(status: ClaudeStatus | CodexStatus, setupHint: string): stri
     case "notSubscription":
       return `Claude Code is signed in with ${status.authMethod}, not a Claude subscription`;
   }
+}
+
+/** Stands in for a model list that is still loading. */
+export function ModelsLoading() {
+  return (
+    <p className="shrink-0 rounded-xl border border-modal-line px-4 py-3 text-[13px] text-hint" data-testid="models-loading">
+      Loading models…
+    </p>
+  );
 }
 
 export function SectionLabel({ children }: { children: ReactNode }) {
@@ -90,7 +139,7 @@ export function StatusLine({
   onCheck,
   setupHint,
 }: {
-  status: ClaudeStatus | CodexStatus | undefined;
+  status: AnyCliStatus | undefined;
   checking: boolean;
   onCheck: () => void;
   setupHint: string;

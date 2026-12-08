@@ -2,11 +2,15 @@
 // behaviour of src-tauri/src/{store,commands,agent,setup}.rs closely enough
 // for UI work. `?claude=loggedOut` (or notInstalled / notSubscription) shows
 // the Connect Claude screen, `?codex=loggedOut` (or notInstalled) the Connect
-// Codex one once Codex is picked in Settings.
+// Codex one once Codex is picked in Settings, `?antigravity=loggedOut` (or
+// notInstalled) the Connect Antigravity one once Antigravity is picked.
 
 import type { Backend } from "./api";
 import {
   type AgentConfig,
+  type AgentFile,
+  type AntigravityModels,
+  type AntigravityStatus,
   type AppSettings,
   type Bot,
   type BotImage,
@@ -14,6 +18,11 @@ import {
   type CodexModels,
   type CodexStatus,
   dateSchedule,
+  exportFileName,
+  type Imported,
+  KBOT_FORMAT,
+  KBOT_VERSION,
+  type KbotFile,
   DEFAULT_APP_SETTINGS,
   DEFAULT_SCHEDULE,
   EMPTY_CONFIG,
@@ -37,6 +46,7 @@ import {
   type TaskStatus,
   type Team,
   type TeamActivity,
+  type TeamFile,
 } from "./types";
 
 type Step = "kind" | "description" | "schedule" | "web" | "workspace" | "clarify" | "review" | "edit";
@@ -81,6 +91,7 @@ const settingsListeners = new Set<(settings: AppSettings) => void>();
 const tags: Tag[] = [];
 const tagListeners = new Set<(tags: Tag[]) => void>();
 let appSettings: AppSettings = { ...DEFAULT_APP_SETTINGS };
+let sidebarTag: string | null = null;
 let viewing: string | null = null;
 
 const wanted = new URLSearchParams(location.search).get("claude");
@@ -101,6 +112,19 @@ const CODEX_MODELS: CodexModels = {
     { id: "gpt-5.2", description: "General reasoning, research and writing" },
     { id: "gpt-5.1-codex-max", description: "Long, multi-step tasks. Slower" },
     { id: "gpt-5.1-codex-mini", description: "Faster and cheaper, for light tasks" },
+  ],
+};
+
+const wantedAgy = new URLSearchParams(location.search).get("antigravity");
+let antigravity: AntigravityStatus =
+  wantedAgy === "notInstalled" || wantedAgy === "loggedOut" ? { state: wantedAgy } : { state: "ready" };
+const ANTIGRAVITY_MODELS: AntigravityModels = {
+  configured: "Gemini 4 Hydrogen (High)",
+  models: [
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+    { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
   ],
 };
 
@@ -391,8 +415,8 @@ function setupCommand(botId: string) {
   // Like `setup::has_setup`: team members and bots with instructions are set up too.
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
-    const { provider, model, codexModel, effort } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, effort };
+    const { provider, model, codexModel, antigravityModel, effort } = b.config;
+    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -898,6 +922,175 @@ function runDirect(teamId: string, member: Bot, ask: string) {
 const working = (teamId: string, memberId: string) =>
   live.get(teamId)?.card.tasks.some((t) => t.memberId === memberId && (t.status === "working" || t.status === "review")) ?? false;
 
+// Sharing: `sharing.rs`.
+
+/** `sharing::agent_file`. */
+function agentFile(b: Bot): AgentFile {
+  return {
+    name: b.name,
+    avatar: structuredClone(b.avatar),
+    setupState: b.setupState,
+    tags: b.tags.map((id) => tags.find((t) => t.id === id)).filter((t): t is Tag => !!t).map((t) => ({ name: t.name, color: t.color })),
+    config: structuredClone(b.config),
+  };
+}
+
+function kbotFile(content: { kind: "agent"; agent: AgentFile } | { kind: "team"; team: TeamFile }): KbotFile {
+  return { format: KBOT_FORMAT, version: KBOT_VERSION, exportedAt: new Date().toISOString(), appVersion: "mock", ...content };
+}
+
+/** The browser's "Save as": a download. */
+function download(name: string, file: KbotFile) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2) + "\n"], { type: "application/json" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** The browser's file picker; null when cancelled. */
+function pickText(): Promise<string | null> {
+  return new Promise((resolve) => {
+    const input = Object.assign(document.createElement("input"), { type: "file", accept: ".json,application/json" });
+    input.onchange = () => (input.files?.[0] ? input.files[0].text().then(resolve) : resolve(null));
+    input.oncancel = () => resolve(null);
+    input.click();
+  });
+}
+
+/** `KbotFile::parse`. */
+function parseKbot(text: string): KbotFile {
+  const notOurs = "This isn't a Kbot agent or team file.";
+  let value: Partial<KbotFile> & Record<string, unknown>;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(notOurs);
+  }
+  if (value?.format !== KBOT_FORMAT || typeof value.version !== "number") throw new Error(notOurs);
+  if (value.version > KBOT_VERSION) throw new Error("This file was made by a newer version of Kbot. Update Kbot to import it.");
+  if (!(value.kind === "agent" && value.agent) && !(value.kind === "team" && value.team)) throw new Error("This Kbot file is damaged.");
+  const agent = (a: AgentFile): AgentFile => ({
+    ...a,
+    setupState: a.setupState ?? "done",
+    tags: a.tags ?? [],
+    config: { ...structuredClone(EMPTY_CONFIG), ...a.config },
+  });
+  if (value.kind === "agent") return { ...(value as KbotFile), agent: agent(value.agent as AgentFile) } as KbotFile;
+  const t = value.team as TeamFile;
+  return {
+    ...(value as KbotFile),
+    team: {
+      ...t,
+      purpose: t.purpose ?? "",
+      mode: t.mode ?? "auto",
+      flow: { ...t.flow, nodes: t.flow?.nodes ?? [], skipUnneeded: t.flow?.skipUnneeded ?? false },
+      lead: agent(t.lead),
+      members: (t.members ?? []).map((m) => ({ ...m, role: m.role ?? "", agent: agent(m.agent) })),
+    },
+  } as KbotFile;
+}
+
+/** `sharing::new_bot` (the browser can't check folders, so all are kept). */
+function botFromFile(a: AgentFile, inTeam: boolean): Bot {
+  const name = a.name.trim();
+  if (!name) throw new Error("Bot name is required");
+  if (name.length > MAX_NAME) throw new Error(`Bot name can be at most ${MAX_NAME} characters`);
+  if (a.config.schedule) {
+    try {
+      validateSchedule(a.config.schedule);
+    } catch (e) {
+      throw new Error(`${name}'s schedule: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+  return {
+    id: crypto.randomUUID(),
+    name,
+    avatar: structuredClone(a.avatar),
+    pinned: false,
+    updatedAt: Date.now(),
+    preview: "",
+    setupState: inTeam && a.setupState === "pending" ? "skipped" : a.setupState,
+    config: structuredClone(a.config),
+    lastRunAt: null,
+    editing: false,
+    unread: false,
+    tags: [],
+    teamId: null,
+    teamRole: "",
+  };
+}
+
+/** `sharing::put_tags`. */
+function putTags(b: Bot, list: AgentFile["tags"]) {
+  for (const { name, color } of list) {
+    const clean = name.trim();
+    if (!clean || clean.length > MAX_TAG_NAME) continue;
+    let t = tags.find((t) => t.name.toLowerCase() === clean.toLowerCase());
+    if (!t) {
+      const used = tags.map((t) => t.color);
+      const fallback = TAG_COLORS.find((c) => !used.includes(c)) ?? TAG_COLORS[used.length % TAG_COLORS.length];
+      t = { id: crypto.randomUUID(), name: clean, color: (TAG_COLORS as readonly string[]).includes(color) ? color : fallback };
+      tags.push(t);
+    }
+    if (!b.tags.includes(t.id)) b.tags.push(t.id);
+  }
+}
+
+/** `sharing::import`. */
+function importFile(file: KbotFile): Imported {
+  if (file.kind === "agent") {
+    const b = botFromFile(file.agent, false);
+    addBot(b);
+    putTags(b, file.agent.tags);
+    emitTags();
+    emitBots();
+    if (b.setupState === "pending") enter(b.id, "kind");
+    return { id: b.id, botIds: [b.id], teamId: null };
+  }
+  const f = file.team;
+  const name = cleanTeamName(f.name);
+  checkColor(f.color);
+  const lead = botFromFile(f.lead, true);
+  const keys = new Set<string>();
+  const members = f.members.map((m) => {
+    if (!m.key || keys.has(m.key)) throw new Error(`This Kbot file is damaged: member key "${m.key}" isn't unique`);
+    keys.add(m.key);
+    return { m, b: botFromFile(m.agent, true) };
+  });
+  addBot(lead);
+  putTags(lead, f.lead.tags);
+  const t: Team = {
+    id: crypto.randomUUID(),
+    name,
+    purpose: f.purpose.trim(),
+    color: f.color,
+    leadId: lead.id,
+    mode: f.mode,
+    flow: structuredClone(f.flow),
+    collapsed: false,
+    updatedAt: Date.now(),
+    preview: "",
+    unread: false,
+    members: [],
+    activity: null,
+  };
+  teams.push(t);
+  conversations.set(t.id, []);
+  lead.teamId = t.id;
+  const ids = new Map<string, string>();
+  for (const { m, b } of members) {
+    addBot(b);
+    putTags(b, m.agent.tags);
+    joinTeam(t.id, b.id, m.role);
+    ids.set(m.key, b.id);
+  }
+  t.flow.nodes = t.flow.nodes.map((n) => ({ ...n, memberId: ids.get(n.memberId) ?? "" }));
+  normalizeFlow(t);
+  emitTags();
+  teamChanged(t.id);
+  return { id: t.id, botIds: [lead.id, ...members.map(({ b }) => b.id)], teamId: t.id };
+}
+
 export const mockBackend: Backend = {
   listBots: async () => structuredClone(bots),
   getMessages: async (botId) => structuredClone(conversations.get(botId) ?? []),
@@ -979,6 +1172,16 @@ export const mockBackend: Backend = {
     return codex;
   },
   codexModels: async () => structuredClone(CODEX_MODELS),
+  antigravityStatus: async (refresh) => {
+    await new Promise((r) => setTimeout(r, 300));
+    if (refresh) antigravity = { state: "ready" };
+    return antigravity;
+  },
+  antigravityModels: async () => {
+    // `agy models` asks Google's servers.
+    await new Promise((r) => setTimeout(r, 600));
+    return structuredClone(ANTIGRAVITY_MODELS);
+  },
   runningBots: async () => [...running.keys()],
   cancelRun: async (botId) => {
     running.get(botId)?.();
@@ -1160,9 +1363,14 @@ export const mockBackend: Backend = {
     const defaultModel = settings.defaultModel.trim();
     if (!defaultModel) throw new Error("Choose a model");
     const codexModel = settings.codexModel?.trim() || null;
-    appSettings = { ...settings, defaultModel, codexModel };
+    const antigravityModel = settings.antigravityModel?.trim() || null;
+    appSettings = { ...settings, defaultModel, codexModel, antigravityModel };
     settingsListeners.forEach((cb) => cb({ ...appSettings }));
     return { ...appSettings };
+  },
+  getSidebarTag: async () => sidebarTag,
+  setSidebarTag: async (tagId) => {
+    sidebarTag = tagId;
   },
   listTeams: async () => listTeams(),
   createTeam: async (input) => {
@@ -1353,6 +1561,36 @@ export const mockBackend: Backend = {
     return () => teamListeners.delete(cb);
   },
   pickFolder: async () => prompt("Folder path (browser mock)") || null,
+  exportBot: async (botId, name) => {
+    download(exportFileName(name, "agent"), kbotFile({ kind: "agent", agent: agentFile(bot(botId)) }));
+    return true;
+  },
+  exportTeam: async (teamId, name) => {
+    const t = team(teamId);
+    const keys = new Map(t.members.map((id, i) => [id, `member-${i + 1}`]));
+    const nodes = t.flow.nodes.filter((n) => keys.has(n.memberId)).map((n) => ({ ...structuredClone(n), memberId: keys.get(n.memberId)! }));
+    download(
+      exportFileName(name, "team"),
+      kbotFile({
+        kind: "team",
+        team: {
+          name: t.name,
+          purpose: t.purpose,
+          color: t.color,
+          mode: t.mode,
+          flow: { ...t.flow, nodes },
+          lead: agentFile(bot(t.leadId)),
+          members: t.members.map((id) => ({ key: keys.get(id)!, role: bot(id).teamRole, agent: agentFile(bot(id)) })),
+        },
+      }),
+    );
+    return true;
+  },
+  pickImport: async () => {
+    const text = await pickText();
+    return text === null ? null : { file: parseKbot(text), missingFolders: [] };
+  },
+  importKbot: async (file) => importFile(structuredClone(file)),
   onBots: (cb) => {
     botListeners.add(cb);
     return () => botListeners.delete(cb);
@@ -1375,6 +1613,7 @@ export const mockBackend: Backend = {
   },
   onClaudeStatus: () => () => {},
   onCodexStatus: () => () => {},
+  onAntigravityStatus: () => () => {},
   onAppSettings: (cb) => {
     settingsListeners.add(cb);
     return () => settingsListeners.delete(cb);

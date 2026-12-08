@@ -78,18 +78,7 @@ export const SearchIcon = ({ color = "var(--color-hint)", className }: IconProps
   />
 );
 
-export const MicIcon = ({ color = "var(--color-ink-inverse)", className }: IconProps) => (
-  <Stroke
-    w={13}
-    h={14}
-    d="M0 6.462C0 9.369 2.86 11.308 6.5 11.308C10.14 11.308 13 9.369 13 6.462M6.5 11.308L6.5 14M3.9 2.154C3.9 0.969 4.94 0 6.5 0C8.06 0 9.1 0.969 9.1 2.154L9.1 6.462C9.1 7.646 8.06 8.615 6.5 8.615C4.94 8.615 3.9 7.646 3.9 6.462L3.9 2.154Z"
-    color={color}
-    width={1.3}
-    className={className}
-  />
-);
-
-/** Not in the mock: replaces the mic once there is text to send. */
+/** Composer send button. */
 export const SendIcon = ({ color = "var(--color-ink-inverse)", className }: IconProps) => (
   <Stroke w={12} h={14} d="M6 13L6 1M1 6L6 1L11 6" color={color} width={1.6} round className={className} />
 );
@@ -243,4 +232,14 @@ export const CheckIcon = ({ color = "var(--color-ink-inverse)", className }: Ico
 /** Remove a tag chip (7px ×). */
 export const TinyCloseIcon = ({ color = "var(--color-hint)", className }: IconProps) => (
   <Stroke w={7} h={7} d="M0 0L7 7M7 0L0 7" color={color} width={1.3} round className={className} />
+);
+
+/** "Export…" in a bot's or team's menu: an arrow out of a tray (14px). */
+export const ExportIcon = ({ color = "var(--color-ink)", className }: IconProps) => (
+  <Stroke w={14} h={14} d="M7 9V0.75M3.75 4L7 0.75L10.25 4M0.75 8.5V13.25H13.25V8.5" color={color} width={1.3} round className={className} />
+);
+
+/** "Import" in the + menu: an arrow into a tray (14px). */
+export const ImportIcon = ({ color = "var(--color-ink)", className }: IconProps) => (
+  <Stroke w={14} h={14} d="M7 0.75V9M3.75 5.75L7 9L10.25 5.75M0.75 8.5V13.25H13.25V8.5" color={color} width={1.3} round className={className} />
 );

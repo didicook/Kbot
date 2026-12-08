@@ -121,18 +121,37 @@ test("tags are made, changed and put on bots from the Edit dialog, and filter th
     await browser.$(sidebarRow("Planner")).click();
     await browser.$(tagList("//header")).waitForExist();
 
-    // A tag chip under Search shows only the bots with it; Search finds tag names.
+    // A tag chip under Search shows only the bots with it; "All" shows every bot again.
     await browser.$(filterChip("Work")).click();
     await browser.$(sidebarRow("Coder")).waitForExist({ reverse: true });
     await browser.$(sidebarRow("Planner")).waitForDisplayed();
-    await browser.$(filterChip("Work")).click();
+    await browser.$(filterChip("All")).click();
     await browser.$(sidebarRow("Coder")).waitForDisplayed();
+    // Search finds tag names.
     await browser.$('input[placeholder="Search"]').setValue("soon");
     await browser.$(sidebarRow("Coder")).waitForExist({ reverse: true });
     await browser.$(sidebarRow("Planner")).waitForDisplayed();
+    await browser.$('input[placeholder="Search"]').clearValue();
+    await browser.$(filterChip("Work")).click();
+    await browser.$(sidebarRow("Coder")).waitForExist({ reverse: true });
   } finally {
     await session.close();
   }
+
+  // The picked tag is still picked after a relaunch.
+  const again = await launch(dataDir);
+  try {
+    const { browser } = again;
+    await browser.$(`${filterChip("Work")}[@aria-pressed="true"]`).waitForExist();
+    await browser.$(sidebarRow("Planner")).waitForDisplayed();
+    assert.equal(await browser.$$(sidebarRow("Coder")).length, 0);
+    await browser.$(filterChip("All")).click();
+    await browser.$(sidebarRow("Coder")).waitForDisplayed();
+  } finally {
+    await again.close();
+  }
+  // "All" is saved as no tag.
+  assert.deepEqual(query("SELECT value FROM app_settings WHERE key = 'sidebar_tag'"), [{ value: "" }]);
 
   assert.deepEqual(query("SELECT name, color FROM tags ORDER BY name"), [
     { name: "Soon", color: "#7C3AED" },

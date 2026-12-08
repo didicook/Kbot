@@ -13,7 +13,9 @@ import {
   ClearIcon,
   ClockIcon,
   EditIcon,
+  ExportIcon,
   GearIcon,
+  ImportIcon,
   PlusIcon,
   SearchIcon,
   SpinnerIcon,
@@ -35,6 +37,7 @@ export function Sidebar({
   onNewBot,
   onNewTeam,
   onTeamSettings,
+  onImport,
 }: {
   bots: Bot[];
   teams: Team[];
@@ -47,11 +50,14 @@ export function Sidebar({
   /** "New team", or "New team with this bot…" with `botId`. */
   onNewTeam: (botId?: string) => void;
   onTeamSettings: (teamId: string) => void;
+  /** "Import…": an agent or team from a shared file. */
+  onImport: () => void;
 }) {
   const tags = useTags();
   const [query, setQuery] = useState("");
-  // The tag chip picked under Search; forgotten if the tag is deleted.
-  const [tagId, setTagId] = useState<string>();
+  // The tag chip picked under Search, remembered across launches; if the tag
+  // is deleted (or not loaded yet), every bot shows.
+  const [tagId, setTagId] = useSavedTagId();
   const filter = tags.find((t) => t.id === tagId);
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -114,6 +120,7 @@ export function Sidebar({
               onClose={() => setPlusOpen(false)}
               onNewBot={onNewBot}
               onNewTeam={() => onNewTeam()}
+              onImport={onImport}
             />
           )}
         </div>
@@ -164,7 +171,7 @@ export function Sidebar({
   );
 }
 
-/** Tag chips under Search; picking one shows only the bots with that tag. */
+/** Tag chips under Search: "All" shows every bot, a tag only the bots with it. */
 function TagFilter({
   tags,
   selected,
@@ -174,8 +181,20 @@ function TagFilter({
   selected: string | undefined;
   onSelect: (id: string | undefined) => void;
 }) {
+  const all = selected === undefined;
   return (
     <div role="group" aria-label="Filter by tag" className="-mt-1 flex flex-wrap gap-1.5 px-0.5">
+      <button
+        type="button"
+        aria-pressed={all}
+        onClick={() => onSelect(undefined)}
+        style={all ? undefined : tagStyle(ALL_COLOR)}
+        className={`shrink-0 rounded-full px-2.5 py-[3px] text-[12px] font-medium ${
+          all ? "bg-ink-strong text-surface" : "tag-tint hover:brightness-95"
+        }`}
+      >
+        All
+      </button>
       {tags.map((tag) => {
         const on = tag.id === selected;
         return (
@@ -195,6 +214,34 @@ function TagFilter({
       })}
     </div>
   );
+}
+
+/** The "All" chip's tint when it's not picked: a neutral gray. */
+const ALL_COLOR = "#8f8f8c";
+/**
+ * The tag id picked under Search, saved in kbot.db so it survives a quit right
+ * after picking; undefined is "All".
+ */
+function useSavedTagId() {
+  const [tagId, setTagId] = useState<string>();
+  // A pick made before the saved one loads wins over it.
+  const picked = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    backend
+      .getSidebarTag()
+      .then((id) => alive && !picked.current && setTagId(id ?? undefined))
+      .catch((e) => console.error(e));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const pick = (id: string | undefined) => {
+    picked.current = true;
+    setTagId(id);
+    backend.setSidebarTag(id ?? null).catch((e) => console.error(e));
+  };
+  return [tagId, pick] as const;
 }
 
 const DEFAULT_WIDTH = 290;
@@ -271,7 +318,17 @@ function ResizeHandle({ width, onResize }: { width: number; onResize: (width: nu
 }
 
 /** The + menu: a bot of its own, or a team. */
-function PlusMenu({ onClose, onNewBot, onNewTeam }: { onClose: () => void; onNewBot: () => void; onNewTeam: () => void }) {
+function PlusMenu({
+  onClose,
+  onNewBot,
+  onNewTeam,
+  onImport,
+}: {
+  onClose: () => void;
+  onNewBot: () => void;
+  onNewTeam: () => void;
+  onImport: () => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const outside = (e: Event) => ref.current?.parentElement?.contains(e.target as Node) || onClose();
@@ -286,6 +343,7 @@ function PlusMenu({ onClose, onNewBot, onNewTeam }: { onClose: () => void; onNew
   const items = [
     { label: "New bot", hint: "One agent with its own chat", icon: <PlusIcon />, onSelect: onNewBot },
     { label: "New team", hint: "An orchestrator + agents working together", icon: <TeamAvatar color="var(--color-ink)" size={18} />, onSelect: onNewTeam },
+    { label: "Import…", hint: "An agent or team from a shared file", icon: <ImportIcon />, onSelect: onImport },
   ];
   return (
     <div
@@ -344,6 +402,7 @@ function TeamGroup({
 }) {
   const [menuAt, setMenuAt] = useState<{ x: number; y: number }>();
   const [dialog, setDialog] = useState<"clear" | "disband">();
+  const [error, setError] = useState<string>();
   const busy = running.has(team.id) || !!team.activity;
   const active = selectedId === team.id;
   const collapsed = team.collapsed;
@@ -403,6 +462,7 @@ function TeamGroup({
             )}
           </div>
           {lead && <TagLabels tags={tagsOf(lead.tags, tags)} />}
+          {error && <p className="text-[12px] text-danger">{error}</p>}
         </div>
       </div>
       {!collapsed && (
@@ -448,6 +508,7 @@ function TeamGroup({
             { label: "Open chat", icon: <EditIcon />, onSelect: () => onSelect(team.id) },
             { label: "Team settings", icon: <GearIcon />, onSelect: onSettings },
             { label: collapsed ? "Show members" : "Hide members", icon: <ChevronDownIcon />, onSelect: toggle },
+            { label: "Export team…", icon: <ExportIcon />, onSelect: () => exportWith(setError, () => backend.exportTeam(team.id, team.name)) },
             { label: "Clear History", icon: <ClearIcon />, disabled: busy, onSelect: () => setDialog("clear") },
             { label: "Disband team", icon: <TrashIcon />, danger: true, disabled: busy, onSelect: () => setDialog("disband") },
           ]}
@@ -569,6 +630,7 @@ function TeamMemberRow({
                 backend.removeTeamMember(team.id, bot.id).catch((e) => setError(errorText(e)));
               },
             },
+            { label: "Export…", icon: <ExportIcon />, onSelect: () => exportWith(setError, () => backend.exportBot(bot.id, bot.name)) },
             { label: "Clear History", icon: <ClearIcon />, onSelect: () => setDialog("clear") },
             { label: "Delete Chat", icon: <TrashIcon />, danger: true, disabled: live, onSelect: () => setDialog("delete") },
           ]}
@@ -676,6 +738,7 @@ function BotRow({
                 { label: "New team with this bot…", icon: <PlusIcon />, divided: teams.length > 0, onSelect: onNewTeam },
               ],
             },
+            { label: "Export…", icon: <ExportIcon />, onSelect: () => exportWith(setError, () => backend.exportBot(bot.id, bot.name)) },
             { label: "Clear History", icon: <ClearIcon />, onSelect: () => setDialog("clear") },
             { label: "Delete Chat", icon: <TrashIcon />, danger: true, onSelect: () => setDialog("delete") },
           ]}
@@ -686,6 +749,12 @@ function BotRow({
       {dialog === "delete" && <DeleteBotDialog bot={bot} onClose={() => setDialog(undefined)} />}
     </>
   );
+}
+
+/** "Export…": shows why saving failed under the row. */
+function exportWith(setError: (error: string | undefined) => void, save: () => Promise<boolean>) {
+  setError(undefined);
+  save().catch((e) => setError(errorText(e)));
 }
 
 type MenuItem = {

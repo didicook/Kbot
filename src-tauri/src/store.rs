@@ -49,6 +49,7 @@ fn session_column(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "claude_session_id",
         Provider::Codex => "codex_session_id",
+        Provider::Antigravity => "antigravity_session_id",
     }
 }
 
@@ -148,7 +149,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn open_in_memory() -> Result<Self, String> {
+    pub(crate) fn open_in_memory() -> Result<Self, String> {
         Self::init(Connection::open_in_memory().map_err(err)?)
     }
 
@@ -311,7 +312,7 @@ impl Store {
     pub fn clear_messages(&mut self, bot_id: &str) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(err)?;
         let updated = tx
-            .execute("UPDATE bots SET preview = '', claude_session_id = NULL, codex_session_id = NULL WHERE id = ?1", params![bot_id])
+            .execute("UPDATE bots SET preview = '', claude_session_id = NULL, codex_session_id = NULL, antigravity_session_id = NULL WHERE id = ?1", params![bot_id])
             .map_err(err)?
             + tx.execute("UPDATE teams SET preview = '' WHERE id = ?1", params![bot_id]).map_err(err)?;
         if updated == 0 {
@@ -376,7 +377,7 @@ impl Store {
     /// Makes the next run on any provider start fresh, e.g. after the bot's
     /// instructions change.
     pub fn forget_sessions(&self, bot_id: &str) -> Result<(), String> {
-        self.update_bot(bot_id, "claude_session_id = NULL, codex_session_id = NULL", &[])
+        self.update_bot(bot_id, "claude_session_id = NULL, codex_session_id = NULL, antigravity_session_id = NULL", &[])
     }
 
     /// Returns whether the flag changed.
@@ -619,6 +620,15 @@ impl Store {
             .map_err(err)
     }
 
+    /// The tag picked to filter the sidebar; `None` = "All".
+    pub fn sidebar_tag(&self) -> Option<String> {
+        self.app_setting("sidebar_tag").filter(|t| !t.is_empty())
+    }
+
+    pub fn set_sidebar_tag(&self, tag_id: Option<&str>) -> Result<(), String> {
+        self.set_app_setting("sidebar_tag", tag_id.unwrap_or(""))
+    }
+
     /// A setting saved with `to_text`; `None` when missing or unknown.
     fn app_setting_enum<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         serde_json::from_value(self.app_setting(key)?.into()).ok()
@@ -629,6 +639,7 @@ impl Store {
             provider: self.app_setting_enum("provider").unwrap_or_default(),
             default_model: self.app_setting("default_model").unwrap_or_else(|| DEFAULT_MODEL.into()),
             codex_model: self.app_setting("codex_model").filter(|m| !m.is_empty()),
+            antigravity_model: self.app_setting("antigravity_model").filter(|m| !m.is_empty()),
             effort: self.app_setting_enum("effort").unwrap_or_default(),
             theme: self.app_setting_enum("theme").unwrap_or_default(),
         }
@@ -638,6 +649,7 @@ impl Store {
         self.set_app_setting("provider", &to_text(&settings.provider))?;
         self.set_app_setting("default_model", &settings.default_model)?;
         self.set_app_setting("codex_model", settings.codex_model.as_deref().unwrap_or(""))?;
+        self.set_app_setting("antigravity_model", settings.antigravity_model.as_deref().unwrap_or(""))?;
         self.set_app_setting("effort", &to_text(&settings.effort))?;
         self.set_app_setting("theme", &to_text(&settings.theme))
     }
@@ -696,19 +708,35 @@ mod tests {
         assert_eq!(defaults.provider, Provider::Claude);
         assert_eq!(defaults.default_model, DEFAULT_MODEL);
         assert_eq!(defaults.codex_model, None);
+        assert_eq!(defaults.antigravity_model, None);
         assert_eq!(defaults.effort, Effort::Medium);
         assert_eq!(defaults.theme, Theme::Light);
         let saved = AppSettings {
             provider: Provider::Codex,
             default_model: "claude-opus-5-5".into(),
             codex_model: Some("gpt-5.2-codex".into()),
+            antigravity_model: Some("gemini-4-neon".into()),
             effort: Effort::High,
             theme: Theme::Dark,
         };
         store.set_app_settings(&saved).unwrap();
         assert_eq!(store.app_settings(), saved);
-        store.set_app_settings(&AppSettings { codex_model: None, ..saved }).unwrap();
+        store.set_app_settings(&AppSettings { codex_model: None, antigravity_model: None, ..saved.clone() }).unwrap();
         assert_eq!(store.app_settings().codex_model, None);
+        assert_eq!(store.app_settings().antigravity_model, None);
+        let agy = AppSettings { provider: Provider::Antigravity, ..saved };
+        store.set_app_settings(&agy).unwrap();
+        assert_eq!(store.app_settings().provider, Provider::Antigravity);
+    }
+
+    #[test]
+    fn sidebar_tag_is_saved_and_cleared() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.sidebar_tag(), None);
+        store.set_sidebar_tag(Some("tag-1")).unwrap();
+        assert_eq!(store.sidebar_tag().as_deref(), Some("tag-1"));
+        store.set_sidebar_tag(None).unwrap();
+        assert_eq!(store.sidebar_tag(), None);
     }
 
     #[test]
@@ -717,11 +745,17 @@ mod tests {
         store.insert_bot(bot("a", 1)).unwrap();
         store.set_session_id("a", Provider::Claude, Some("c1")).unwrap();
         store.set_session_id("a", Provider::Codex, Some("x1")).unwrap();
+        store.set_session_id("a", Provider::Antigravity, Some("g1")).unwrap();
         assert_eq!(store.session_id("a", Provider::Claude).unwrap().as_deref(), Some("c1"));
         assert_eq!(store.session_id("a", Provider::Codex).unwrap().as_deref(), Some("x1"));
+        assert_eq!(store.session_id("a", Provider::Antigravity).unwrap().as_deref(), Some("g1"));
         store.forget_sessions("a").unwrap();
         assert_eq!(store.session_id("a", Provider::Claude).unwrap(), None);
         assert_eq!(store.session_id("a", Provider::Codex).unwrap(), None);
+        assert_eq!(store.session_id("a", Provider::Antigravity).unwrap(), None);
+        store.set_session_id("a", Provider::Antigravity, Some("g2")).unwrap();
+        store.clear_messages("a").unwrap();
+        assert_eq!(store.session_id("a", Provider::Antigravity).unwrap(), None);
     }
 
     #[test]
