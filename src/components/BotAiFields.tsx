@@ -1,31 +1,38 @@
-import { useClaudeStatus, useCodexStatus } from "../lib/hooks";
-import type { AgentConfig, AppSettings, CodexModels, Effort, Provider } from "../lib/types";
+import { useProviderStatus } from "../lib/hooks";
+import type { AgentConfig, AntigravityModels, AppSettings, CodexModels, Effort, Provider } from "../lib/types";
 import {
+  antigravityModelName,
+  antigravityOptions,
   CLAUDE_MODELS,
   claudeModelName,
   codexOptions,
   EFFORTS,
   type ModelOption,
   ModelList,
+  ModelsLoading,
+  PROVIDERS,
+  providerLabel,
   SectionLabel,
   Segmented,
   SettingCard,
   StatusLine,
+  useAntigravityModels,
   useCodexModels,
   withSaved,
 } from "./aiFields";
 
 /** A bot's own AI agent, model and effort; null fields follow Kbot Settings. */
-export type BotAi = Pick<AgentConfig, "provider" | "model" | "codexModel" | "effort">;
+export type BotAi = Pick<AgentConfig, "provider" | "model" | "codexModel" | "antigravityModel" | "effort">;
 
-export const FOLLOW_APP: BotAi = { provider: null, model: null, codexModel: null, effort: null };
+export const FOLLOW_APP: BotAi = { provider: null, model: null, codexModel: null, antigravityModel: null, effort: null };
 
-export const aiOf = ({ provider, model, codexModel, effort }: BotAi): BotAi => ({ provider, model, codexModel, effort });
-
-const PROVIDERS: { id: Provider; label: string }[] = [
-  { id: "claude", label: "Claude" },
-  { id: "codex", label: "Codex" },
-];
+export const aiOf = ({ provider, model, codexModel, antigravityModel, effort }: BotAi): BotAi => ({
+  provider,
+  model,
+  codexModel,
+  antigravityModel,
+  effort,
+});
 
 const KBOT_DEFAULT = "Kbot default";
 
@@ -34,12 +41,18 @@ const effortLabel = (effort: Effort) => EFFORTS.find((e) => e.id === effort)?.la
 /** The Codex model a `codexModel` of null leaves to Codex. */
 const codexFallback = (models: CodexModels | undefined) => models?.configured ?? "Codex default";
 
+/** The Antigravity model an `antigravityModel` of null leaves to Antigravity. */
+const antigravityFallback = (models: AntigravityModels | undefined) => models?.configured ?? "Antigravity default";
+
 /** "Claude · Opus 5.5 · Medium effort": what Kbot Settings run bots on. */
-function appSummary(app: AppSettings, codexModels: CodexModels | undefined) {
-  const model =
-    app.provider === "claude" ? claudeModelName(app.defaultModel) : (app.codexModel ?? codexFallback(codexModels));
-  const provider = PROVIDERS.find((p) => p.id === app.provider)?.label;
-  return `${provider} · ${model} · ${effortLabel(app.effort)} effort`;
+function appSummary(app: AppSettings, codexModels: CodexModels | undefined, agyModels: AntigravityModels | undefined) {
+  const model = {
+    claude: () => claudeModelName(app.defaultModel),
+    codex: () => app.codexModel ?? codexFallback(codexModels),
+    antigravity: () =>
+      app.antigravityModel ? antigravityModelName(app.antigravityModel, agyModels) : antigravityFallback(agyModels),
+  }[app.provider]();
+  return `${providerLabel(app.provider)} · ${model} · ${effortLabel(app.effort)} effort`;
 }
 
 /** Marks the row Kbot Settings would pick. */
@@ -63,6 +76,17 @@ function botCodexOptions(models: CodexModels, app: AppSettings, saved: string | 
 }
 
 /**
+ * The Antigravity rows for a bot. Like Codex, Antigravity's own pick can only
+ * be a row while Kbot Settings leave the model to Antigravity too; its
+ * settings name the model by display name, so it can't be listed by id.
+ */
+function botAntigravityOptions(models: AntigravityModels, app: AppSettings, saved: string | null): ModelOption[] {
+  let options = antigravityOptions(models);
+  if (app.antigravityModel !== null) options = options.slice(1);
+  return markDefault(withSaved(withSaved(options, app.antigravityModel), saved), app.antigravityModel);
+}
+
+/**
  * Edit > AI Provider: what this bot runs on. It shows Kbot Settings until the
  * user picks something here, which then sticks to this bot.
  */
@@ -76,12 +100,11 @@ export function BotAiFields({
   onChange: (patch: Partial<BotAi>) => void;
 }) {
   const provider = value.provider ?? app.provider;
-  const claude = useClaudeStatus(provider === "claude");
-  const codex = useCodexStatus(provider === "codex");
-  const cli = provider === "claude" ? claude : codex;
+  const cli = useProviderStatus(provider);
   const codexModels = useCodexModels(provider === "codex" || app.provider === "codex");
+  const agyModels = useAntigravityModels(provider === "antigravity" || app.provider === "antigravity");
   const own = Object.values(value).some((v) => v !== null);
-  const summary = appSummary(app, codexModels);
+  const summary = appSummary(app, codexModels, agyModels);
 
   return (
     <>
@@ -126,7 +149,7 @@ export function BotAiFields({
               onChange={(model) => model && onChange({ model })}
             />
           </>
-        ) : (
+        ) : provider === "codex" ? (
           <>
             <SectionLabel>Codex model</SectionLabel>
             {codexModels && (
@@ -136,6 +159,20 @@ export function BotAiFields({
                 value={value.codexModel ?? app.codexModel}
                 onChange={(codexModel) => onChange({ codexModel })}
               />
+            )}
+          </>
+        ) : (
+          <>
+            <SectionLabel>Antigravity model</SectionLabel>
+            {agyModels ? (
+              <ModelList
+                label="Antigravity model"
+                options={botAntigravityOptions(agyModels, app, value.antigravityModel)}
+                value={value.antigravityModel ?? app.antigravityModel}
+                onChange={(antigravityModel) => onChange({ antigravityModel })}
+              />
+            ) : (
+              <ModelsLoading />
             )}
           </>
         )}

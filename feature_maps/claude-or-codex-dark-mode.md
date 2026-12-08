@@ -79,6 +79,7 @@ node --test --test-concurrency=1 --test-name-pattern="runs use Sonnet 5.5|Connec
 Not covered by e2e: everything on Codex (there is no fake Codex), switching provider, Connect Codex, the effort setting, and the dark theme. Rust unit tests cover parts of this (`cd src-tauri && cargo test`): `codex.rs` `reads_model_and_provider_from_config`, `login_states`, `lists_cached_models_in_order`, `args_isolate_codex_and_resume`, `parses_real_stream`; `claude.rs` `auth_status_states`, `args_limit_tools_and_folders`; `store.rs` `app_settings_default_to_claude_sonnet_and_save`, `sessions_are_kept_per_provider`.
 
 ## Notes
+- Antigravity was added later as a third AI agent. See [antigravity-provider.md](antigravity-provider.md).
 - The Connect screens look only at the app-wide provider. A bot that picks its own provider gets an error message in the chat instead. See [ai-model-per-bot.md](ai-model-per-bot.md).
 - Codex has no permission prompt (`approval_policy="never"`), and `codex::run` takes no stdin input. So the in-chat questions and tool approvals only happen on Claude. See [questions-and-approvals.md](questions-and-approvals.md).
 - By default, Codex runs with its MCP servers, plugins, hooks and `notify` turned off, and some features disabled with `--disable`. The "MCP servers & tools" switch changes this. See [mcp-servers-and-tools.md](mcp-servers-and-tools.md).

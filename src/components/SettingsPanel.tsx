@@ -43,7 +43,6 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
   const app = useAppSettings();
   // The bot's own provider (Edit > AI Provider), else Kbot Settings'.
   const provider = draft.provider ?? app?.provider;
-  const codex = provider === "codex";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const dirty = JSON.stringify(draft) !== JSON.stringify(bot.config);
@@ -185,7 +184,17 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
           <FolderList folders={draft.workspaceFolders} onChange={(workspaceFolders) => set({ workspaceFolders })} />
         </Section>
 
-        {codex ? (
+        {provider === "antigravity" ? (
+          <Section label="Antigravity model" hint="An Antigravity model id, like gemini-4-neon. Empty uses the Antigravity model from Kbot Settings. Edit > AI Provider picks the AI agent.">
+            <input
+              value={draft.antigravityModel ?? ""}
+              placeholder="Default"
+              spellCheck={false}
+              onChange={(e) => set({ antigravityModel: e.target.value || null })}
+              className="rounded-[8px] border border-field-line bg-surface px-2.5 py-1.5 text-[13.5px] text-ink"
+            />
+          </Section>
+        ) : provider === "codex" ? (
           <Section label="Codex model" hint="A Codex model name, like gpt-5.2-codex. Empty uses the Codex model from Kbot Settings. Edit > AI Provider picks the AI agent.">
             <input
               value={draft.codexModel ?? ""}

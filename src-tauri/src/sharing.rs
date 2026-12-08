@@ -235,6 +235,7 @@ fn new_bot(agent: &AgentFile, in_team: bool, is_dir: &impl Fn(&str) -> bool, now
     let clean = |model: Option<String>| model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     config.model = clean(config.model);
     config.codex_model = clean(config.codex_model);
+    config.antigravity_model = clean(config.antigravity_model);
     if let Some(schedule) = &config.schedule {
         schedule.validate().map_err(|e| format!("{name}'s schedule: {e}"))?;
     }
@@ -376,6 +377,7 @@ mod tests {
             provider: Some(Provider::Codex),
             model: Some("claude-opus-5-5".into()),
             codex_model: Some("gpt-5.2".into()),
+            antigravity_model: Some("gemini-4-neon".into()),
             effort: Some(Effort::High),
             extended_tools: true,
         }

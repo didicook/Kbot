@@ -7,6 +7,7 @@ use tauri::{AppHandle, State};
 
 use crate::agent::{self, Trigger};
 use crate::claude::{self, ClaudeStatus};
+use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
 use crate::models::{
@@ -200,6 +201,18 @@ pub async fn codex_models() -> CodexModels {
     tauri::async_runtime::spawn_blocking(codex::models).await.unwrap_or(CodexModels { configured: None, models: Vec::new() })
 }
 
+/// Whether the Antigravity CLI (`agy`) is installed and signed in; `refresh` skips the cache.
+#[tauri::command]
+pub async fn antigravity_status(app: AppHandle, refresh: bool) -> AntigravityStatus {
+    antigravity::status(&app, refresh).await
+}
+
+/// The Antigravity models to offer in Kbot > Settings… (asks `agy models`).
+#[tauri::command]
+pub async fn antigravity_models(app: AppHandle) -> AntigravityModels {
+    antigravity::models(&app).await
+}
+
 /// Bots with a reply, job or setup step in progress.
 #[tauri::command]
 pub fn running_bots(state: State<AppState>) -> Vec<String> {
@@ -307,6 +320,7 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     let clean = |model: Option<String>| model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     config.model = clean(config.model);
     config.codex_model = clean(config.codex_model);
+    config.antigravity_model = clean(config.antigravity_model);
     if let Some(schedule) = &config.schedule {
         schedule.validate()?;
     }
@@ -326,6 +340,7 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
                 provider: None,
                 model: None,
                 codex_model: None,
+                antigravity_model: None,
                 effort: None,
                 ..c.clone()
             };
@@ -484,10 +499,12 @@ pub fn update_app_settings(app: AppHandle, state: State<AppState>, settings: App
     if default_model.is_empty() {
         return Err("Choose a model".into());
     }
-    let codex_model = settings.codex_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let clean = |model: Option<String>| model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let codex_model = clean(settings.codex_model.clone());
+    let antigravity_model = clean(settings.antigravity_model.clone());
     let saved = {
         let store = state.store.lock().unwrap();
-        store.set_app_settings(&AppSettings { default_model, codex_model, ..settings })?;
+        store.set_app_settings(&AppSettings { default_model, codex_model, antigravity_model, ..settings })?;
         store.app_settings()
     };
     events::settings_changed(&app, &saved);

@@ -1,5 +1,5 @@
-//! Agent runtime. Each run is a `claude -p` or `codex exec` process (see
-//! `claude.rs`, `codex.rs`, picked in Kbot > Settings…) driven from its own async task; its output is streamed into the chat through
+//! Agent runtime. Each run is a `claude -p`, `codex exec` or `agy -p` process
+//! (see `claude.rs`, `codex.rs`, `antigravity.rs`, picked in Kbot > Settings…) driven from its own async task; its output is streamed into the chat through
 //! `kbot://message` upserts, so the window never blocks on the model.
 
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+use crate::antigravity::{self, AntigravityStatus};
 use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::events;
@@ -78,6 +79,17 @@ pub async fn ready_binary(app: &AppHandle, provider: Provider) -> Result<PathBuf
             CodexStatus::Ready { .. } => state.codex.binary().ok_or_else(|| "Codex could not be found.".into()),
             CodexStatus::NotInstalled => Err("Codex isn't installed. Follow the Connect Codex steps.".into()),
             CodexStatus::LoggedOut => Err("Codex isn't signed in. Follow the Connect Codex steps.".into()),
+        },
+        Provider::Antigravity => match antigravity::status(app, false).await {
+            AntigravityStatus::Ready => {
+                state.antigravity.binary().ok_or_else(|| "Antigravity could not be found.".into())
+            }
+            AntigravityStatus::NotInstalled => {
+                Err("Antigravity isn't installed. Follow the Connect Antigravity steps.".into())
+            }
+            AntigravityStatus::LoggedOut => {
+                Err("Antigravity isn't signed in. Follow the Connect Antigravity steps.".into())
+            }
         },
     }
 }
@@ -154,6 +166,7 @@ async fn structured(
     match provider {
         Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
         Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
+        Provider::Antigravity => antigravity::ask_json(app, &bin, spec, cancel).await,
     }
 }
 
@@ -225,6 +238,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         let exit = match provider {
             Provider::Claude => claude::run(&bin, &spec, cancel, Some(&mut *input), |e| reply.on_event(e)).await,
             Provider::Codex => codex::run(app, &bin, &spec, cancel, |e| reply.on_event(e)).await,
+            Provider::Antigravity => antigravity::run(app, &bin, &spec, cancel, |e| reply.on_event(e)).await,
         };
         reply.close();
         reply.expire_unanswered();
@@ -258,6 +272,10 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
                 Provider::Codex => {
                     state.codex.invalidate();
                     codex::status(app, true).await;
+                }
+                Provider::Antigravity => {
+                    state.antigravity.invalidate();
+                    antigravity::status(app, true).await;
                 }
             }
         }

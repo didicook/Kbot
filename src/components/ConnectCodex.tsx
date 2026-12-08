@@ -54,7 +54,7 @@ export function ConnectCodex({
             </>
           )}
         </ol>
-        <Actions checking={checking} onCheck={onCheck} onSettings={onSettings} other="Use Claude instead" />
+        <Actions checking={checking} onCheck={onCheck} onSettings={onSettings} other="Use another AI agent" />
       </div>
     </main>
   );

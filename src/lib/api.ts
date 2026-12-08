@@ -14,6 +14,8 @@ import type {
   Bot,
   BotImage,
   ClaudeStatus,
+  AntigravityModels,
+  AntigravityStatus,
   CodexModels,
   CodexStatus,
   Control,
@@ -46,6 +48,10 @@ export interface Backend {
   /** Like `claudeStatus`, for the Codex CLI. */
   codexStatus(refresh: boolean): Promise<CodexStatus>;
   codexModels(): Promise<CodexModels>;
+  /** Like `claudeStatus`, for the Antigravity CLI (`agy`). */
+  antigravityStatus(refresh: boolean): Promise<AntigravityStatus>;
+  /** Asks `agy models`, which can take a few seconds. */
+  antigravityModels(): Promise<AntigravityModels>;
   runningBots(): Promise<string[]>;
   cancelRun(botId: string): Promise<boolean>;
   ensureSetup(botId: string): Promise<void>;
@@ -114,6 +120,7 @@ export interface Backend {
   onRun(cb: (e: RunEvent) => void): () => void;
   onClaudeStatus(cb: (status: ClaudeStatus) => void): () => void;
   onCodexStatus(cb: (status: CodexStatus) => void): () => void;
+  onAntigravityStatus(cb: (status: AntigravityStatus) => void): () => void;
   /** Kbot > Settings… were saved (`kbot://settings`). */
   onAppSettings(cb: (settings: AppSettings) => void): () => void;
   /** Kbot > Settings… in the macOS menu bar (`kbot://open-settings`). */
@@ -140,6 +147,8 @@ const tauriBackend: Backend = {
   claudeStatus: (refresh) => invoke("claude_status", { refresh }),
   codexStatus: (refresh) => invoke("codex_status", { refresh }),
   codexModels: () => invoke("codex_models"),
+  antigravityStatus: (refresh) => invoke("antigravity_status", { refresh }),
+  antigravityModels: () => invoke("antigravity_models"),
   runningBots: () => invoke("running_bots"),
   cancelRun: (botId) => invoke("cancel_run", { botId }),
   ensureSetup: (botId) => invoke("ensure_setup", { botId }),
@@ -206,6 +215,7 @@ const tauriBackend: Backend = {
   onRun: (cb) => subscribe("kbot://run", cb),
   onClaudeStatus: (cb) => subscribe("kbot://claude", cb),
   onCodexStatus: (cb) => subscribe("kbot://codex", cb),
+  onAntigravityStatus: (cb) => subscribe("kbot://antigravity", cb),
   onAppSettings: (cb) => subscribe("kbot://settings", cb),
   onOpenSettings: (cb) => subscribe("kbot://open-settings", cb),
 };

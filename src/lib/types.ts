@@ -352,6 +352,8 @@ export interface AgentConfig {
   model: string | null;
   /** Codex `--model`; null = `AppSettings.codexModel`. */
   codexModel: string | null;
+  /** Antigravity `--model`; null = `AppSettings.antigravityModel`. */
+  antigravityModel: string | null;
   /** null = `AppSettings.effort`. */
   effort: Effort | null;
   /**
@@ -365,7 +367,9 @@ export interface AgentConfig {
 export const extendedToolsHint = (provider: Provider | undefined) =>
   provider === "codex"
     ? "Use your own Codex setup: MCP servers like JIRA, plugins and hooks"
-    : "Use your own Claude Code setup: MCP servers like JIRA, Claude in Chrome, skills and plugins";
+    : provider === "antigravity"
+      ? "Use your own Antigravity setup: slash commands and skills"
+      : "Use your own Claude Code setup: MCP servers like JIRA, Claude in Chrome, skills and plugins";
 
 /** Mirrors `Bot::MAX_NAME`. */
 export const MAX_NAME = 60;
@@ -374,7 +378,7 @@ export const MAX_NAME = 60;
 export const DEFAULT_MODEL = "claude-sonnet-5-5";
 
 /** The coding agent CLI bots run on. */
-export type Provider = "claude" | "codex";
+export type Provider = "claude" | "codex" | "antigravity";
 /** How long the model thinks before acting. */
 export type Effort = "low" | "medium" | "high";
 export type Theme = "light" | "dark";
@@ -386,6 +390,8 @@ export interface AppSettings {
   defaultModel: string;
   /** Codex `--model` for bots whose `AgentConfig.codexModel` is null; null = the Codex config's model. */
   codexModel: string | null;
+  /** Antigravity `--model` for bots whose `AgentConfig.antigravityModel` is null; null = Antigravity's own pick. */
+  antigravityModel: string | null;
   effort: Effort;
   theme: Theme;
 }
@@ -394,6 +400,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   provider: "claude",
   defaultModel: DEFAULT_MODEL,
   codexModel: null,
+  antigravityModel: null,
   effort: "medium",
   theme: "light",
 };
@@ -436,6 +443,7 @@ export const EMPTY_CONFIG: AgentConfig = {
   provider: null,
   model: null,
   codexModel: null,
+  antigravityModel: null,
   effort: null,
   extendedTools: false,
 };
@@ -539,6 +547,19 @@ export type CodexStatus = { state: "notInstalled" } | { state: "loggedOut" } | {
 export interface CodexModels {
   configured: string | null;
   models: { id: string; description: string }[];
+}
+
+/** Mirrors `antigravity::AntigravityStatus`. */
+export type AntigravityStatus = { state: "notInstalled" } | { state: "loggedOut" } | { state: "ready" };
+
+/**
+ * Mirrors `antigravity::AntigravityModels`: `configured` is the model in
+ * Antigravity's settings (a display name); `models` come from `agy models`,
+ * one per model, its effort set by Kbot's reasoning effort.
+ */
+export interface AntigravityModels {
+  configured: string | null;
+  models: { id: string; name: string }[];
 }
 
 /** Mirrors `claude::ClaudeStatus`. */

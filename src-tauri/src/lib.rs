@@ -1,4 +1,5 @@
 mod agent;
+mod antigravity;
 mod claude;
 mod codex;
 mod commands;
@@ -26,6 +27,7 @@ pub struct AppState {
     pub teams: teams::Teams,
     pub claude: claude::Claude,
     pub codex: codex::Codex,
+    pub antigravity: antigravity::Antigravity,
     /// The bot or team whose chat is on screen in the focused window, if any; its
     /// job results aren't marked unread.
     pub viewing: Mutex<Option<String>>,
@@ -60,6 +62,7 @@ pub fn run() {
                 teams: teams::Teams::default(),
                 claude: claude::Claude::default(),
                 codex: codex::Codex::default(),
+                antigravity: antigravity::Antigravity::default(),
                 viewing: Mutex::new(None),
             });
             // Restores the Dock badge for results left unread last time.
@@ -94,6 +97,8 @@ pub fn run() {
             commands::claude_status,
             commands::codex_status,
             commands::codex_models,
+            commands::antigravity_status,
+            commands::antigravity_models,
             commands::running_bots,
             commands::cancel_run,
             commands::ensure_setup,

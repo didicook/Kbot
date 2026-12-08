@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { backend } from "./api";
-import type { AppSettings, Bot, ClaudeStatus, CodexStatus, Message, Tag, Team } from "./types";
+import type { AntigravityStatus, AppSettings, Bot, ClaudeStatus, CodexStatus, Message, Provider, Tag, Team } from "./types";
 
 export function useBots(): Bot[] {
   const [bots, setBots] = useState<Bot[]>([]);
@@ -162,6 +162,21 @@ export function useClaudeStatus(enabled = true): CliStatus<ClaudeStatus> {
 /** The Codex CLI's state (`codex login status`, or a model provider in its config). */
 export function useCodexStatus(enabled = true): CliStatus<CodexStatus> {
   return useCliStatus(enabled, backend.codexStatus, backend.onCodexStatus);
+}
+
+/** The Antigravity CLI's state (`agy usage`). */
+export function useAntigravityStatus(enabled = true): CliStatus<AntigravityStatus> {
+  return useCliStatus(enabled, backend.antigravityStatus, backend.onAntigravityStatus);
+}
+
+export type AnyCliStatus = ClaudeStatus | CodexStatus | AntigravityStatus;
+
+/** The state of `provider`'s CLI; the other CLIs aren't checked. */
+export function useProviderStatus(provider: Provider): CliStatus<AnyCliStatus> {
+  const claude = useClaudeStatus(provider === "claude");
+  const codex = useCodexStatus(provider === "codex");
+  const antigravity = useAntigravityStatus(provider === "antigravity");
+  return { claude, codex, antigravity }[provider];
 }
 
 /** Kbot > Settings…, kept live via `kbot://settings`; `undefined` until loaded. */
