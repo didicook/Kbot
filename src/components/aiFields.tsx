@@ -1,106 +1,84 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { backend } from "../lib/api";
 import type { AnyCliStatus } from "../lib/hooks";
-import type { AntigravityModels, CodexModels, Effort, Provider } from "../lib/types";
+import type { ModelOption } from "../lib/aiModels";
+import type { AntigravityModels, CodexModels } from "../lib/types";
 
 // The AI agent, model and effort pickers of Kbot > Settings…, also used by a
 // bot's Edit > AI Provider to pick its own.
 
-/** One radio row of a model list; `id` null = "whatever the CLI is set up to use". */
-export interface ModelOption {
-  id: string | null;
-  name: string;
-  description: string;
-  /** A tag at the end of the row, like "Default". */
-  badge?: string;
+export {
+  antigravityModelName,
+  antigravityOptions,
+  CLAUDE_MODELS,
+  claudeModelName,
+  codexOptions,
+  EFFORTS,
+  type ModelOption,
+  PROVIDERS,
+  providerLabel,
+  withSaved,
+} from "../lib/aiModels";
+
+/** A model list being loaded; `failed` when it couldn't be (or came back empty). */
+export interface ModelListState<T> {
+  models: T | undefined;
+  failed: boolean;
+  /** Loads the list again ("Try again"). */
+  retry: () => void;
 }
 
-/** The AI agents to pick from; Claude is the default. */
-export const PROVIDERS: { id: Provider; label: string }[] = [
-  { id: "claude", label: "Claude" },
-  { id: "codex", label: "Codex" },
-  { id: "antigravity", label: "Antigravity" },
-];
+/**
+ * Loads a model list while `enabled`. The Rust commands don't reject when the
+ * CLI can't list its models: they return an empty `models` (e.g. `agy models`
+ * timed out, no Codex models cache), so an empty list counts as failed too;
+ * its `configured` model is still kept.
+ */
+function useModelList<T extends { models: unknown[] }>(enabled: boolean, load: () => Promise<T>): ModelListState<T> {
+  const [models, setModels] = useState<T>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  // The attempt that got a list: turning `enabled` off and on again (e.g.
+  // reopening the AI chip's popover) doesn't load it again; Try again does.
+  const loadedAt = useRef<number>(undefined);
+  useEffect(() => {
+    if (!enabled || loadedAt.current === attempt) return;
+    let alive = true;
+    load()
+      .then((m) => {
+        if (!alive) return;
+        setModels(m);
+        setFailed(m.models.length === 0);
+        if (m.models.length > 0) loadedAt.current = attempt;
+      })
+      .catch((e) => {
+        console.error(e);
+        if (alive) setFailed(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [enabled, attempt]);
+  const retry = useCallback(() => {
+    setModels(undefined);
+    setFailed(false);
+    setAttempt((a) => a + 1);
+  }, []);
+  return { models, failed, retry };
+}
 
-export const providerLabel = (provider: Provider) => PROVIDERS.find((p) => p.id === provider)?.label ?? provider;
-
-export const CLAUDE_MODELS: ModelOption[] = [
-  { id: "claude-opus-5-5", name: "Opus 5.5", description: "Most capable, for complex, long-running work" },
-  { id: "claude-sonnet-5-5", name: "Sonnet 5.5", description: "Balanced speed and quality for everyday bots" },
-  { id: "claude-haiku-5-5", name: "Haiku 5.5", description: "Fastest and cheapest, for light tasks" },
-];
-
-export const EFFORTS: { id: Effort; label: string }[] = [
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High" },
-];
-
-/** "Sonnet 5.5" for a listed Claude model, else the id as typed. */
-export const claudeModelName = (id: string) => CLAUDE_MODELS.find((m) => m.id === id)?.name ?? id;
+/** The models Codex offers, loaded while `enabled`, with failure and retry. */
+export const useCodexModelList = (enabled: boolean) => useModelList(enabled, backend.codexModels);
 
 /** The models Codex offers, loaded while `enabled`. */
-export function useCodexModels(enabled: boolean): CodexModels | undefined {
-  const [models, setModels] = useState<CodexModels>();
-  useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    backend
-      .codexModels()
-      .then((m) => alive && setModels(m))
-      .catch((e) => console.error(e));
-    return () => {
-      alive = false;
-    };
-  }, [enabled]);
-  return models;
-}
+export const useCodexModels = (enabled: boolean): CodexModels | undefined => useCodexModelList(enabled).models;
 
-/** The model from the Codex config (or Codex's own pick) as the default, then the models Codex offers. */
-export function codexOptions({ configured, models }: CodexModels, badge = "Default"): ModelOption[] {
-  const fallback: ModelOption = configured
-    ? { id: null, name: configured, description: "From your Codex config", badge }
-    : { id: null, name: "Codex default", description: "The model Codex picks", badge };
-  return [
-    fallback,
-    ...models.filter((m) => m.id !== configured).map((m) => ({ id: m.id, name: m.id, description: m.description })),
-  ];
-}
+/** The models Antigravity offers (`agy models`, a few seconds), loaded while `enabled`, with failure and retry. */
+export const useAntigravityModelList = (enabled: boolean) => useModelList(enabled, backend.antigravityModels);
 
 /** The models Antigravity offers (`agy models`, a few seconds), loaded while `enabled`. */
-export function useAntigravityModels(enabled: boolean): AntigravityModels | undefined {
-  const [models, setModels] = useState<AntigravityModels>();
-  useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    backend
-      .antigravityModels()
-      .then((m) => alive && setModels(m))
-      .catch((e) => console.error(e));
-    return () => {
-      alive = false;
-    };
-  }, [enabled]);
-  return models;
-}
-
-/** Antigravity's own pick (from its settings) as the default, then the models it offers. */
-export function antigravityOptions({ configured, models }: AntigravityModels, badge = "Default"): ModelOption[] {
-  const fallback: ModelOption = configured
-    ? { id: null, name: configured, description: "From your Antigravity settings", badge }
-    : { id: null, name: "Antigravity default", description: "The model Antigravity picks", badge };
-  return [fallback, ...models.map((m) => ({ id: m.id, name: m.name, description: m.id }))];
-}
-
-/** "Gemini 4 Neon" for a listed Antigravity model, else the id as typed. */
-export const antigravityModelName = (id: string, models: AntigravityModels | undefined) =>
-  models?.models.find((m) => m.id === id)?.name ?? id;
-
-/** Adds a row for a saved model that isn't listed (typed in before, or no longer offered). */
-export function withSaved(options: ModelOption[], saved: string | null): ModelOption[] {
-  if (saved === null || options.some((o) => o.id === saved)) return options;
-  return [...options, { id: saved, name: saved, description: "Custom model" }];
-}
+export const useAntigravityModels = (enabled: boolean): AntigravityModels | undefined =>
+  useAntigravityModelList(enabled).models;
 
 function statusText(status: AnyCliStatus, setupHint: string): string {
   switch (status.state) {
@@ -128,6 +106,27 @@ export function ModelsLoading() {
   );
 }
 
+/** Stands in for a model list that couldn't be loaded. */
+export function ModelsFailed({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div
+      className="flex shrink-0 items-center justify-between gap-3 rounded-xl border border-modal-line px-4 py-3 text-[13px] text-hint"
+      data-testid="models-failed"
+    >
+      <p>Couldn't load models</p>
+      <button type="button" onClick={onRetry} className="shrink-0 font-medium text-ink hover:underline">
+        Try again
+      </button>
+    </div>
+  );
+}
+
+/** A CLI's state as a dot: grey while checking, green when ready, red when not. */
+export function StatusDot({ status }: { status: AnyCliStatus | undefined }) {
+  const dot = !status ? "bg-muted" : status.state === "ready" ? "bg-ok" : "bg-danger";
+  return <span data-state={status?.state ?? "checking"} className={`size-1.5 shrink-0 rounded-full ${dot}`} />;
+}
+
 export function SectionLabel({ children }: { children: ReactNode }) {
   return <p className="shrink-0 text-[13px] text-icon">{children}</p>;
 }
@@ -144,10 +143,9 @@ export function StatusLine({
   onCheck: () => void;
   setupHint: string;
 }) {
-  const dot = !status ? "bg-muted" : status.state === "ready" ? "bg-ok" : "bg-danger";
   return (
     <div className="flex shrink-0 items-center gap-1.5 text-[12px] text-icon" data-testid="provider-status">
-      <span className={`size-1.5 shrink-0 rounded-full ${dot}`} />
+      <StatusDot status={status} />
       <p>{status ? statusText(status, setupHint) : "Checking…"}</p>
       {status && status.state !== "ready" && (
         <button type="button" disabled={checking} onClick={onCheck} className="ml-1 font-medium text-ink hover:underline disabled:opacity-50">
@@ -220,11 +218,14 @@ export function ModelList({
   options,
   value,
   onChange,
+  compact,
 }: {
   label: string;
   options: ModelOption[];
   value: string | null;
   onChange: (id: string | null) => void;
+  /** Smaller rows with a one-line description, for the chat box's AI popover. */
+  compact?: boolean;
 }) {
   return (
     <div role="radiogroup" aria-label={label} className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-modal-line">
@@ -237,7 +238,7 @@ export function ModelList({
             role="radio"
             aria-checked={on}
             onClick={() => on || onChange(o.id)}
-            className={`flex items-center gap-3 border-divider px-4 py-2.5 text-left not-first:border-t ${
+            className={`flex items-center border-divider text-left not-first:border-t ${compact ? "gap-2.5 px-3 py-2" : "gap-3 px-4 py-2.5"} ${
               on ? "bg-sidebar" : "hover:bg-row-hover"
             }`}
           >
@@ -249,8 +250,8 @@ export function ModelList({
               {on && <span className="size-1.5 rounded-full bg-ink-inverse" />}
             </span>
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="truncate text-[14px] font-medium text-ink">{o.name}</span>
-              <span className="text-[12px] text-hint">{o.description}</span>
+              <span className={`truncate font-medium text-ink ${compact ? "text-[13px]" : "text-[14px]"}`}>{o.name}</span>
+              <span className={`text-[12px] text-hint ${compact ? "truncate" : ""}`}>{o.description}</span>
             </span>
             {o.badge && (
               <span className="shrink-0 rounded-md bg-row-active px-2 py-[3px] text-[11px] font-medium text-icon">{o.badge}</span>

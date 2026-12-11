@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, sidebarRow, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, send, sidebarRow, waitForRunEnd, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -156,6 +156,7 @@ test("/setup turns MCP servers & tools off in words", async () => {
 
     await send(browser, name, "hello there");
     await waitForText(browser, "Fake reply to: hello there");
+    await waitForRunEnd(browser);
 
     await contextMenu(browser, name, "Edit");
     await browser.$('//*[@role="dialog"][starts-with(@aria-label, "Edit ")]').waitForDisplayed();
@@ -230,6 +231,7 @@ test("Edit in a bot's menu changes its setup in a dialog, not in the chat", asyn
     const { browser } = session;
     await createBot(browser, "Planner");
     await onboardChatBot(browser, "Planner");
+    await waitForRunEnd(browser);
     before = JSON.parse(readBot().config!);
 
     // Cancel leaves the setup as it was.

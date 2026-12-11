@@ -66,15 +66,28 @@ export const sidebarRow = (name: string) => `//nav//button[.//p[normalize-space(
 
 /** Right-clicks the bot in the sidebar and picks `item` from its context menu. */
 export async function contextMenu(browser: Browser, name: string, item: string) {
-  // The embedded WebDriver has no real right button, so fire the event the click would.
-  await browser.execute((xpath) => {
-    const row = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
-      .singleNodeValue as HTMLElement;
-    const r = row.getBoundingClientRect();
-    const at = { clientX: r.left + 40, clientY: r.top + 20 };
-    row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, ...at }));
-  }, sidebarRow(name));
-  await browser.$(`//*[@role="menu"]//button[normalize-space()="${item}"]`).click();
+  // The menu closes on any scroll, and the chat scrolls to its end when a
+  // reply finishes; if that closed it before the click, open it again.
+  for (let attempt = 1; ; attempt++) {
+    // The embedded WebDriver has no real right button, so fire the event the click would.
+    await browser.execute((xpath) => {
+      const row = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
+        .singleNodeValue as HTMLElement;
+      const r = row.getBoundingClientRect();
+      const at = { clientX: r.left + 40, clientY: r.top + 20 };
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, ...at }));
+    }, sidebarRow(name));
+    try {
+      await browser.$(`//*[@role="menu"]//button[normalize-space()="${item}"]`).click();
+      break;
+    } catch (e) {
+      if (attempt === 3) throw e;
+      // A backstop: callers wait for the run to end first (`waitForRunEnd`),
+      // so a retry here is worth noticing.
+      console.warn(`contextMenu: "${item}" menu for ${name} closed before the click; retrying (attempt ${attempt + 1})`);
+      await browser.pause(200);
+    }
+  }
   await browser.$('[role="menu"]').waitForExist({ reverse: true });
 }
 
@@ -96,6 +109,16 @@ export const button = (label: string) => `(//button[normalize-space()="${label}"
 export async function send(browser: Browser, botName: string, text: string) {
   await browser.$(`textarea[placeholder="Message ${botName}"]`).setValue(text);
   await browser.$('button[aria-label="Send"]').click();
+}
+
+/**
+ * Waits until the bot is done replying (Send is back, Stop gone). A reply's
+ * text shows before its run ends, and the chat scrolls to its end when the
+ * run ends, which closes an open sidebar context menu.
+ */
+export async function waitForRunEnd(browser: Browser, timeout = 10_000) {
+  await browser.$('button[aria-label="Stop"]').waitForExist({ reverse: true, timeout });
+  await browser.$('button[aria-label="Send"]').waitForExist({ timeout });
 }
 
 /** Waits for an element containing `text` anywhere in the window. */

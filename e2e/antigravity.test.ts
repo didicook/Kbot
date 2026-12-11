@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -207,6 +207,7 @@ test("a bot runs on its own Antigravity model while Kbot stays on Claude, and a 
     await browser.$(button("Skip setup")).click();
     await send(browser, name, "on claude");
     await waitForText(browser, "Fake reply to: on claude");
+    await waitForRunEnd(browser);
 
     await contextMenu(browser, name, "Edit");
     await browser.$(dialog).waitForDisplayed();
@@ -226,6 +227,7 @@ test("a bot runs on its own Antigravity model while Kbot stays on Claude, and a 
     rmSync(sessions);
     await send(browser, name, "after the purge");
     await waitForText(browser, "Agy reply to: after the purge");
+    await waitForRunEnd(browser);
 
     // Back to Kbot Settings (Claude): the Claude conversation goes on.
     await contextMenu(browser, name, "Edit");
