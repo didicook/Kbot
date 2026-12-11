@@ -23,7 +23,7 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
 | [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
-| [Bot memory](memory.md) | unreleased | 2 |
+| [Bot memory](memory.md) | unreleased | 5 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 
@@ -57,6 +57,9 @@ Use this when a test fails, or to see what a test protects.
 | `create-bot.test.ts` | a new bot is saved to SQLite and listed in the sidebar | personal-agents, bot-pictures-resizable-sidebar, local-data |
 | `memory.test.ts` | a new bot has memory on and empty; facts and the summary round-trip within the limits | memory, local-data |
 | `memory.test.ts` | deleting a bot deletes its memory; an exported file has none and an imported bot starts empty | memory, local-data |
+| `memory-inject.test.ts` | Claude: memory starts every new session, survives Clear History, reaches a live session once, and the switch turns it off | memory, chat-commands, edit-any-time |
+| `memory-inject.test.ts` | Antigravity: memory in <system_instructions>, an update on resume, and a lost conversation starts over with memory | memory, antigravity-provider |
+| `memory-inject.test.ts` | Run now: a scheduled job's run gets the bot's memory | memory, scheduled-jobs |
 | `onboarding.test.ts` | a new bot is set up in the chat, then replies through Claude Code | personal-agents, setup-in-chat, scheduled-jobs, claude-or-codex-dark-mode, mcp-servers-and-tools, local-data |
 | `onboarding.test.ts` | a bot can run on an interval instead of daily | scheduled-jobs, setup-in-chat, unread-counts-dock-badge |
 | `onboarding.test.ts` | a bot can do a task on a date, every month | scheduled-jobs, setup-in-chat |

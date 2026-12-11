@@ -588,37 +588,7 @@ impl Run {
 
     /// The lead's system prompt for planning, reviews and the final reply.
     fn lead_prompt(&self) -> String {
-        let mut s = format!(
-            "You are {lead}, the orchestrator of \"{team}\", a team of AI agents the user built in Kbot, a desktop app. \
-             The user talks to the team through you. You don't do the work yourself: you split requests into tasks \
-             for the members, check their results and write the reply.\n\n",
-            lead = self.lead.name,
-            team = self.team.name,
-        );
-        if !self.team.purpose.trim().is_empty() {
-            s += &format!("# What the team does\n\n{}\n\n", self.team.purpose.trim());
-        }
-        let instructions = match self.lead.config.instructions.trim() {
-            "" => "Split each request into tasks, give each task to the best member, run independent tasks at the same time, check every result, and reply with one short summary.",
-            instructions => instructions,
-        };
-        s += &format!("# Your instructions\n\n{instructions}\n\n");
-        if self.lead.config.extended_tools {
-            s += "# Your tools\n\n\
-                  You have tools: your folders, the user's MCP servers (like JIRA) and the shell. Use them to read what \
-                  you need before planning or reviewing (a ticket, a document, the code), not to do the members' work.\n\n";
-        }
-        s += "# Members\n\n";
-        if self.members.is_empty() {
-            s += "The team has no members yet. Answer by yourself, and suggest adding members in Team settings when a request needs them.\n";
-        }
-        for member in &self.members {
-            s += &format!("- {}: {}\n", member.name, role_of(member));
-        }
-        s += "\n# Style\n\n\
-              - Reply in the language the user writes in.\n\
-              - Replies appear in a plain-text chat bubble: write short paragraphs and simple lists, no Markdown headings or tables.\n";
-        s
+        lead_prompt(&self.team, &self.lead, &self.members)
     }
 
     fn context(&self) -> String {
@@ -1166,6 +1136,42 @@ impl Run {
     }
 }
 
+/// The lead's system prompt (`Run::lead_prompt`). It never has the lead's
+/// `# Memory`: memory goes only into chat turns (TASK-004, TC-004-18).
+fn lead_prompt(team: &Team, lead: &Bot, members: &[Bot]) -> String {
+    let mut s = format!(
+        "You are {lead}, the orchestrator of \"{team}\", a team of AI agents the user built in Kbot, a desktop app. \
+         The user talks to the team through you. You don't do the work yourself: you split requests into tasks \
+         for the members, check their results and write the reply.\n\n",
+        lead = lead.name,
+        team = team.name,
+    );
+    if !team.purpose.trim().is_empty() {
+        s += &format!("# What the team does\n\n{}\n\n", team.purpose.trim());
+    }
+    let instructions = match lead.config.instructions.trim() {
+        "" => "Split each request into tasks, give each task to the best member, run independent tasks at the same time, check every result, and reply with one short summary.",
+        instructions => instructions,
+    };
+    s += &format!("# Your instructions\n\n{instructions}\n\n");
+    if lead.config.extended_tools {
+        s += "# Your tools\n\n\
+              You have tools: your folders, the user's MCP servers (like JIRA) and the shell. Use them to read what \
+              you need before planning or reviewing (a ticket, a document, the code), not to do the members' work.\n\n";
+    }
+    s += "# Members\n\n";
+    if members.is_empty() {
+        s += "The team has no members yet. Answer by yourself, and suggest adding members in Team settings when a request needs them.\n";
+    }
+    for member in members {
+        s += &format!("- {}: {}\n", member.name, role_of(member));
+    }
+    s += "\n# Style\n\n\
+          - Reply in the language the user writes in.\n\
+          - Replies appear in a plain-text chat bubble: write short paragraphs and simple lists, no Markdown headings or tables.\n";
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,6 +1193,38 @@ mod tests {
             tags: Vec::new(),
             team_id: Some("team".into()),
             team_role: String::new(),
+        }
+    }
+
+    #[test]
+    fn lead_prompt_never_has_memory() {
+        // TC-004-18: the lead's planning/review/reply prompt (`ask_json_as_bot`)
+        // has no # Memory, even with memory on and tools on.
+        let mut lead = bot("l", "Lead");
+        lead.config.instructions = "Plan carefully.".into();
+        lead.config.extended_tools = true;
+        assert!(lead.config.memory);
+        let team = Team {
+            id: "team".into(),
+            name: "Sales".into(),
+            purpose: "Find leads.".into(),
+            color: String::new(),
+            lead_id: "l".into(),
+            mode: TeamMode::Auto,
+            flow: Flow::default(),
+            collapsed: false,
+            updated_at: 0,
+            preview: String::new(),
+            unread: false,
+            members: vec!["a".into()],
+            activity: None,
+        };
+        for members in [vec![], vec![bot("a", "Researcher")]] {
+            let s = lead_prompt(&team, &lead, &members);
+            assert!(s.starts_with("You are Lead, the orchestrator of \"Sales\""));
+            assert!(s.contains("Plan carefully."));
+            assert!(!s.contains("# Memory"), "{s}");
+            assert!(!s.contains(crate::memory::BLOCK_HEADER) && !s.contains("What you remember from earlier conversations"));
         }
     }
 

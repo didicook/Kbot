@@ -675,4 +675,17 @@ model = "not-top-level"
         assert_eq!(shell_command(&json!({"command": ["bash", "-lc", "ls"]})), "ls");
         assert!(parse_line("Reading prompt from stdin...").is_empty());
     }
+    #[test]
+    fn memory_reaches_developer_instructions() {
+        let mut spec = spec();
+        spec.system_prompt = "You are Bot.\n\n# Memory\nWhat you remember from earlier conversations with this user. It can be out of date: if the user says otherwise, the user is right.\n\n## Facts\n- (preference) Always answer in Vietnamese.\n\n# Access\n\nAll tools.".to_string();
+        let want = format!("developer_instructions={}", Value::String(spec.system_prompt.clone()));
+        for session in [Session::New("x".into()), Session::Resume("t1".into())] {
+            spec.session = session;
+            let args = args(&spec, None);
+            let value = args.iter().find(|a| a.starts_with("developer_instructions=")).unwrap();
+            assert_eq!(value, &want);
+            assert!(value.contains(r"\n# Memory\n") && value.contains("- (preference) Always answer in Vietnamese."));
+        }
+    }
 }

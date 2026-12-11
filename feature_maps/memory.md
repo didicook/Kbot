@@ -1,6 +1,6 @@
 # Bot memory
 
-> Unreleased · TASK-003 (storage) of the memory work in PRD Part B. Each bot keeps a short summary and up to 60 facts between conversations. TASK-004 puts them in the system prompt, TASK-005 writes them automatically, TASK-006 adds the Memory tab, `/remember` and `/memory`, TASK-007 rotates long sessions.
+> Unreleased · TASK-003 (storage) and TASK-004 (memory in the model's context) of the memory work in PRD Part B. Each bot keeps a short summary and up to 60 facts between conversations. TASK-004 puts them in the system prompt, TASK-005 writes them automatically, TASK-006 adds the Memory tab, `/remember` and `/memory`, TASK-007 rotates long sessions.
 
 ## What it does (so far)
 - Every bot has a memory: a **summary** (0–2,400 chars) and **facts** (1–300 chars each, kind `profile` / `preference` / `fact` / `decision` / `task`). It starts empty.
@@ -8,6 +8,7 @@
 - Limits (chars = Unicode code points): 60 active facts, 20 pinned, 2,400-char summary, a `# Memory` block of at most 6,000 chars, 200 archived facts and 10 undo snapshots per bot (oldest purged).
 - Secrets (`sk-…`, `AKIA…`, `gh[pousr]_…`, PEM key blocks, `password:` / `api key=` values) are stored as `[redacted]`.
 - Memory is never exported. Deleting a bot deletes its memory.
+- Every new CLI session starts with the bot's memory in its system instructions, on Claude Code, Codex and Antigravity (TASK-004). When the user changes memory during a conversation, the next turn is told what changed; the conversation isn't restarted.
 - No UI yet. Use the commands, or `backend.*` from DevTools in the browser mock (see below).
 
 ## How it works
@@ -17,12 +18,26 @@
 4. **Commands** (`commands.rs`): `bot_memory`, `add_memory_item`, `update_memory_item`, `delete_memory_item`, `set_memory_summary`, `forget_memory`. They emit `kbot://memory` `{ botId }` (`events::memory_changed`) only when the version changed. They don't take the bot's `Runs` ticket.
 5. **UI side**: types in `src/lib/types.ts` (`Memory`, `MemoryItem`, `MEMORY_LIMITS`, `MEMORY_CHANGED`, `memoryTokens`), `backend.botMemory` … `backend.onMemory` in `api.ts`, the same rules in `src/lib/memory.ts`, and an in-memory copy in `mockBackend.ts` (`memories`, no snapshots).
 
+## How memory reaches the model (TASK-004)
+1. **New session** (first message, after Clear History, a config change, a rename, Redo setup, a `/setup` change, a provider switch, or `SESSION_MISSING`): `agent::system_prompt(bot, block)` adds the `# Memory` block (`memory::block`) after `# Instructions` (and the `# Daily job` / `# Scheduled job` / `# Scheduled task` section) and before `# Access`, with one blank line before each. Claude: `--system-prompt`; Codex: `-c developer_instructions=…`; Antigravity: inside `<system_instructions>` in front of the first message. Empty memory or the switch off → no section (the prompt is exactly as before).
+2. **Resumed session**: `Store::memory_for_turn(bot, provider, resume)` returns the block, its `version`, and an optional `<memory_update>` (`memory::update_block`), which `agent::with_memory_update` puts in front of the prompt, followed by one blank line (before the `[time]` line; plan risk R-3):
+   - **Form 1** `The user changed what you remember. Where this differs from what you were told before, this is right.` then `Added:` / `Changed:` (`… (was: (kind) old text)`) / `Removed:` / `Summary now:` or `The summary was cleared.`, only the parts with lines. Pin-only or net-zero changes → no block.
+   - **Form 2** `… This is all of it now and replaces what you were told before.` + a blank line + the whole block: no record of what the session saw (a session from before TASK-004), more than 10 changes since (its snapshot was purged), an unreadable snapshot, or Form 1 longer than 6,000 chars.
+   - **Form 3** `The user cleared what you remember. Don't rely on the earlier # Memory section any more.`: memory is empty now and the session had seen some (or can't tell).
+   - Only user changes trigger it (revision reason `user` or `clear`); changes the summarizer makes (`auto`, TASK-005) wait for the next new session. When a user change follows, Form 1 is the net difference and can list the auto ones too.
+3. **The `injected` record** (`bot_memory.injected`, JSON `{"claude": 12, "antigravity": 9}`): what each provider's session has seen. `Reply::on_event(Event::Init)` records the version the turn was built from, so "seen" means "the CLI took the turn"; a turn that never started (CLI missing, stopped before Init) is told again next time. Bookkeeping only: no version bump, snapshot, `updated_at` or event (`Store::set_memory_injected`, `memory_injected`). `forget_sessions` and `clear_messages` reset it to `{}`; `set_session_id(…, None)` drops that provider's key.
+4. **`SESSION_MISSING`**: the retry starts a new session with the same `# Memory` and the plain prompt (no `<memory_update>`).
+5. **Off or unreadable**: the switch off → nothing sent or recorded. A read error → the turn runs without memory, `memory {botId}: couldn't read it, running without memory: …` goes to stderr only, nothing is recorded (`agent::memory_or_none`).
+6. **Never memory**: `ask_json` / `ask_json_as_bot` (onboarding helpers, `/setup` changes, team lead planning/review). Scheduled jobs, Run now, team member turns and the Computer hand-back all go through `agent::run`, so they get memory like a chat message.
+7. **Codex on resume (plan risk R-2)**: Kbot passes the current system prompt (with the current `# Memory`) as `developer_instructions` on every `codex exec`, also on `resume`. Whether Codex applies a changed value to a resumed thread isn't verified (there is no fake Codex yet; TASK-007 adds one). Either way the update block and the instructions say the same current memory.
+
 ## Core files
 | File | What to look at |
 |---|---|
 | `src-tauri/migrations/0008_bot_memory.sql` | The three tables and their `CHECK`s |
-| `src-tauri/src/memory.rs` | Limits, texts, `redact`, `block` |
-| `src-tauri/src/store.rs` | Memory section of `impl Store`, helpers `memory_snapshot`, `bump_memory`, `purge_archived` |
+| `src-tauri/src/memory.rs` | Limits, texts, `redact`, `block`, `update_block` and the `UPDATE_*` texts |
+| `src-tauri/src/store.rs` | Memory section of `impl Store`, helpers `memory_snapshot`, `bump_memory`, `purge_archived`; `TurnMemory`, `memory_for_turn`, `memory_injected`, `set_memory_injected` |
+| `src-tauri/src/agent.rs` | `system_prompt(bot, block)`, `turn_memory` / `memory_or_none`, `with_memory_update`, recording on `Event::Init`, the `SESSION_MISSING` retry |
 | `src-tauri/src/models.rs` | `AgentConfig.memory` and the hand-written `Default`; `Memory`, `MemoryItem`, `MemoryOps`, `MemoryRevision` |
 | `src-tauri/src/commands.rs` | The six commands, `same_session` |
 | `src/lib/memory.ts`, `src/lib/mockBackend.ts` | TS mirror and mock |
@@ -39,12 +54,13 @@ await backend.botMemory(bot.id);
 
 ## Related tests
 - Rust: `memory::tests`, `store::tests` (`migration_0008_…`, `add_update_delete_round_trip`, `limits_60_active_20_pinned`, `apply_ops_validates_and_snapshots`, `revisions_capped_and_restorable`, `archived_capped_at_200`, `forget_empties_and_moves_watermark`, `pending_messages_after_watermark`, `deleting_a_bot_deletes_its_memory`, the `tc_003_24_…` / `tc_003_27_…` / `tc_003_28_…` / `tc_003_29_…` case tests, …), `sharing::tests` (`exports_never_contain_memory`, `imported_bots_start_with_empty_memory`), `commands::tests` (`memory_switch_is_not_an_ai_field`, `tc_003_30_memory_switch_drops_sessions_either_way`).
+- Rust (TASK-004): `memory::tests::update_*`, `store::tests` (`injected_is_bookkeeping_only`, `forgetting_sessions_resets_injected`, `memory_for_turn_*`), `agent::tests` (`system_prompt_puts_memory_before_access`, `system_prompt_without_memory_is_unchanged`, `memory_update_goes_in_front_of_the_prompt`, `memory_read_errors_run_without_memory`), `claude::tests::memory_reaches_the_system_prompt_flag`, `codex::tests::memory_reaches_developer_instructions`, `antigravity::tests::memory_goes_in_system_instructions_and_updates_in_the_prompt`.
 - TS: `unit/memory.test.ts`.
-- e2e: `e2e/memory.test.ts` (3 tests; the third checks `--resume` in the fake CLI's log after the memory switch changes).
+- e2e: `e2e/memory.test.ts` (3 tests; the third checks `--resume` in the fake CLI's log after the memory switch changes). `e2e/memory-inject.test.ts` (3 tests: Claude via `FAKE_CLAUDE_PROMPTS`, Antigravity via `FAKE_AGY_LOG` / `FAKE_AGY_SESSIONS`, Run now). Codex is covered by Rust tests only.
 
 ```sh
 npm run build:e2e
-node --test --test-concurrency=1 e2e/memory.test.ts
+node --test --test-concurrency=1 e2e/memory.test.ts e2e/memory-inject.test.ts
 ```
 
 ## Notes

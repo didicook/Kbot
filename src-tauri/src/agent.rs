@@ -16,6 +16,7 @@ use crate::codex::{self, CodexStatus};
 use crate::events;
 use crate::models::{AgentConfig, AppSettings, Bot, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday};
 use crate::runs::Ticket;
+use crate::store::TurnMemory;
 use crate::AppState;
 
 pub enum Trigger {
@@ -150,8 +151,28 @@ async fn structured(
     let settings = app_settings(app);
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
+    let spec = json_spec(bot, &settings, system_prompt, prompt, schema, as_bot, workdir(app, &bot.id));
+    match provider {
+        Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
+        Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
+        Provider::Antigravity => antigravity::ask_json(app, &bin, spec, cancel).await,
+    }
+}
+
+/// The run of a structured call. The caller's system prompt and prompt go
+/// through as they are: these calls never get the bot's `# Memory` or a
+/// `<memory_update>` (TASK-004, TC-004-18).
+fn json_spec(
+    bot: &Bot,
+    settings: &AppSettings,
+    system_prompt: String,
+    prompt: String,
+    schema: Value,
+    as_bot: bool,
+    cwd: PathBuf,
+) -> RunSpec {
     let extended = as_bot && bot.config.extended_tools;
-    let spec = RunSpec {
+    RunSpec {
         prompt,
         system_prompt,
         session: Session::Ephemeral,
@@ -160,13 +181,8 @@ async fn structured(
         model: settings.model_for(&bot.config),
         effort: Some(settings.effort_for(&bot.config)),
         json_schema: Some(schema),
-        cwd: workdir(app, &bot.id),
+        cwd,
         extended_tools: extended,
-    };
-    match provider {
-        Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
-        Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
-        Provider::Antigravity => antigravity::ask_json(app, &bin, spec, cancel).await,
     }
 }
 
@@ -218,9 +234,14 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         Some(id) => Session::Resume(id),
         None => new_session(),
     };
+    let resume = matches!(session, Session::Resume(_));
+    let memory = turn_memory(app, &bot, provider, resume);
+    let base_prompt = prompt(&trigger, &bot.config, Local::now());
+    // Recorded as seen once the CLI takes the turn (`Event::Init`).
+    let seen = memory.as_ref().map(|m| m.version);
     let mut spec = RunSpec {
-        prompt: prompt(&trigger, &bot.config, Local::now()),
-        system_prompt: system_prompt(&bot),
+        prompt: with_memory_update(memory.as_ref().and_then(|m| m.update.as_deref()), base_prompt.clone()),
+        system_prompt: system_prompt(&bot, memory.as_ref().map_or("", |m| m.block.as_str())),
         session,
         tools: tools(&bot.config),
         add_dirs: bot.config.workspace_folders.clone(),
@@ -233,7 +254,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
     let mut input = ticket.input.lock().await;
     let job = matches!(trigger, Trigger::Job { .. });
     loop {
-        let mut reply = Reply::new(app, &bot, provider, job);
+        let mut reply = Reply::new(app, &bot, provider, job, seen);
         let cancel = ticket.cancel.clone();
         let exit = match provider {
             Provider::Claude => claude::run(&bin, &spec, cancel, Some(&mut *input), |e| reply.on_event(e)).await,
@@ -243,10 +264,12 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         reply.close();
         reply.expire_unanswered();
         let exit = exit?;
-        // The saved session is gone (e.g. the CLI's history was cleared): start over once.
+        // The saved session is gone (e.g. the CLI's history was cleared): start
+        // over once, with `# Memory` in the system prompt and no `<memory_update>`.
         if reply.session_missing && matches!(spec.session, Session::Resume(_)) {
             state.store.lock().unwrap().set_session_id(bot_id, provider, None)?;
             spec.session = new_session();
+            spec.prompt = base_prompt.clone();
             continue;
         }
         let stopped = matches!(exit, Exit::Stopped);
@@ -281,6 +304,36 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
             mark_unread(app, bot_id);
         }
         return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
+    }
+}
+
+/// What this turn sends of the bot's memory (TASK-004): `None` when the
+/// memory switch is off, or when memory can't be read (logged; the turn runs
+/// without memory and nothing is recorded, so the next turn tries again).
+fn turn_memory(app: &AppHandle, bot: &Bot, provider: Provider, resume: bool) -> Option<TurnMemory> {
+    let state = app.state::<AppState>();
+    memory_or_none(bot.config.memory, || state.store.lock().unwrap().memory_for_turn(&bot.id, provider, resume), &bot.id)
+}
+
+/// `turn_memory`'s decision: `read` runs only when memory is on, and an error
+/// counts as no memory.
+fn memory_or_none(
+    enabled: bool,
+    read: impl FnOnce() -> Result<TurnMemory, String>,
+    bot_id: &str,
+) -> Option<TurnMemory> {
+    if !enabled {
+        return None;
+    }
+    read().inspect_err(|e| eprintln!("memory {bot_id}: couldn't read it, running without memory: {e}")).ok()
+}
+
+/// A turn's prompt with the `<memory_update>` (if any) in front of it,
+/// followed by one blank line.
+pub fn with_memory_update(update: Option<&str>, prompt: String) -> String {
+    match update {
+        Some(update) => format!("{update}\n\n{prompt}"),
+        None => prompt,
     }
 }
 
@@ -376,10 +429,13 @@ struct Reply<'a> {
     failed: bool,
     /// The bot uses the user's own CLI setup: errors say how to run isolated.
     extended: bool,
+    /// The memory version this turn was built from, recorded as seen by
+    /// `provider`'s session once the CLI starts it; `None` = memory off/unread.
+    seen: Option<i64>,
 }
 
 impl<'a> Reply<'a> {
-    fn new(app: &'a AppHandle, bot: &'a Bot, provider: Provider, job: bool) -> Self {
+    fn new(app: &'a AppHandle, bot: &'a Bot, provider: Provider, job: bool, seen: Option<i64>) -> Self {
         Self {
             app,
             bot_id: &bot.id,
@@ -397,6 +453,7 @@ impl<'a> Reply<'a> {
             rate_limited: false,
             failed: false,
             extended: bot.config.extended_tools,
+            seen,
         }
     }
 
@@ -413,9 +470,16 @@ impl<'a> Reply<'a> {
                     self.system(claude::not_subscription_error(&api_key_source));
                     return false;
                 }
-                let store = self.app.state::<AppState>();
-                if let Err(e) = store.store.lock().unwrap().set_session_id(self.bot_id, self.provider, Some(&session_id)) {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().unwrap();
+                if let Err(e) = store.set_session_id(self.bot_id, self.provider, Some(&session_id)) {
                     eprintln!("saving session failed: {e}");
+                }
+                // The CLI took this turn: its session has now seen this memory.
+                if let Some(version) = self.seen
+                    && let Err(e) = store.set_memory_injected(self.bot_id, self.provider, version)
+                {
+                    eprintln!("memory {}: recording what the session saw failed: {e}", self.bot_id);
                 }
             }
             Event::TextStart => self.close(),
@@ -618,8 +682,12 @@ fn json_tools(extended: bool) -> Tools {
 /// The bot's system prompt. Claude Code keeps a session's first system
 /// prompt on `--resume`, so changing the config must start a new session
 /// (see `commands::update_bot_config`), and anything that changes per turn,
-/// like the time, goes into the prompt instead.
-pub fn system_prompt(bot: &Bot) -> String {
+/// like the time, goes into the prompt instead. `memory_block` is the bot's
+/// `# Memory` section (`Store::memory_for_turn`, or `""`); it goes before
+/// `# Access` when the memory switch is on and the block isn't empty. Memory
+/// changed later reaches a live session as a `<memory_update>` in the prompt
+/// (`with_memory_update`).
+pub fn system_prompt(bot: &Bot, memory_block: &str) -> String {
     let config = &bot.config;
     let mut s = format!(
         "You are {name}, a personal agent the user built in Kbot, a desktop app. You talk with the user in a chat window.\n\n",
@@ -651,6 +719,10 @@ pub fn system_prompt(bot: &Bot) -> String {
                 every = describe_every(n),
             ),
         };
+    }
+    if config.memory && !memory_block.trim().is_empty() {
+        s += "\n";
+        s += memory_block;
     }
     s += "\n# Access\n\n";
     s += "You can use all of your tools without asking: run shell commands, and read, create and change files anywhere on this computer. \
@@ -873,27 +945,130 @@ mod tests {
             }),
             workspace_folders: vec!["/Users/me/notes".into()],
             ..AgentConfig::default()
-        }));
+        }), "");
         assert!(prompt.starts_with("You are Morning Bot"));
         assert!(prompt.contains("Summarize AI news."));
         assert!(prompt.contains("Every day (weekdays) at 08:00"));
         assert!(prompt.contains("- /Users/me/notes"));
         assert!(prompt.contains("You cannot access the web."));
-        assert!(system_prompt(&bot(AgentConfig::default())).contains("No specific instructions yet"));
+        assert!(system_prompt(&bot(AgentConfig::default()), "").contains("No specific instructions yet"));
         let interval = system_prompt(&bot(AgentConfig {
             schedule: Some(Schedule { every_minutes: Some(15), task: "Check the build".into(), ..Schedule::default() }),
             ..AgentConfig::default()
-        }));
+        }), "");
         assert!(interval.contains("Every 15 min (every day) you run this task"));
         assert!(interval.contains("Check the build"));
         let dated = |monthly| {
             system_prompt(&bot(AgentConfig {
                 schedule: Some(Schedule { monthly, task: "Pay rent".into(), ..Schedule::on_date(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()) }),
                 ..AgentConfig::default()
-            }))
+            }), "")
         };
         assert!(dated(false).contains("Once on Sun, Nov 1, 2026 at 08:00 local time you run this task"));
         assert!(dated(true).contains("Monthly on the 1st at 08:00 local time you run this task"));
+    }
+
+    fn memory_block() -> String {
+        use crate::models::{Memory, MemoryItem, MemoryKind, MemorySource};
+        let item = MemoryItem {
+            id: "m1".into(),
+            kind: MemoryKind::Preference,
+            text: "Answer in Vietnamese, keep it short.".into(),
+            source: MemorySource::User,
+            pinned: false,
+            importance: 2,
+            created_at: 0,
+            updated_at: 0,
+        };
+        crate::memory::block(&Memory { items: vec![item], ..Memory::default() })
+    }
+
+    #[test]
+    fn system_prompt_puts_memory_before_access() {
+        let block = memory_block();
+        let plain = bot(AgentConfig { instructions: "Be kind.".into(), ..AgentConfig::default() });
+        let s = system_prompt(&plain, &block);
+        assert!(s.contains(&block));
+        let at = |h: &str| s.find(h).unwrap_or_else(|| panic!("{h} missing"));
+        assert!(at("# Instructions") < at("# Memory") && at("# Memory") < at("# Access"));
+        assert!(s.contains("Be kind.\n\n# Memory\nWhat you remember from earlier conversations with this user."));
+        assert!(s.contains("\n\n## Facts\n- (preference) Answer in Vietnamese, keep it short.\n\n# Access\n\n"));
+        assert!(!s.contains("\n\n\n"), "exactly one blank line between sections");
+        // With a schedule: after the job section.
+        let scheduled = bot(AgentConfig {
+            schedule: Some(Schedule { task: "Brief me".into(), ..Schedule::default() }),
+            ..AgentConfig::default()
+        });
+        let s = system_prompt(&scheduled, &block);
+        assert!(s.find("# Daily job").unwrap() < s.find("# Memory").unwrap());
+        assert!(s.contains("about a result.\n\n# Memory\n"));
+        assert!(s.find("# Memory").unwrap() < s.find("# Access").unwrap());
+        assert!(!s.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn system_prompt_without_memory_is_unchanged() {
+        let config = AgentConfig { instructions: "Be kind.".into(), ..AgentConfig::default() };
+        let without = system_prompt(&bot(config.clone()), "");
+        assert!(!without.contains("# Memory"));
+        assert!(without.contains("Be kind.\n\n# Access\n\n"));
+        assert_eq!(system_prompt(&bot(config.clone()), "  \n"), without);
+        // The memory switch off: no # Memory even if a block is passed.
+        let off = bot(AgentConfig { memory: false, ..config });
+        assert_eq!(system_prompt(&off, &memory_block()), system_prompt(&off, ""));
+        assert!(!system_prompt(&off, &memory_block()).contains("# Memory"));
+    }
+
+    #[test]
+    fn json_calls_never_carry_memory() {
+        // TC-004-18: a bot with memory on and a non-empty # Memory block.
+        let block = memory_block();
+        let with_memory = bot(AgentConfig {
+            instructions: "Be kind.".into(),
+            extended_tools: true,
+            workspace_folders: vec!["/Users/me/notes".into()],
+            ..AgentConfig::default()
+        });
+        assert!(with_memory.config.memory);
+        assert!(system_prompt(&with_memory, &block).contains("# Memory"), "its chat turns do get memory");
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        let system = "You help a user set up a personal AI agent.".to_string();
+        let prompt = "Agent name: Morning Bot".to_string();
+        let schema = serde_json::json!({"type": "object"});
+        // `as_bot` false = `ask_json`, true = `ask_json_as_bot`.
+        for as_bot in [false, true] {
+            let spec = json_spec(&with_memory, &settings, system.clone(), prompt.clone(), schema.clone(), as_bot, "/tmp/b".into());
+            assert_eq!(spec.system_prompt, system, "as_bot={as_bot}");
+            assert_eq!(spec.prompt, prompt, "as_bot={as_bot}");
+            assert!(!spec.system_prompt.contains("# Memory") && !spec.system_prompt.contains(crate::memory::BLOCK_HEADER));
+            assert!(!spec.system_prompt.contains("What you remember from earlier conversations"));
+            assert!(!spec.prompt.contains("<memory_update>"));
+            assert_eq!(spec.session, Session::Ephemeral);
+            assert_eq!(spec.extended_tools, as_bot);
+            // Nor anywhere in the CLI's arguments.
+            let args = spec.args().join("\n");
+            assert!(!args.contains("# Memory") && !args.contains("What you remember from earlier conversations"), "{args}");
+        }
+    }
+
+    #[test]
+    fn memory_update_goes_in_front_of_the_prompt() {
+        let now = FixedOffset::east_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 11, 14, 5, 0).unwrap();
+        let p = prompt(&Trigger::UserMessage("the user's message".into()), &AgentConfig::default(), now);
+        assert_eq!(with_memory_update(None, p.clone()), p);
+        let update = "<memory_update>\nThe user cleared what you remember. Don't rely on the earlier # Memory section any more.\n</memory_update>";
+        assert_eq!(
+            with_memory_update(Some(update), p),
+            format!("{update}\n\n[Friday, December 11, 2026, 14:05 (UTC+07:00)]\n\nthe user's message")
+        );
+    }
+
+    #[test]
+    fn memory_read_errors_run_without_memory() {
+        assert_eq!(memory_or_none(true, || Err("boom".into()), "b"), None);
+        assert_eq!(memory_or_none(false, || panic!("not read when off"), "b"), None);
+        let turn = TurnMemory { version: 3, block: "# Memory\n".into(), update: None };
+        assert_eq!(memory_or_none(true, || Ok(turn.clone()), "b"), Some(turn));
     }
 
     #[test]

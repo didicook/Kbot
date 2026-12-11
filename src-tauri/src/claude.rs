@@ -692,4 +692,28 @@ mod tests {
         assert!(!args.contains("--strict-mcp-config"));
         assert!(args.contains("|--permission-mode|bypassPermissions|"));
     }
+    #[test]
+    fn memory_reaches_the_system_prompt_flag() {
+        let system_prompt = "You are Bot.\n\n# Memory\nWhat you remember from earlier conversations with this user. It can be out of date: if the user says otherwise, the user is right.\n\n## Facts\n- (preference) Always answer in Vietnamese.\n\n# Access\n\nAll tools.".to_string();
+        let mut spec = RunSpec {
+            prompt: "<memory_update>\nx\n</memory_update>\n\n[time]\n\nhi".into(),
+            system_prompt: system_prompt.clone(),
+            session: Session::New("s1".into()),
+            tools: Tools::AllExcept(Vec::new()),
+            add_dirs: Vec::new(),
+            model: None,
+            effort: None,
+            json_schema: None,
+            cwd: PathBuf::from("/tmp"),
+            extended_tools: false,
+        };
+        for session in [Session::New("s1".into()), Session::Resume("s1".into())] {
+            spec.session = session;
+            let args = spec.args();
+            let at = args.iter().position(|a| a == "--system-prompt").unwrap();
+            assert_eq!(args[at + 1], system_prompt);
+            assert!(args[at + 1].contains("\n# Memory\n") && args[at + 1].contains("- (preference) Always answer in Vietnamese."));
+            assert!(!args.iter().any(|a| a.contains("<memory_update>")), "the update goes to stdin with the prompt");
+        }
+    }
 }
