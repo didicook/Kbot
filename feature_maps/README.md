@@ -23,6 +23,7 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
 | [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
+| [Bot memory](memory.md) | unreleased | 2 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 
@@ -54,6 +55,8 @@ Use this when a test fails, or to see what a test protects.
 | `chat-menu.test.ts` | deleting a chat removes the bot, its Claude Code state, and opens another one | chat-commands, local-data |
 | `commands.test.ts` | the / menu filters commands, and /clear-history and /delete ask before acting | chat-commands |
 | `create-bot.test.ts` | a new bot is saved to SQLite and listed in the sidebar | personal-agents, bot-pictures-resizable-sidebar, local-data |
+| `memory.test.ts` | a new bot has memory on and empty; facts and the summary round-trip within the limits | memory, local-data |
+| `memory.test.ts` | deleting a bot deletes its memory; an exported file has none and an imported bot starts empty | memory, local-data |
 | `onboarding.test.ts` | a new bot is set up in the chat, then replies through Claude Code | personal-agents, setup-in-chat, scheduled-jobs, claude-or-codex-dark-mode, mcp-servers-and-tools, local-data |
 | `onboarding.test.ts` | a bot can run on an interval instead of daily | scheduled-jobs, setup-in-chat, unread-counts-dock-badge |
 | `onboarding.test.ts` | a bot can do a task on a date, every month | scheduled-jobs, setup-in-chat |

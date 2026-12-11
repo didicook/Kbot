@@ -430,7 +430,11 @@ pub enum SetupState {
 
 /// Everything the agent runs with. Stored as JSON in `bots.config`, so new
 /// fields only need a `#[serde(default)]`, not a migration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+///
+/// `Default` is written by hand (not derived) so that `memory` is on in
+/// `AgentConfig::default()` too, the same as in a config saved without it.
+/// A new field must be added there as well (the compiler enforces it).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentConfig {
     /// What the user typed during setup.
@@ -458,12 +462,43 @@ pub struct AgentConfig {
     /// (and for configs saved without it); new bots get it on, see
     /// `for_new_bot`.
     pub extended_tools: bool,
+    /// Remember things between conversations (summary + facts in the
+    /// `bot_memory*` tables, see `memory.rs`). On for every bot, including
+    /// configs saved before it existed. Not an AI field: changing it starts
+    /// a new CLI session (see `commands::same_session`).
+    #[serde(default = "default_true")]
+    pub memory: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AgentConfig {
+    /// Isolated (no web, no user CLI setup), memory on. See `for_new_bot`.
+    fn default() -> Self {
+        Self {
+            description: String::new(),
+            instructions: String::new(),
+            schedule: None,
+            workspace_folders: Vec::new(),
+            web_access: false,
+            provider: None,
+            model: None,
+            codex_model: None,
+            antigravity_model: None,
+            effort: None,
+            extended_tools: false,
+            memory: true,
+        }
+    }
 }
 
 impl AgentConfig {
     /// A bot made now: New bot, a team's orchestrator or a member made from a team.
     /// Web search and the user's own CLI setup are on. `Default` stays isolated, so
     /// configs saved before v1.0.4 (no `extendedTools` key) keep reading `false`.
+    /// Memory is on for every bot, so it already comes from `Default`.
     pub fn for_new_bot() -> Self {
         Self { web_access: true, extended_tools: true, ..Self::default() }
     }
@@ -876,6 +911,181 @@ pub struct MessageEvent {
     pub message: Message,
 }
 
+/// What a memory fact is about (PRD B.1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryKind {
+    Profile,
+    Preference,
+    Fact,
+    Decision,
+    Task,
+}
+
+impl MemoryKind {
+    /// The stored and displayed name (`profile`…), as in the `kind` column.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Preference => "preference",
+            Self::Fact => "fact",
+            Self::Decision => "decision",
+            Self::Task => "task",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "profile" => Self::Profile,
+            "preference" => Self::Preference,
+            "fact" => Self::Fact,
+            "decision" => Self::Decision,
+            "task" => Self::Task,
+            _ => return None,
+        })
+    }
+}
+
+/// Who wrote a fact: the summarizer (`auto`) or the user. The summarizer may
+/// not change or remove `user` facts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MemorySource {
+    Auto,
+    User,
+}
+
+impl MemorySource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::User => "user",
+        }
+    }
+}
+
+/// Who made the change a memory revision (undo snapshot) was saved before.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RevisionReason {
+    Auto,
+    User,
+    Clear,
+    Rotate,
+}
+
+impl RevisionReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::User => "user",
+            Self::Clear => "clear",
+            Self::Rotate => "rotate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "auto" => Self::Auto,
+            "clear" => Self::Clear,
+            "rotate" => Self::Rotate,
+            _ => Self::User,
+        }
+    }
+}
+
+/// One remembered fact (`bot_memory_items`, active rows only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryItem {
+    pub id: String,
+    pub kind: MemoryKind,
+    pub text: String,
+    pub source: MemorySource,
+    pub pinned: bool,
+    /// 1–3; user facts are 2.
+    pub importance: u8,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A bot's memory as the UI sees it (`bot_memory` command).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Memory {
+    pub summary: String,
+    /// Bumped on every change; 0 = never written.
+    pub version: i64,
+    /// Last message folded into memory (`messages.created_at`, ms).
+    pub watermark_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    /// Active facts in fill order (`memory::sort`).
+    pub items: Vec<MemoryItem>,
+    /// Length of `memory::block` in chars, for the token meter.
+    pub block_chars: usize,
+}
+
+/// `update_memory_item`: only the fields given change.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MemoryItemPatch {
+    pub text: Option<String>,
+    pub kind: Option<MemoryKind>,
+    pub pinned: Option<bool>,
+}
+
+/// What the summarizer returns (PRD B.4 schema) plus how far it read.
+/// TASK-005 parses its reply into this; `Store::apply_memory_ops` checks it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MemoryOps {
+    pub summary: Option<String>,
+    pub add: Vec<NewFact>,
+    pub update: Vec<FactUpdate>,
+    pub remove: Vec<String>,
+    /// Newest message the summarizer read (ms).
+    pub watermark_at: Option<i64>,
+}
+
+fn two() -> u8 {
+    2
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewFact {
+    pub kind: MemoryKind,
+    pub text: String,
+    #[serde(default = "two")]
+    pub importance: u8,
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FactUpdate {
+    pub id: String,
+    pub text: String,
+}
+
+/// An undo snapshot: the memory as it was at `version`, saved just before
+/// the change `reason` made.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryRevision {
+    pub id: i64,
+    pub version: i64,
+    pub reason: RevisionReason,
+    pub created_at: i64,
+}
+
+/// Payload of the `kbot://memory` event: a bot's memory changed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEvent {
+    pub bot_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,8 +1145,69 @@ mod tests {
         let fresh = AgentConfig::for_new_bot();
         assert!(fresh.web_access && fresh.extended_tools);
         assert_eq!(fresh, AgentConfig { web_access: true, extended_tools: true, ..Default::default() });
+        assert!(fresh.memory);
         let isolated = AgentConfig::default();
         assert!(!isolated.web_access && !isolated.extended_tools);
+    }
+
+    #[test]
+    fn memory_is_on_by_default_for_every_config() {
+        assert!(AgentConfig::default().memory);
+        assert!(AgentConfig::for_new_bot().memory);
+        let empty: AgentConfig = serde_json::from_str("{}").unwrap();
+        assert!(empty.memory);
+        assert_eq!(empty, AgentConfig::default());
+        let old: AgentConfig = serde_json::from_str(r#"{"webAccess":true}"#).unwrap();
+        assert!(old.memory);
+        let off: AgentConfig = serde_json::from_str(r#"{"memory":false}"#).unwrap();
+        assert!(!off.memory);
+        assert_eq!(serde_json::to_value(AgentConfig::default()).unwrap()["memory"], true);
+    }
+
+    #[test]
+    fn memory_types_serialize_camel_case() {
+        let item = MemoryItem {
+            id: "i".into(),
+            kind: MemoryKind::Preference,
+            text: "Answer in Vietnamese".into(),
+            source: MemorySource::User,
+            pinned: true,
+            importance: 2,
+            created_at: 1,
+            updated_at: 2,
+        };
+        let memory = Memory { summary: "s".into(), version: 3, watermark_at: Some(5), updated_at: None, items: vec![item], block_chars: 9 };
+        let json = serde_json::to_value(&memory).unwrap();
+        for key in ["summary", "version", "watermarkAt", "updatedAt", "items", "blockChars"] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
+        assert_eq!(json["items"][0]["kind"], "preference");
+        assert_eq!(json["items"][0]["source"], "user");
+        assert_eq!(json["items"][0]["createdAt"], 1);
+        assert!(json["updatedAt"].is_null());
+        assert_eq!(serde_json::from_value::<Memory>(json).unwrap(), memory);
+        assert!(serde_json::from_str::<MemoryKind>(r#""secret""#).is_err());
+
+        let ops: MemoryOps = serde_json::from_str(
+            r#"{"summary":"S","add":[{"kind":"fact","text":"a"},{"kind":"task","text":"b","importance":3}],
+                "update":[{"id":"x","text":"y"}],"remove":["z"]}"#,
+        )
+        .unwrap();
+        assert_eq!(ops.summary.as_deref(), Some("S"));
+        assert_eq!((ops.add[0].importance, ops.add[1].importance), (2, 3));
+        assert_eq!(ops.add[1].kind, MemoryKind::Task);
+        assert_eq!((ops.update[0].id.as_str(), ops.remove[0].as_str()), ("x", "z"));
+        assert_eq!(ops.watermark_at, None);
+        let empty: MemoryOps = serde_json::from_str("{}").unwrap();
+        assert!(empty.add.is_empty() && empty.summary.is_none());
+        let patch: MemoryItemPatch = serde_json::from_str(r#"{"pinned":true}"#).unwrap();
+        assert_eq!((patch.text, patch.kind, patch.pinned), (None, None, Some(true)));
+        for kind in [MemoryKind::Profile, MemoryKind::Preference, MemoryKind::Fact, MemoryKind::Decision, MemoryKind::Task] {
+            assert_eq!(MemoryKind::parse(kind.label()), Some(kind));
+        }
+        for reason in [RevisionReason::Auto, RevisionReason::User, RevisionReason::Clear, RevisionReason::Rotate] {
+            assert_eq!(RevisionReason::parse(reason.label()), reason);
+        }
     }
 
     #[test]
@@ -946,6 +1217,7 @@ mod tests {
         assert!(!old.extended_tools);
         let empty: AgentConfig = serde_json::from_str("{}").unwrap();
         assert!(!empty.web_access && !empty.extended_tools);
+        assert!(old.memory && empty.memory);
     }
 
     #[test]
