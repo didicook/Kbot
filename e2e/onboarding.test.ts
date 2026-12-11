@@ -276,8 +276,12 @@ test("a bot can do a task on a date, every month", async () => {
   }
 });
 
-test("a bot saved before MCP servers & tools existed keeps running isolated", async () => {
-  const name = "Old Bot";
+/**
+ * TC-008-18: a bot set up before this version keeps the switches in its saved
+ * config (no migration). Seeds `saved` into `bots.config`, then checks Edit ›
+ * Agent Info and returns the next chat call's arguments.
+ */
+async function runSavedConfig(name: string, saved: Record<string, unknown>, expect: { web: boolean; tools: boolean }) {
   const log = join(dataDir, "claude-calls.jsonl");
   const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log });
   try {
@@ -290,11 +294,10 @@ test("a bot saved before MCP servers & tools existed keeps running isolated", as
     await session.close();
   }
 
-  // A config as saved before v1.0.4: no `extendedTools` key, web off.
   const db = new DatabaseSync(join(dataDir, "kbot.db"));
   try {
-    const old = { description: "Old", instructions: "Be brief.", schedule: null, workspaceFolders: [], webAccess: false };
-    db.prepare("UPDATE bots SET config = ?, setup_state = 'done', setup_step = NULL").run(JSON.stringify(old));
+    const config = { description: "Old", instructions: "Be brief.", schedule: null, workspaceFolders: [], ...saved };
+    db.prepare("UPDATE bots SET config = ?, setup_state = 'done', setup_step = NULL").run(JSON.stringify(config));
   } finally {
     db.close();
   }
@@ -303,16 +306,28 @@ test("a bot saved before MCP servers & tools existed keeps running isolated", as
   try {
     const { browser } = reopened;
     await browser.$(sidebarRow(name)).click();
+    await contextMenu(browser, name, "Edit");
+    const dialog = '//*[@role="dialog"][starts-with(@aria-label, "Edit ")]';
+    await browser.$(dialog).waitForDisplayed();
+    const sw = (label: string) => browser.$(`//label[contains(normalize-space(), "${label}")]//button[@role="switch"]`);
+    assert.equal(await (await sw("Search the web")).getAttribute("aria-checked"), String(expect.web));
+    assert.equal(await (await sw("MCP servers & tools")).getAttribute("aria-checked"), String(expect.tools));
+    await browser.$(button("Cancel")).click();
+    await browser.$(dialog).waitForExist({ reverse: true });
+
     await send(browser, name, "hello");
     await waitForText(browser, "Fake reply to: hello");
-
-    await contextMenu(browser, name, "Edit");
-    await browser.$('//*[@role="dialog"][starts-with(@aria-label, "Edit ")]').waitForDisplayed();
-    const sw = (label: string) => browser.$(`//label[contains(normalize-space(), "${label}")]//button[@role="switch"]`);
-    assert.equal(await (await sw("Search the web")).getAttribute("aria-checked"), "false");
-    assert.equal(await (await sw("MCP servers & tools")).getAttribute("aria-checked"), "false");
   } finally {
     await reopened.close();
+  }
+
+  const check = new DatabaseSync(join(dataDir, "kbot.db"), { readOnly: true });
+  try {
+    const config = JSON.parse((check.prepare("SELECT config FROM bots").get() as { config: string }).config);
+    assert.equal(config.webAccess ?? false, expect.web, "no migration");
+    assert.equal(config.extendedTools ?? false, expect.tools, "no migration");
+  } finally {
+    check.close();
   }
 
   const runs = readFileSync(log, "utf8")
@@ -321,18 +336,32 @@ test("a bot saved before MCP servers & tools existed keeps running isolated", as
     .map((l) => JSON.parse(l) as string[])
     .filter((a) => a[0] === "-p");
   assert.equal(runs.length, 1, "one chat reply");
-  const chat = runs[0];
+  return runs[0];
+}
+
+test("a bot saved before MCP servers & tools existed keeps running isolated", async () => {
+  // TC-008-18 row 1: pre-v1.0.4 config with web on and no `extendedTools` key.
+  const chat = await runSavedConfig("Old Bot", { webAccess: true }, { web: true, tools: false });
+  assert.equal(chat[chat.indexOf("--setting-sources") + 1], "");
+  assert.ok(chat.includes("--strict-mcp-config"));
+  assert.ok(!chat.includes("--chrome"));
+  assert.ok(!chat.includes("--disallowedTools"), "web search allowed");
+});
+
+test("a bot saved with web off and no MCP servers & tools key keeps both off", async () => {
+  const chat = await runSavedConfig("Old Bot", { webAccess: false }, { web: false, tools: false });
   assert.equal(chat[chat.indexOf("--setting-sources") + 1], "");
   assert.ok(chat.includes("--strict-mcp-config"));
   assert.equal(chat[chat.indexOf("--disallowedTools") + 1], "WebSearch WebFetch");
+});
 
-  const check = new DatabaseSync(join(dataDir, "kbot.db"), { readOnly: true });
-  try {
-    const config = JSON.parse((check.prepare("SELECT config FROM bots").get() as { config: string }).config);
-    assert.equal(config.extendedTools ?? false, false, "no migration");
-  } finally {
-    check.close();
-  }
+test("a bot saved with web off and MCP servers & tools on keeps both", async () => {
+  // TC-008-18 row 2.
+  const chat = await runSavedConfig("Tools Bot", { webAccess: false, extendedTools: true }, { web: false, tools: true });
+  assert.equal(chat[chat.indexOf("--disallowedTools") + 1], "WebSearch WebFetch");
+  assert.equal(chat[chat.indexOf("--setting-sources") + 1], "user,project,local");
+  assert.ok(chat.includes("--chrome"));
+  assert.ok(!chat.includes("--strict-mcp-config"));
 });
 
 test("Connect Claude is shown until Claude Code is signed in", async () => {

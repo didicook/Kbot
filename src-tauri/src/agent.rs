@@ -250,18 +250,11 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
             continue;
         }
         let stopped = matches!(exit, Exit::Stopped);
-        match exit {
-            Exit::Stopped if !reply.failed => {
-                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
-            }
-            Exit::Finished { success: false, stderr } if !reply.got_result => {
-                reply.failed = true;
-                let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
-                let text = format!("{} stopped unexpectedly: {detail}", provider.cli());
-                let text = failure_text(text, provider, bot.config.extended_tools);
-                post(app, bot_id, MessageBody::System { text });
-            }
-            _ => {}
+        if let Some(text) = exit_text(&exit, provider, bot.config.extended_tools, reply.got_result, reply.failed) {
+            post(app, bot_id, MessageBody::System { text });
+        }
+        if matches!(exit, Exit::Finished { success: false, .. }) && !reply.got_result {
+            reply.failed = true;
         }
         if reply.failed {
             // Maybe signed out or switched to an API key: re-check so the UI can react.
@@ -289,6 +282,40 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         }
         return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
     }
+}
+
+/// The system line for how a run ended, if any: "Stopped" (unless an error
+/// was already shown), or the CLI's error when it exited without a result.
+/// Only the error gets the isolation hint (`failure_text`).
+fn exit_text(exit: &Exit, provider: Provider, extended: bool, got_result: bool, failed: bool) -> Option<String> {
+    match exit {
+        Exit::Stopped if !failed => Some("Stopped".into()),
+        Exit::Finished { success: false, stderr } if !got_result => {
+            let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
+            let text = format!("{} stopped unexpectedly: {detail}", provider.cli());
+            Some(failure_text(text, provider, extended))
+        }
+        _ => None,
+    }
+}
+
+/// The system line for a usage limit; never gets the isolation hint.
+fn usage_limit_text(resets_at: Option<i64>) -> String {
+    let when = resets_at
+        .and_then(|s| Local.timestamp_opt(s, 0).single())
+        .map(|t| format!(" It resets at {}.", t.format("%H:%M")))
+        .unwrap_or_default();
+    format!("Claude usage limit reached.{when}")
+}
+
+/// The system line for a run whose result is an error, if any. A usage limit
+/// was already announced (`usage_limit_text`), and a lost session starts over,
+/// so neither posts one. Others get the isolation hint (`failure_text`).
+fn result_error_text(provider: Provider, extended: bool, rate_limited: bool, session_missing: bool, detail: &str) -> Option<String> {
+    if rate_limited || session_missing {
+        return None;
+    }
+    Some(failure_text(format!("{} couldn't finish: {detail}", provider.name()), provider, extended))
 }
 
 /// The error line of a failed run; a bot on the user's own setup says how to run isolated.
@@ -434,11 +461,7 @@ impl<'a> Reply<'a> {
             }
             Event::RateLimited { resets_at } => {
                 self.rate_limited = true;
-                let when = resets_at
-                    .and_then(|s| Local.timestamp_opt(s, 0).single())
-                    .map(|t| format!(" It resets at {}.", t.format("%H:%M")))
-                    .unwrap_or_default();
-                self.system(format!("Claude usage limit reached.{when}"));
+                self.system(usage_limit_text(resets_at));
             }
             Event::Result { is_error, text, errors, .. } => {
                 self.got_result = true;
@@ -446,10 +469,11 @@ impl<'a> Reply<'a> {
                     self.failed = true;
                     if errors.iter().any(|e| e.starts_with(codex::SESSION_MISSING)) {
                         self.session_missing = true;
-                    } else if !self.rate_limited {
-                        let detail = text.filter(|t| !t.is_empty()).unwrap_or_else(|| errors.join("; "));
-                        let text = format!("{} couldn't finish: {detail}", self.provider.name());
-                        self.system(failure_text(text, self.provider, self.extended));
+                    }
+                    let detail = text.filter(|t| !t.is_empty()).unwrap_or_else(|| errors.join("; "));
+                    let line = result_error_text(self.provider, self.extended, self.rate_limited, self.session_missing, &detail);
+                    if let Some(line) = line {
+                        self.system(line);
                     }
                 }
             }
@@ -754,6 +778,39 @@ mod tests {
         let agy = failure_text("Antigravity couldn't finish: x".into(), Provider::Antigravity, true);
         assert!(agy.contains("This bot uses your own Antigravity setup."));
         assert!(!agy.contains('\n'), "system messages are one line");
+    }
+
+    #[test]
+    fn hint_only_on_errors_not_stops_or_usage_limits() {
+        const HINT: &str = "This bot uses your own";
+        // TC-008-19 row 5: a stopped run of a bot on the user's own setup says only "Stopped".
+        assert_eq!(exit_text(&Exit::Stopped, Provider::Claude, true, false, false).as_deref(), Some("Stopped"));
+        assert_eq!(exit_text(&Exit::Stopped, Provider::Claude, true, false, true), None, "an error was already shown");
+        // TC-008-19 row 6: a usage limit gets no hint, and the error result after it posts nothing.
+        let limit = usage_limit_text(None);
+        assert_eq!(limit, "Claude usage limit reached.");
+        assert!(!limit.contains(HINT));
+        assert!(usage_limit_text(Some(0)).starts_with("Claude usage limit reached. It resets at "));
+        assert!(!usage_limit_text(Some(0)).contains(HINT));
+        assert_eq!(result_error_text(Provider::Claude, true, true, false, "limit"), None);
+        assert_eq!(result_error_text(Provider::Codex, true, false, true, "gone"), None, "a lost session starts over");
+        // Errors do get it (rows 1-4), through both paths.
+        let crashed = Exit::Finished { success: false, stderr: "bad MCP config\n\n".into() };
+        let line = exit_text(&crashed, Provider::Claude, true, false, false).unwrap();
+        assert!(line.starts_with("Claude Code stopped unexpectedly: bad MCP config. This bot uses your own Claude Code setup."));
+        assert_eq!(
+            exit_text(&crashed, Provider::Claude, false, false, false).as_deref(),
+            Some("Claude Code stopped unexpectedly: bad MCP config")
+        );
+        assert_eq!(exit_text(&crashed, Provider::Claude, true, true, false), None, "the result already said it");
+        let ok = Exit::Finished { success: true, stderr: String::new() };
+        assert_eq!(exit_text(&ok, Provider::Claude, true, false, false), None);
+        let line = result_error_text(Provider::Antigravity, true, false, false, "hook failed").unwrap();
+        assert!(line.starts_with("Antigravity couldn't finish: hook failed. This bot uses your own Antigravity setup."));
+        assert_eq!(
+            result_error_text(Provider::Claude, false, false, false, "hook failed").as_deref(),
+            Some("Claude couldn't finish: hook failed")
+        );
     }
 
     fn bot(config: AgentConfig) -> Bot {
