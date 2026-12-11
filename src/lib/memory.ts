@@ -40,6 +40,15 @@ export function parseRemember(input: string): { text: string } | { empty: true }
   return text ? { text } : { empty: true };
 }
 
+/**
+ * A "/" menu pick (Enter or click). A command that takes text (`/remember`)
+ * fills the composer with `/{name} ` and runs with no text, so its hint shows
+ * at once (TC-006-03); the other commands clear the composer and run.
+ */
+export function menuPick(name: string, takesText: boolean): { text: string; arg?: string } {
+  return takesText ? { text: `/${name} `, arg: "" } : { text: "" };
+}
+
 const grouped = new Intl.NumberFormat("en-US");
 
 /** Meter: "~1,240 of 2,000 tokens · 23 of 60 memories". */

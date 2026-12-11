@@ -10,6 +10,7 @@ import {
   KIND_LABELS,
   lastUpdatedText,
   memoryOff,
+  menuPick,
   meterText,
   NOTHING_TO_UNDO,
   parseRemember,
@@ -18,6 +19,22 @@ import {
   saveMemoryError,
 } from "../src/lib/memory.ts";
 import type { MemoryItem, MemoryKind } from "../src/lib/types.ts";
+
+describe("menuPick", () => {
+  test("a command that takes text is typed and runs with no text (shows its hint)", () => {
+    const pick = menuPick("remember", true);
+    assert.deepEqual(pick, { text: "/remember ", arg: "" });
+    // The composer then holds a bare `/remember `, and the empty text is what
+    // `/remember` answers with REMEMBER_HINT.
+    assert.deepEqual(parseRemember(pick.text), { empty: true });
+    assert.equal(pick.arg, "");
+  });
+  test("other commands clear the composer and run as before", () => {
+    for (const name of ["setup", "memory", "clear-history", "delete"]) {
+      assert.deepEqual(menuPick(name, false), { text: "" });
+    }
+  });
+});
 
 describe("parseRemember", () => {
   test("a bare /remember is empty", () => {

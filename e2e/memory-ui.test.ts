@@ -246,18 +246,25 @@ test("/remember adds a `you` fact with a note, the live session hears about it, 
     assert.ok(!app.chats().at(-1)!.prompt.includes("<memory_update>"), "sent once");
 
     // AC-4: errors keep the text and show on the error line.
-    await app.type("/remember   ");
-    await waitForText(browser, "Type what to remember after /remember");
-    assert.equal(await browser.$(app.composer).getValue(), "/remember ");
-    // Picked from the menu (Enter on "/remember"), it only types the command.
+    // Picked from the menu (Enter on "/remember"): the command is typed for the
+    // user to finish and the hint shows at once (TC-006-03 row 1).
+    const hint = `//*[contains(text(), "Type what to remember after /remember")]`;
+    assert.equal(await browser.$(hint).isExisting(), false, "no hint before the pick");
     await browser.$(app.composer).setValue("/remember");
     await browser.$('[role="listbox"][aria-label="Commands"]').waitForDisplayed();
     await browser.keys("Enter");
+    await browser.$(hint).waitForDisplayed({ timeout: 10_000 });
     assert.equal(await browser.$(app.composer).getValue(), "/remember ");
+    assert.equal((await app.memory()).items.length, 1, "nothing added by the pick");
     const long = "x".repeat(301);
     await app.type(`/remember ${long}`);
     await waitForText(browser, "A memory can be 1–300 characters.");
+    assert.equal(await browser.$(hint).isExisting(), false, "the length error replaced the hint");
     assert.equal(await browser.$(app.composer).getValue(), `/remember ${long}`, "the text is kept");
+    // Typed out and sent with nothing after it: the same hint.
+    await app.type("/remember   ");
+    await waitForText(browser, "Type what to remember after /remember");
+    assert.equal(await browser.$(app.composer).getValue(), "/remember ");
     assert.equal((await app.memory()).items.length, 1, "nothing added");
     assert.ok(!/Remembered: x/.test(await app.chatText()));
   } finally {

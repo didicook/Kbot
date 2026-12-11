@@ -1,10 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { parseRemember } from "../lib/memory";
+import { menuPick, parseRemember } from "../lib/memory";
 import { ClearIcon, EditIcon, MemoryIcon, SendIcon, SmallPlusIcon, StopIcon, TrashIcon } from "./Icons";
 
 export type CommandName = "setup" | "remember" | "memory" | "clear-history" | "delete";
 
-/** `arg`: the command takes text after it (`/remember <text>`); picking it from the menu only types `/{name} `. */
+/** `arg`: the command takes text after it (`/remember <text>`); picking it from the menu types `/{name} ` and runs it with no text, which shows its hint. */
 type Command = { name: CommandName; description: string; icon: ReactNode; arg?: true };
 
 /** A team member the "@" menu offers. */
@@ -90,14 +90,12 @@ export function Composer({
 
   const run = async (command: Command) => {
     setActive(0);
-    if (command.arg) {
-      // Picked from the menu: type it, so the user can add what it takes.
-      setText(`/${command.name} `);
-      box.current?.focus();
-      return;
-    }
-    setText("");
-    if ((await onCommand(command.name)) === false) setText((t) => t || `/${command.name}`);
+    // A command that takes text is typed for the user to finish, and runs with
+    // no text so its hint shows now (`/remember` → "Type what to remember…").
+    const pick = menuPick(command.name, command.arg === true);
+    setText(pick.text);
+    if (command.arg) box.current?.focus();
+    if ((await onCommand(command.name, pick.arg)) === false) setText((t) => t || `/${command.name}`);
   };
 
   /** `/remember <text>` typed out and sent (plan B.5). */
