@@ -3,6 +3,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod commands;
+mod e2e_window;
 mod events;
 mod memory;
 mod migrate;
@@ -46,9 +47,12 @@ pub fn run() {
     // WebDriver server on TAURI_WEBDRIVER_PORT, used by the e2e tests in `e2e/`.
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+    // An e2e build on macOS runs without a Dock icon, focus or a window in view.
+    let builder = e2e_window::builder(builder);
 
-    builder
+    let mut app = builder
         .setup(|app| {
+            e2e_window::setup(app)?;
             // Lets e2e tests run against a throwaway database. Honored in every
             // build, so the tests never open the real one even if they launch a
             // non-e2e binary; an e2e build refuses to start without it.
@@ -153,13 +157,15 @@ pub fn run() {
             commands::flush_memory,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            // A compaction cut short writes nothing; its messages stay pending.
-            if let tauri::RunEvent::Exit = event
-                && let Some(state) = app.try_state::<AppState>()
-            {
-                memory::quit(&state.memory);
-            }
-        });
+        .expect("error while building tauri application");
+    // An e2e build on macOS starts as an accessory app (no Dock icon).
+    e2e_window::before_run(&mut app);
+    app.run(|app, event| {
+        // A compaction cut short writes nothing; its messages stay pending.
+        if let tauri::RunEvent::Exit = event
+            && let Some(state) = app.try_state::<AppState>()
+        {
+            memory::quit(&state.memory);
+        }
+    });
 }

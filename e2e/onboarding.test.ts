@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { button, contextMenu, createBot, launch, send, sidebarRow, waitForText } from "./app.ts";
+import { button, contextMenu, createBot, focusWindow, launch, send, sidebarRow, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -146,6 +146,8 @@ test("a bot can run on an interval instead of daily", async () => {
     await browser.$(`${sidebarRow(name)}//span[@title="Runs every 15 min, every day"]`).waitForExist();
 
     // Run now from the bot's settings, then switch it to every 2 hours.
+    // The user is looking at the window, so the result is read as it comes in.
+    await focusWindow(browser);
     await browser.$(`//header//button[@title="Settings"]`).click();
     await browser.$('[data-testid="settings-panel"]').waitForDisplayed();
     await browser.$(button("Run now")).click();
