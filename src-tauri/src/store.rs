@@ -211,7 +211,7 @@ fn check_version(conn: &Connection, bot_id: &str, expected: Option<i64>) -> Resu
 }
 
 /// Saves the memory as it is now (before a change) as an undo snapshot and
-/// keeps the newest `MAX_REVISIONS`.
+/// keeps the newest `MAX_REVISIONS` undo steps (`purge_revisions`).
 fn memory_snapshot(conn: &Connection, bot_id: &str, reason: RevisionReason, now: i64) -> Result<(), String> {
     let (summary, version, ..) = memory_row(conn, bot_id)?;
     let items = serde_json::to_string(&memory_items(conn, bot_id)?).map_err(err)?;
@@ -221,10 +221,26 @@ fn memory_snapshot(conn: &Connection, bot_id: &str, reason: RevisionReason, now:
         params![bot_id, version, summary, items, reason.label(), now],
     )
     .map_err(err)?;
+    purge_revisions(conn, bot_id)
+}
+
+/// Keeps the newest `MAX_REVISIONS` undo steps (revisions whose reason isn't
+/// `undo`) and the `undo` rows written since the oldest of them (at most
+/// `MAX_REVISIONS` too). `undo` rows don't take a step's place, so mixing
+/// Undo and new edits still leaves 10 steps to go back (review r1 m1).
+fn purge_revisions(conn: &Connection, bot_id: &str) -> Result<(), String> {
+    let max = memory::MAX_REVISIONS as i64;
     conn.execute(
-        "DELETE FROM bot_memory_revisions WHERE bot_id = ?1 AND id NOT IN
-            (SELECT id FROM bot_memory_revisions WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2)",
-        params![bot_id, memory::MAX_REVISIONS as i64],
+        "DELETE FROM bot_memory_revisions WHERE bot_id = ?1 AND reason <> 'undo' AND id NOT IN
+            (SELECT id FROM bot_memory_revisions WHERE bot_id = ?1 AND reason <> 'undo' ORDER BY id DESC LIMIT ?2)",
+        params![bot_id, max],
+    )
+    .map_err(err)?;
+    conn.execute(
+        "DELETE FROM bot_memory_revisions WHERE bot_id = ?1 AND reason = 'undo' AND (
+            id < (SELECT MIN(id) FROM bot_memory_revisions WHERE bot_id = ?1 AND reason <> 'undo')
+            OR id NOT IN (SELECT id FROM bot_memory_revisions WHERE bot_id = ?1 AND reason = 'undo' ORDER BY id DESC LIMIT ?2))",
+        params![bot_id, max],
     )
     .map_err(err)?;
     Ok(())
@@ -3200,6 +3216,34 @@ mod tests {
         assert_eq!(steps, memory::MAX_REVISIONS, "every kept step");
         assert_eq!(texts_of(&store.memory("a").unwrap()), vec!["F0", "F1"], "back to before the oldest kept step");
         assert!(store.memory_revisions("a").unwrap().len() <= memory::MAX_REVISIONS);
+    }
+
+    #[test]
+    fn undo_rows_dont_use_up_the_ten_steps() {
+        // Review r1 m1: 10 edits, Undo ×3, 3 new edits → still 10 steps back.
+        let mut store = memory_store();
+        for k in 0..10 {
+            add(&mut store, &format!("F{k}"));
+        }
+        for _ in 0..3 {
+            store.undo_memory("a", None).unwrap();
+        }
+        assert_eq!(texts_of(&store.memory("a").unwrap()).len(), 7);
+        for k in 0..3 {
+            add(&mut store, &format!("N{k}"));
+        }
+        let reasons: Vec<String> = store.memory_revisions("a").unwrap().iter().map(|r| r.reason.label().to_string()).collect();
+        assert_eq!(reasons.iter().filter(|r| *r != "undo").count(), memory::MAX_REVISIONS, "{reasons:?}");
+        assert_eq!(reasons.iter().filter(|r| *r == "undo").count(), 3, "the undo rows since the oldest kept step stay");
+        let mut steps = 0;
+        while store.undo_memory("a", None).is_ok() {
+            steps += 1;
+        }
+        assert_eq!(steps, memory::MAX_REVISIONS, "every kept step");
+        // N2, N1, N0, then F6 … F0: back to before the first add.
+        assert!(texts_of(&store.memory("a").unwrap()).is_empty());
+        assert!(store.memory_revisions("a").unwrap().iter().all(|r| r.reason == RevisionReason::Undo));
+        assert!(store.memory_revisions("a").unwrap().len() <= memory::MAX_REVISIONS, "undo rows are capped too");
     }
 
     #[test]

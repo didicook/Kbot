@@ -159,7 +159,6 @@ async function invoke<T>(browser: Browser, cmd: string, args: object = {}): Prom
   return out.value as T;
 }
 
-/** The chat's text (the main section). */
 /** The chat's messages only (not the composer's "/" menu, which can list /memory). */
 const chatText = async (browser: Browser) =>
   (await browser.execute(

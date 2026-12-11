@@ -19,7 +19,9 @@
 // except `?flush=fail` (rejects "Couldn't update memory: Fake summarizer
 // failed"; after 3 in a row `botMemory().error` is set until a success),
 // `?flush=timeout` (rejects with the 60-second reason at once) and
-// `?flush=slow` (resolves after 3 s).
+// `?flush=slow` (resolves after 3 s). `?forget=fail` makes `forgetMemory`
+// reject "Fake forget failed" (Clear History's "Chat cleared, but couldn't
+// forget memory" path).
 
 import type { Backend } from "./api";
 import {
@@ -250,7 +252,12 @@ function memoryView(botId: string): Memory {
 /** `memory_snapshot`: saves the memory as it is now (before a change); keeps the newest 10. */
 function snapshotMemory(m: MockMemory, reason: MockRevision["reason"] = "user") {
   m.revisions.push({ id: ++revisionSeq, version: m.version, summary: m.summary, items: structuredClone(activeItems(m)), reason });
-  while (m.revisions.length > MEMORY_REVISIONS) m.revisions.shift();
+  // Like `store::purge_revisions`: the newest 10 steps (reason not "undo"),
+  // plus the "undo" rows since the oldest of them, at most 10.
+  const steps = m.revisions.filter((r) => r.reason !== "undo").slice(-MEMORY_REVISIONS);
+  const oldest = steps[0]?.id ?? -Infinity;
+  const undos = m.revisions.filter((r) => r.reason === "undo" && r.id > oldest).slice(-MEMORY_REVISIONS);
+  m.revisions = m.revisions.filter((r) => steps.includes(r) || undos.includes(r));
 }
 const MEMORY_REVISIONS = 10;
 
@@ -1859,6 +1866,7 @@ export const mockBackend: Backend = {
   },
   forgetMemory: async (botId) => {
     const m = memoryOf(botId);
+    if (query.get("forget") === "fail") throw new Error("Fake forget failed");
     m.summary = "";
     m.items = [];
     m.revisions = []; // Forget is for good: nothing to undo.

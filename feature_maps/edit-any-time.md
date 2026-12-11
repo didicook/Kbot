@@ -83,7 +83,7 @@ node --test --test-concurrency=1 e2e/setup-command.test.ts
 
 ## Notes
 - Not covered by e2e: Folders and "MCP servers & tools" in the dialog, schedule changes made through `/setup`, and `/setup` on a team member (`has_setup` via `team_id`). Rust unit tests cover these rules: `edit_takes_requests_then_saves_the_draft`, `setup_command_edits_bots_set_up_any_way`, `apply_edit_keeps_what_claude_got_wrong`, `edit_name_keeps_a_name_that_doesnt_fit` (`cargo test` in `src-tauri/`).
-- `memory-ui.test.ts` opens the Edit dialog's Memory tab (switch saved only with Save, read-only when off). See [memory.md](memory.md).
+- `memory-ui.test.ts` and `memory-ui-cases.test.ts` open the Edit dialog's Memory tab (switch saved only with Save, read-only when off, edits that save at once). See [memory.md](memory.md).
 - `tags.test.ts` also opens the Edit dialog, but for the Tags tab. See [tags-filters-search.md](tags-filters-search.md).
 - The chat header's Settings panel (`SettingsPanel`) is a third place that calls `updateBotConfig` (description, instructions, schedule, access, model). It also has "Redo setup". Schedule details: [scheduled-jobs.md](scheduled-jobs.md).
 - Clearing history while editing drops the edit (`clear_chat` sets `SetupState::Done` with no step).

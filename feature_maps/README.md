@@ -14,16 +14,16 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [Unread counts and Dock badge](unread-counts-dock-badge.md) | 1.0.0 | 1 |
 | [Questions and approvals](questions-and-approvals.md) | 1.0.0 | 1 |
 | [Your data stays local](local-data.md) | 1.0.0 | 5 |
-| [Edit any time](edit-any-time.md) | 1.0.1 | 6 |
+| [Edit any time](edit-any-time.md) | 1.0.1 | 38 |
 | [Bot pictures and a resizable sidebar](bot-pictures-resizable-sidebar.md) | 1.0.1 | 1 |
 | [Claude or Codex, plus dark mode](claude-or-codex-dark-mode.md) | 1.0.2 | 3 |
 | [Tags, filters and search](tags-filters-search.md) | 1.0.3 | 1 |
-| [Chat commands](chat-commands.md) | 1.0.3 | 9 |
+| [Chat commands](chat-commands.md) | 1.0.3 | 17 |
 | [Agent Teams](agent-teams.md) | 1.0.4 | 1 |
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
 | [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
-| [Bot memory](memory.md) | unreleased | 52 |
+| [Bot memory](memory.md) | unreleased | 91 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 
@@ -61,12 +61,10 @@ Use this when a test fails, or to see what a test protects.
 | `memory-compact.test.ts` | all 6 tests (background updates, protected facts, failures, the switch, job results) | memory |
 | `memory-compact-cases.test.ts` | all 7 `TC-005-…` cases | memory |
 | `memory-ui.test.ts` | /remember adds a `you` fact with a note, the live session hears about it, and errors keep the text | memory, chat-commands |
-| `memory-ui.test.ts` | Edit › Memory: add, edit, pin, delete, summary, Undo step by step, Forget everything | memory, edit-any-time |
-| `memory-ui.test.ts` | Update now: Memory updated / Nothing new; failures show, then the error line; a success clears it | memory |
-| `memory-ui.test.ts` | the three Clear History tests (keep memory, failed save → Clear anyway, Also forget) | memory, chat-commands |
-| `memory-ui.test.ts` | the switch is saved only with Save; off makes the tab read-only; on again learns the off period | memory, edit-any-time |
-| `memory-ui.test.ts` | a background change refreshes the open tab, keeps the edit in progress, then refuses it with Reload | memory |
-| `memory-ui.test.ts` | /memory opens Edit on the Memory tab | memory, chat-commands |
+| `memory-ui.test.ts` | Edit › Memory smoke: a fact added in the tab is saved at once, and a too-long one is refused without closing the dialog | memory, edit-any-time |
+| `memory-ui.test.ts` | the switch is saved only with Save (Cancel discards it, unsaved dot); /remember refuses while it is off | memory, edit-any-time, chat-commands |
+| `memory-ui.test.ts` | a fact removed in the background while it is being edited keeps the edit, then refuses it with Reload | memory |
+| `memory-ui-cases.test.ts` | the 44 automated P1 `TC-006-…` tests (TC-006-03, 09, 12, 15–19, 23, 24, 26–28, 31, 33–36, 38, 41, 42) | memory; chat-commands (03, 09, 35, 36, 38, 41); edit-any-time (09, 12–34) |
 | `memory.test.ts` | deleting a bot deletes its memory; an exported file has none and an imported bot starts empty | memory, local-data |
 | `memory-inject.test.ts` | Claude: memory starts every new session, survives Clear History, reaches a live session once, and the switch turns it off | memory, chat-commands, edit-any-time |
 | `memory-inject.test.ts` | Antigravity: memory in <system_instructions>, an update on resume, and a lost conversation starts over with memory | memory, antigravity-provider |

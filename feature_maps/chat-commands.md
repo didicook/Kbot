@@ -79,9 +79,9 @@
 | `chat-menu.test.ts` | clearing a chat deletes its messages and starts a new Claude session | Right-click Clear History: rows deleted, new `--session-id`, a pending bot restarts setup |
 | `chat-menu.test.ts` | deleting a chat removes the bot, its Claude Code state, and opens another one | Right-click Delete Chat: Cancel keeps it, bot and messages deleted, working folder removed, `claude purge --yes <dir>` run, another bot selected |
 | `setup-command.test.ts` | /setup shows the current setup and saves a change made in words | Sends `/setup` and `/SETUP` as commands (case-insensitive) |
-| `memory-ui.test.ts` | /remember adds a `you` fact with a note, the live session hears about it, and errors keep the text | `/remember <text>`, the note, the menu pick (types `/remember ` and shows the hint), empty and > 300 refusals |
-| `memory-ui.test.ts` | /memory opens Edit on the Memory tab | `/memory` typed and sent |
-| `memory-ui.test.ts` | the three Clear History tests | Keep memory (save first), save failed → Clear anyway / Cancel, Also forget |
+| `memory-ui.test.ts` | /remember adds a `you` fact with a note, the live session hears about it, and errors keep the text | `/remember <text>`, the note, the > 300 refusal keeping the text |
+| `memory-ui.test.ts` | the switch is saved only with Save …; /remember refuses while it is off | `/remember` with memory off |
+| `memory-ui-cases.test.ts` | TC-006-03, 09, 35, 36, 38, 41 | The empty `/remember` hint (typed, and picked from the menu), `/memory` (typed, picked, during setup), Clear History keep / Also forget / save failed → Clear anyway / Cancel / Cancel while saving, the next session's `# Memory` |
 
 Run only these:
 ```sh

@@ -2,8 +2,10 @@
 // `/memory`, Undo, and Clear History keeping (or forgetting) memory. The
 // summarizer is fake-claude's memory branch, driven by the FAKE_CLAUDE_MEMORY
 // file ({mode, delayMs, holdFile, ops}); every CLI call is logged to
-// FAKE_CLAUDE_PROMPTS. Automatic updates are off (KBOT_MEMORY_AUTO=0) except
-// in the switch case.
+// FAKE_CLAUDE_PROMPTS. Automatic updates are off (KBOT_MEMORY_AUTO=0).
+//
+// The P1 cases in e2e-cases.md are automated in memory-ui-cases.test.ts; this
+// file keeps only what those don't prove (review r1 m8).
 //
 // Run with `npm run test:e2e`.
 
@@ -98,7 +100,6 @@ const lines = <T>(file: string): T[] => {
 };
 const at = (args: string[], flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 const isSummarizer = (r: Run) => (at(r.args, "--system-prompt") ?? "").startsWith(MARKER);
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Selectors
 const dialog = '//*[@role="dialog"]';
@@ -107,8 +108,6 @@ const memoryTab = `${dialog}//button[@role="tab"][contains(., "Memory")]`;
 const row = (text: string) => `${panel}//li[@aria-label=${JSON.stringify(text)}]`;
 const inGroup = (group: string, text: string) => `${panel}//ul[@aria-label="${group}"]/li[@aria-label=${JSON.stringify(text)}]`;
 const panelButton = (label: string) => `${panel}//button[normalize-space()="${label}"]`;
-const alert = '//*[@role="alertdialog"]';
-const alertButton = (label: string) => `${alert}//button[normalize-space()="${label}"]`;
 const log = '//*[@role="log"][@aria-label="Messages"]';
 
 /** One app with a bot that skipped setup (memory on), and helpers around it. */
@@ -117,10 +116,18 @@ async function start(name: string, env: Record<string, string> = {}) {
   const memoryFile = join(dataDir, "fake-memory.json");
   const session = await launch(dataDir, { FAKE_CLAUDE_PROMPTS: prompts, FAKE_CLAUDE_MEMORY: memoryFile, ...env });
   const { browser } = session;
-  await createBot(browser, name);
-  await waitForText(browser, `Hi, I'm ${name}!`);
-  await browser.$(button("Skip setup")).click();
-  const botId = String(query("SELECT id FROM bots")[0].id);
+  let botId: string;
+  try {
+    await createBot(browser, name);
+    await waitForText(browser, `Hi, I'm ${name}!`);
+    await browser.$(button("Skip setup")).click();
+    botId = String(query("SELECT id FROM bots")[0].id);
+  } catch (e) {
+    // The caller's finally never runs: close here, or the next launch()
+    // attaches to this app on port 4455 (review r1 m5).
+    await session.close();
+    throw e;
+  }
   const composer = `textarea[placeholder="Message ${name}"]`;
   const app = {
     session,
@@ -154,21 +161,6 @@ async function start(name: string, env: Record<string, string> = {}) {
     async closeDialog() {
       await browser.$(`${dialog}//button[normalize-space()="Cancel"]`).click();
       await browser.$(dialog).waitForExist({ reverse: true });
-    },
-    async clearHistory(opts: { forget?: boolean } = {}) {
-      await contextMenu(browser, name, "Clear History");
-      await waitForText(browser, `Delete all messages with ${name}?`);
-      if (opts.forget) await browser.$(`${alert}//label[contains(., "Also forget what ${name} remembers")]//input`).click();
-      await browser.$(alertButton("Clear History")).click();
-    },
-    async waitForMemory(ok: (m: Memory) => boolean, what: string) {
-      const deadline = Date.now() + 10_000;
-      for (;;) {
-        const m = await invoke<Memory>(browser, "bot_memory", { botId });
-        if (ok(m)) return m;
-        if (Date.now() > deadline) throw new Error(`memory never got ${what}: ${JSON.stringify(m)}`);
-        await sleep(200);
-      }
     },
   };
   return app;
@@ -206,10 +198,6 @@ async function fill(browser: Browser, selector: string, value: string) {
   );
 }
 
-/** `:disabled`, which also covers controls inside a disabled fieldset. */
-const isDisabled = async (browser: Browser, selector: string) =>
-  (await browser.execute((el: Element) => el.matches(":disabled"), await browser.$(selector))) as boolean;
-
 test("/remember adds a `you` fact with a note, the live session hears about it, and errors keep the text", async () => {
   const name = "Remember Bot";
   const app = await start(name);
@@ -245,26 +233,12 @@ test("/remember adds a `you` fact with a note, the live session hears about it, 
     await app.turn("again");
     assert.ok(!app.chats().at(-1)!.prompt.includes("<memory_update>"), "sent once");
 
-    // AC-4: errors keep the text and show on the error line.
-    // Picked from the menu (Enter on "/remember"): the command is typed for the
-    // user to finish and the hint shows at once (TC-006-03 row 1).
-    const hint = `//*[contains(text(), "Type what to remember after /remember")]`;
-    assert.equal(await browser.$(hint).isExisting(), false, "no hint before the pick");
-    await browser.$(app.composer).setValue("/remember");
-    await browser.$('[role="listbox"][aria-label="Commands"]').waitForDisplayed();
-    await browser.keys("Enter");
-    await browser.$(hint).waitForDisplayed({ timeout: 10_000 });
-    assert.equal(await browser.$(app.composer).getValue(), "/remember ");
-    assert.equal((await app.memory()).items.length, 1, "nothing added by the pick");
+    // AC-4: an error keeps the text and shows on the error line. (The empty
+    // `/remember` hint is TC-006-03 in memory-ui-cases.test.ts.)
     const long = "x".repeat(301);
     await app.type(`/remember ${long}`);
     await waitForText(browser, "A memory can be 1–300 characters.");
-    assert.equal(await browser.$(hint).isExisting(), false, "the length error replaced the hint");
     assert.equal(await browser.$(app.composer).getValue(), `/remember ${long}`, "the text is kept");
-    // Typed out and sent with nothing after it: the same hint.
-    await app.type("/remember   ");
-    await waitForText(browser, "Type what to remember after /remember");
-    assert.equal(await browser.$(app.composer).getValue(), "/remember ");
     assert.equal((await app.memory()).items.length, 1, "nothing added");
     assert.ok(!/Remembered: x/.test(await app.chatText()));
   } finally {
@@ -272,254 +246,42 @@ test("/remember adds a `you` fact with a note, the live session hears about it, 
   }
 });
 
-test("Edit › Memory: add, edit, pin, delete, summary, Undo step by step, Forget everything", async () => {
+test("Edit › Memory smoke: a fact added in the tab is saved at once, and a too-long one is refused without closing the dialog", async () => {
+  // The tab's edits, Undo and Forget are TC-006-15…19, 28 and 31 in
+  // memory-ui-cases.test.ts.
   const name = "Tab Bot";
   const app = await start(name);
   const { browser } = app;
   try {
-    // An `auto` fact and a summary from the summarizer, through Update now.
-    await app.turn("hello");
-    app.fake({ mode: "ok", ops: { summary: "Seed summary", add: [{ kind: "fact", text: "Team lead is An.", importance: 2 }], update: [], remove: [] } });
     await app.openMemory();
     assert.ok((await panelText(browser)).includes("Nothing remembered yet."));
-    assert.ok((await panelText(browser)).includes("~0 of 2,000 tokens · 0 of 60 memories"));
-    assert.ok((await panelText(browser)).includes("Not updated yet"));
-    await browser.$(panelButton("Update now")).click();
-    await browser.$(`${panel}//*[@role="status"][normalize-space()="Memory updated."]`).waitForDisplayed();
-    await browser.$(inGroup("Facts", "Team lead is An.")).waitForDisplayed();
-    assert.ok(await browser.$(`${row("Team lead is An.")}//span[normalize-space()="auto"]`).isDisplayed());
-    assert.equal(await browser.$("#memory-summary").getValue(), "Seed summary");
-    assert.ok((await panelText(browser)).includes("1 of 60 memories"));
-    assert.ok((await panelText(browser)).includes("Last updated just now"));
-
-    // Add (kind Decision).
     await fill(browser, "#memory-add", "Use Postgres for the reporting DB.");
     await pick(browser, `${panel}//select[@aria-label="Kind of the new memory"]`, "decision");
     await browser.$(panelButton("Add")).click();
     await browser.$(inGroup("Decisions", "Use Postgres for the reporting DB.")).waitForDisplayed();
     assert.equal(await browser.$("#memory-add").getValue(), "", "the field clears");
-    // Empty / too long: refused, text kept.
+    // Too long: refused, text kept, and Enter doesn't submit the Edit dialog.
     await fill(browser, "#memory-add", "y".repeat(301));
     await browser.keys("Enter");
     await browser.$(`${panel}//*[normalize-space()="A memory can be 1–300 characters."]`).waitForDisplayed();
     assert.equal(await browser.$(dialog).isExisting(), true, "Enter didn't submit the dialog");
-    await fill(browser, "#memory-add", "");
-
-    // Edit the auto fact's text: it becomes a `you` fact.
-    await browser.$(`${panel}//button[@aria-label="Edit Team lead is An."]`).click();
-    const editInput = `${panel}//input[@aria-label="Memory text"]`;
-    await fill(browser, editInput, "");
-    await browser.keys("Enter");
-    await browser.$(`${panel}//li//*[normalize-space()="A memory can be 1–300 characters."]`).waitForDisplayed();
-    assert.ok(await browser.$(editInput).isExisting(), "still editing");
-    await fill(browser, editInput, "Team lead is Binh.");
-    await browser.keys("Enter");
-    await browser.$(row("Team lead is Binh.")).waitForDisplayed();
-    assert.ok(await browser.$(`${row("Team lead is Binh.")}//span[normalize-space()="you"]`).isDisplayed(), "now `you`");
-
-    // Pin.
-    await browser.$(`${panel}//button[@aria-label="Pin Team lead is Binh."]`).click();
-    await browser.$(`${panel}//button[@aria-label="Unpin Team lead is Binh."][@aria-pressed="true"]`).waitForDisplayed();
-
-    // Delete.
-    await fill(browser, "#memory-add", "Temp fact");
-    await browser.keys("Enter");
-    await browser.$(row("Temp fact")).waitForDisplayed();
-    await browser.$(`${panel}//button[@aria-label="Delete Temp fact"]`).click();
-    await browser.$(row("Temp fact")).waitForExist({ reverse: true });
-
-    // Summary: saved when it loses focus.
-    await fill(browser, "#memory-summary", "Edited summary");
-    await browser.execute((el: HTMLElement) => el.blur(), await browser.$("#memory-summary"));
-    await app.waitForMemory((m) => m.summary === "Edited summary", "the edited summary");
-
-    // Cancel keeps everything (memory changes save right away).
+    assert.equal(await browser.$("#memory-add").getValue(), "y".repeat(301), "the text is kept");
     await app.closeDialog();
-    let m = await app.memory();
     assert.deepEqual(
-      m.items.map((i) => [i.kind, i.text, i.source, i.pinned]),
-      [
-        ["fact", "Team lead is Binh.", "user", true],
-        ["decision", "Use Postgres for the reporting DB.", "user", false],
-      ],
+      (await app.memory()).items.map((i) => [i.kind, i.text, i.source]),
+      [["decision", "Use Postgres for the reporting DB.", "user"]],
+      "saved at once; Cancel doesn't undo it",
     );
-    assert.equal(m.summary, "Edited summary");
-
-    // AC-10: Undo goes back one step per press.
-    await app.openMemory();
-    assert.equal(await browser.$("#memory-summary").getValue(), "Edited summary");
-    await browser.$(panelButton("Undo last update")).click();
-    await browser.$(`${panel}//*[@role="status"][normalize-space()="Undid the last change."]`).waitForDisplayed();
-    await app.waitForMemory((m) => m.summary === "Seed summary", "the summary undone");
-    assert.equal(await browser.$("#memory-summary").getValue(), "Seed summary");
-    await browser.$(panelButton("Undo last update")).click();
-    await browser.$(row("Temp fact")).waitForDisplayed();
-    m = await app.memory();
-    assert.ok(m.items.some((i) => i.text === "Temp fact"), "the deleted fact is back");
-    assert.ok(m.canUndo);
-
-    // AC-2: Forget everything empties memory; Undo can't bring it back.
-    await browser.$(panelButton("Forget everything")).click();
-    const confirmText = await browser.$(alert).getText();
-    assert.ok(confirmText.includes(`Delete everything ${name} remembers: the summary and all 3 memories?`), confirmText);
-    assert.ok(confirmText.includes("This can't be undone, and Undo won't bring it back."), confirmText);
-    await browser.$(alertButton("Forget everything")).click();
-    await browser.$(alert).waitForExist({ reverse: true });
-    await browser.$(`${panel}//*[normalize-space()="Nothing remembered yet."]`).waitForDisplayed();
-    assert.ok((await panelText(browser)).includes("~0 of 2,000 tokens · 0 of 60 memories"));
-    assert.equal(await browser.$("#memory-summary").getValue(), "");
-    assert.equal(await isDisabled(browser, panelButton("Undo last update")), true, "nothing to undo");
-    assert.equal(await browser.$(panelButton("Undo last update")).getAttribute("title"), "Nothing to undo.");
-    assert.equal(await browser.$(dialog).isExisting(), true, "the Edit dialog stays open");
-    assert.equal(query("SELECT COUNT(*) AS n FROM bot_memory_items WHERE bot_id = ?", app.botId)[0].n, 0);
-    assert.equal(query("SELECT COUNT(*) AS n FROM bot_memory_revisions WHERE bot_id = ?", app.botId)[0].n, 0);
-    await app.closeDialog();
   } finally {
     await app.session.close();
   }
 });
 
-test("Update now: Memory updated / Nothing new; failures show, then the error line; a success clears it", async () => {
-  const name = "Update Bot";
-  const app = await start(name);
-  const { browser } = app;
-  /** Presses Update now and waits until it is done; `calls` summarizer calls are expected. */
-  const press = async (calls: number) => {
-    const before = app.summarizer().length;
-    await browser.$(panelButton("Update now")).click();
-    if (calls === 0) {
-      await browser.$(`${panel}//*[@role="status"][normalize-space()="Nothing new to remember."]`).waitForDisplayed();
-    } else {
-      await browser.waitUntil(() => app.summarizer().length >= before + calls, { timeout: 10_000, timeoutMsg: "no summarizer call" });
-    }
-    await browser.waitUntil(
-      async () => (await browser.$(panelButton("Update now")).isExisting()) && !(await isDisabled(browser, panelButton("Update now"))),
-      { timeout: 15_000, timeoutMsg: "Update now never finished" },
-    );
-    assert.equal(app.summarizer().length - before, calls);
-  };
-  try {
-    await app.turn("plan the week");
-    await app.openMemory();
-    await press(1);
-    await browser.$(`${panel}//*[@role="status"][normalize-space()="Memory updated."]`).waitForDisplayed();
-    await browser.$(row("Talked about: plan the week")).waitForDisplayed();
-    await press(0); // nothing pending: no call
-
-    // Three failures in a row.
-    await app.closeDialog();
-    await app.turn("more");
-    await app.openMemory();
-    app.fake({ mode: "fail" });
-    for (let n = 1; n <= 3; n++) {
-      await press(1);
-      await browser.$(`${panel}//*[@role="alert"][normalize-space()="Couldn't update memory: Fake summarizer failed"]`).waitForDisplayed();
-    }
-    const paused = `${panel}//*[@role="alert"][contains(., "Automatic updates are paused until Kbot restarts. Update now tries again.")]`;
-    await browser.$(paused).waitForDisplayed();
-    assert.ok((await browser.$(paused).getText()).startsWith("Couldn't update memory: Fake summarizer failed"));
-
-    app.fake({ mode: "ok" });
-    await press(1);
-    await browser.$(`${panel}//*[@role="status"][normalize-space()="Memory updated."]`).waitForDisplayed();
-    await browser.$(paused).waitForExist({ reverse: true });
-    assert.equal((await app.memory()).error, null);
-    await app.closeDialog();
-  } finally {
-    await app.session.close();
-  }
-});
-
-test("Clear History keeps memory by default: it saves the chat into memory first, then the new session knows", async () => {
-  const name = "Keep Bot";
-  const app = await start(name);
-  const { browser } = app;
-  try {
-    await app.type("/remember My manager is Lan");
-    await browser.$(`${log}//*[contains(text(), "Remembered: My manager is Lan")]`).waitForDisplayed();
-    await app.turn("first");
-    await app.turn("second");
-    assert.equal(app.summarizer().length, 0);
-
-    await app.clearHistory();
-    await browser.$(alert).waitForExist({ reverse: true, timeout: 15_000 });
-    const calls = app.summarizer();
-    assert.equal(calls.length, 1, "one flush");
-    const body = calls[0].prompt.split("New messages since the last update (oldest first):\n\n")[1];
-    assert.equal(body, "User: first\n\nBot: Fake reply to: first\n\nUser: second\n\nBot: Fake reply to: second");
-    await browser.$(`${log}//*[contains(text(), "Fake reply to: second")]`).waitForExist({ reverse: true });
-    assert.equal(query("SELECT COUNT(*) AS n FROM messages WHERE bot_id = ?", app.botId)[0].n, 0, "chat empty");
-    const m = await app.memory();
-    assert.equal(m.summary, "Fake summary of 4 messages. Last: second");
-    assert.deepEqual(m.items.map((i) => i.text).sort(), ["My manager is Lan", "Talked about: second"]);
-
-    await app.turn("hello again");
-    const run = app.chats().at(-1)!;
-    assert.ok(at(run.args, "--session-id") && !run.args.includes("--resume"), "a new session");
-    const sp = at(run.args, "--system-prompt")!;
-    assert.ok(sp.includes("## Summary\nFake summary of 4 messages. Last: second\n"), sp);
-    assert.ok(sp.includes("- (fact) My manager is Lan\n"), sp);
-  } finally {
-    await app.session.close();
-  }
-});
-
-test("Clear History: a failed save offers Clear anyway; Cancel keeps the chat", async () => {
-  const name = "Fail Bot";
-  const app = await start(name);
-  const { browser } = app;
-  try {
-    await invoke(browser, "add_memory_item", { botId: app.botId, kind: "fact", text: "Kept fact", pinned: false });
-    await app.turn("keep me");
-    const before = await app.memory();
-    app.fake({ mode: "fail" });
-
-    await app.clearHistory();
-    await browser.$(`${alert}//*[normalize-space()="Couldn't save memory: Fake summarizer failed"]`).waitForDisplayed({ timeout: 15_000 });
-    assert.ok(await browser.$(alertButton("Clear anyway")).isDisplayed());
-    await browser.$(alertButton("Cancel")).click();
-    await browser.$(alert).waitForExist({ reverse: true });
-    assert.ok((await app.chatText()).includes("Fake reply to: keep me"), "nothing cleared");
-
-    await app.clearHistory();
-    await browser.$(alertButton("Clear anyway")).waitForDisplayed({ timeout: 15_000 });
-    await browser.$(alertButton("Clear anyway")).click();
-    await browser.$(alert).waitForExist({ reverse: true });
-    await browser.$(`${log}//*[contains(text(), "Fake reply to: keep me")]`).waitForExist({ reverse: true });
-    assert.equal(app.summarizer().length, 2, "one failed flush per try, none for Clear anyway");
-    const after = await app.memory();
-    assert.deepEqual([after.summary, after.version, after.items.map((i) => i.text)], [before.summary, before.version, ["Kept fact"]]);
-  } finally {
-    await app.session.close();
-  }
-});
-
-test("Clear History with 'Also forget' clears, forgets everything and calls no summarizer", async () => {
-  const name = "Forget Bot";
-  const app = await start(name);
-  const { browser } = app;
-  try {
-    await app.type("/remember Something to forget");
-    await browser.$(`${log}//*[contains(text(), "Remembered: Something to forget")]`).waitForDisplayed();
-    await invoke(browser, "set_memory_summary", { botId: app.botId, summary: "A summary", expectedVersion: null });
-    await app.turn("pending one");
-
-    await app.clearHistory({ forget: true });
-    await browser.$(alert).waitForExist({ reverse: true, timeout: 15_000 });
-    assert.equal(app.summarizer().length, 0, "no flush");
-    assert.equal(query("SELECT COUNT(*) AS n FROM messages WHERE bot_id = ?", app.botId)[0].n, 0);
-    const m = await app.memory();
-    assert.deepEqual([m.summary, m.items, m.canUndo], ["", [], false]);
-    assert.equal(query("SELECT COUNT(*) AS n FROM bot_memory_items WHERE bot_id = ?", app.botId)[0].n, 0);
-    assert.equal(query("SELECT COUNT(*) AS n FROM bot_memory_revisions WHERE bot_id = ?", app.botId)[0].n, 0);
-  } finally {
-    await app.session.close();
-  }
-});
-
-test("the switch is saved only with Save; off makes the tab read-only; on again learns the off period", async () => {
+test("the switch is saved only with Save (Cancel discards it, unsaved dot); /remember refuses while it is off", async () => {
+  // Read-only while off and learning the off period are TC-006-23 and 24 in
+  // memory-ui-cases.test.ts.
   const name = "Switch Bot";
-  const app = await start(name, { KBOT_MEMORY_AUTO: "1" });
+  const app = await start(name);
   const { browser } = app;
   const memorySwitch = `${panel}//button[@role="switch"]`;
   const saveDialog = async () => {
@@ -538,91 +300,64 @@ test("the switch is saved only with Save; off makes the tab read-only; on again 
     await app.closeDialog();
     assert.equal(JSON.parse(String(query("SELECT config FROM bots")[0].config)).memory, true);
 
-    // Off + Save: read-only.
+    // Off + Save.
     await app.openMemory();
     assert.equal(await browser.$(memorySwitch).getAttribute("aria-checked"), "true");
     await browser.$(memorySwitch).click();
     await saveDialog();
     assert.equal(JSON.parse(String(query("SELECT config FROM bots")[0].config)).memory, false);
-    await app.openMemory();
-    await waitForText(browser, `${name} won't use or update this memory while the switch is off.`);
-    assert.equal(await isDisabled(browser, "#memory-add"), true);
-    assert.equal(await isDisabled(browser, "#memory-summary"), true);
-    assert.equal(await isDisabled(browser, `${panel}//button[@aria-label="Delete Kept while off"]`), true);
-    assert.equal(await isDisabled(browser, `${panel}//button[@aria-label="Pin Kept while off"]`), true);
-    assert.equal(await isDisabled(browser, panelButton("Update now")), true);
-    assert.equal(await isDisabled(browser, panelButton("Undo last update")), true);
-    assert.equal(await isDisabled(browser, panelButton("Forget everything")), false, "Forget stays available");
-    await app.closeDialog();
-
     // /remember refuses while memory is off.
     await app.type("/remember Not now");
     await waitForText(browser, `${name} has memory turned off. Turn it on in Edit › Memory.`);
     await browser.$(app.composer).clearValue();
-
-    // Two exchanges while off: no summarizer call.
-    await app.turn("off one");
-    await app.turn("off two");
-    await sleep(1000);
-    assert.equal(app.summarizer().length, 0);
-
-    // On + Save: one background call learns the off period.
-    await app.openMemory();
-    await browser.$(memorySwitch).click();
-    await saveDialog();
-    const deadline = Date.now() + 10_000;
-    while (app.summarizer().length === 0 && Date.now() < deadline) await sleep(100);
-    await sleep(1000);
-    const calls = app.summarizer();
-    assert.equal(calls.length, 1, "exactly one call");
-    assert.ok(calls[0].prompt.includes("User: off one") && calls[0].prompt.includes("User: off two"), calls[0].prompt);
+    assert.equal((await app.memory()).items.length, 1, "nothing added");
   } finally {
     await app.session.close();
   }
 });
 
-test("a background change refreshes the open tab, keeps the edit in progress, then refuses it with Reload", async () => {
+test("a fact removed in the background while it is being edited keeps the edit, then refuses it with Reload (review r1 M1)", async () => {
   const name = "Conflict Bot";
   const app = await start(name);
   const { browser } = app;
   try {
-    await invoke(browser, "add_memory_item", { botId: app.botId, kind: "fact", text: "Original fact", pinned: false });
+    await invoke(browser, "add_memory_item", { botId: app.botId, kind: "fact", text: "Old office is Hall A", pinned: false });
+    const gone = await invoke<MemoryItem>(browser, "add_memory_item", { botId: app.botId, kind: "fact", text: "Team lead is An.", pinned: false });
+    await invoke(browser, "add_memory_item", { botId: app.botId, kind: "fact", text: "Desk is 4B", pinned: false });
     await app.openMemory();
-    await browser.$(`${panel}//button[@aria-label="Edit Original fact"]`).click();
+    await browser.$(`${panel}//button[@aria-label="Edit Team lead is An."]`).click();
     const editInput = `${panel}//input[@aria-label="Memory text"]`;
-    await fill(browser, editInput, "My edit");
+    await fill(browser, editInput, "Team lead is Binh.");
 
-    await invoke(browser, "set_memory_summary", { botId: app.botId, summary: "Changed in the background", expectedVersion: null });
-    await browser.waitUntil(async () => (await browser.$("#memory-summary").getValue()) === "Changed in the background", {
-      timeoutMsg: "the tab didn't refresh",
-    });
-    assert.equal(await browser.$(editInput).getValue(), "My edit", "the edit in progress is kept");
+    // An automatic update (or another window) removes the fact being edited.
+    await invoke(browser, "delete_memory_item", { botId: app.botId, itemId: gone.id });
+    await browser.waitUntil(async () => (await panelText(browser)).includes("2 of 60 memories"), { timeoutMsg: "the tab didn't refresh" });
+    assert.equal(await browser.$(editInput).isExisting(), true, "the row stays in edit mode");
+    assert.equal(await browser.$(editInput).getValue(), "Team lead is Binh.", "the edit in progress is kept");
+    assert.equal(
+      (await browser.execute((el: Element) => document.activeElement === el, await browser.$(editInput))) as boolean,
+      true,
+      "the field keeps focus",
+    );
+    await browser.$(`${panel}//li[@aria-label="Editing Team lead is An."]`).waitForDisplayed();
+    assert.ok(await browser.$(row("Old office is Hall A")).isDisplayed());
+    assert.ok(await browser.$(row("Desk is 4B")).isDisplayed());
 
-    await browser.execute((el: HTMLElement) => el.focus(), await browser.$(editInput));
+    // Saving it can't work: the conflict banner, nothing written.
     await browser.keys("Enter");
-    await browser.$(`${panel}//*[@role="alert"][contains(., ${JSON.stringify(MEMORY_CHANGED)})]`).waitForDisplayed();
-    assert.deepEqual((await app.memory()).items.map((i) => i.text), ["Original fact"], "not saved");
+    const banner = `${panel}//*[@role="alert"][contains(., ${JSON.stringify(MEMORY_CHANGED)})]`;
+    await browser.$(banner).waitForDisplayed();
+    assert.deepEqual((await app.memory()).items.map((i) => i.text).sort(), ["Desk is 4B", "Old office is Hall A"], "not saved");
+    assert.equal(await browser.$(editInput).getValue(), "Team lead is Binh.", "still shown until Reload");
+
+    // Reload shows the current memory and closes the edit.
     await browser.$(panelButton("Reload")).click();
-    await browser.$(`${panel}//*[@role="alert"][contains(., ${JSON.stringify(MEMORY_CHANGED)})]`).waitForExist({ reverse: true });
-    await browser.$(row("Original fact")).waitForDisplayed();
+    await browser.$(banner).waitForExist({ reverse: true });
     assert.equal(await browser.$(editInput).isExisting(), false, "the edit is closed");
+    assert.equal(await browser.$(row("Team lead is An.")).isExisting(), false, "the removed fact is gone");
     await app.closeDialog();
   } finally {
     await app.session.close();
   }
 });
 
-test("/memory opens Edit on the Memory tab", async () => {
-  const name = "Open Bot";
-  const app = await start(name);
-  const { browser } = app;
-  try {
-    await app.type("/memory");
-    await browser.$(`${memoryTab}[@aria-selected="true"]`).waitForDisplayed();
-    await browser.$(panel).waitForDisplayed();
-    assert.equal(await browser.$(app.composer).getValue(), "", "the composer clears");
-    await app.closeDialog();
-  } finally {
-    await app.session.close();
-  }
-});

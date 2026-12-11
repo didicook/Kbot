@@ -91,12 +91,27 @@ export function groupByKind<T extends Pick<MemoryItem, "kind">>(items: readonly 
   return MEMORY_KINDS.map((kind) => ({ kind, items: items.filter((i) => i.kind === kind) })).filter((g) => g.items.length);
 }
 
+/**
+ * The facts to list while one is being edited. If a background change (an
+ * automatic update, another window) removed the edited fact, it stays at its
+ * old place, so the edit in progress isn't lost; saving it then shows the
+ * conflict banner (review r1 M1).
+ */
+export function keepEdited<T extends { id: string }>(items: readonly T[], edited?: { item: T; index: number }): T[] {
+  if (!edited || items.some((i) => i.id === edited.item.id)) return [...items];
+  const at = Math.min(Math.max(edited.index, 0), items.length);
+  return [...items.slice(0, at), edited.item, ...items.slice(at)];
+}
+
 /** Clear History's flush failed: "Couldn't save memory: {reason}". */
 export function saveMemoryError(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
   const reason = text.startsWith(UPDATE_FAILED_PREFIX) ? text.slice(UPDATE_FAILED_PREFIX.length) : text;
   return `Couldn't save memory: ${reason}`;
 }
+
+/** Clear History with "Also forget": the chat was cleared, then forgetting failed. */
+export const forgetFailed = (reason: string) => `Chat cleared, but couldn't forget memory: ${reason}`;
 
 /** Length in code points. */
 export const chars = (text: string) => [...text].length;

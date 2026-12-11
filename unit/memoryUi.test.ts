@@ -6,7 +6,9 @@ import { describe, test } from "node:test";
 import { formatListTime } from "../src/lib/format.ts";
 import {
   FINISH_SETUP,
+  forgetFailed,
   groupByKind,
+  keepEdited,
   KIND_LABELS,
   lastUpdatedText,
   memoryOff,
@@ -19,6 +21,27 @@ import {
   saveMemoryError,
 } from "../src/lib/memory.ts";
 import type { MemoryItem, MemoryKind } from "../src/lib/types.ts";
+
+describe("keepEdited", () => {
+  const a = { id: "a" };
+  const b = { id: "b" };
+  const c = { id: "c" };
+  test("nothing edited, or the edited fact is still there: the list as it is", () => {
+    assert.deepEqual(keepEdited([a, b, c]), [a, b, c]);
+    assert.deepEqual(keepEdited([a, b, c], { item: b, index: 1 }), [a, b, c]);
+  });
+  test("the edited fact was removed by a background change: it stays at its old place", () => {
+    assert.deepEqual(keepEdited([a, c], { item: b, index: 1 }), [a, b, c]);
+    assert.deepEqual(keepEdited([b, c], { item: a, index: 0 }), [a, b, c]);
+    assert.deepEqual(keepEdited([], { item: a, index: 2 }), [a], "clamped to the end");
+    assert.deepEqual(keepEdited([a], { item: c, index: 5 }), [a, c]);
+  });
+  test("doesn't change the list it was given", () => {
+    const items = [a, c];
+    keepEdited(items, { item: b, index: 1 });
+    assert.deepEqual(items, [a, c]);
+  });
+});
 
 describe("menuPick", () => {
   test("a command that takes text is typed and runs with no text (shows its hint)", () => {
@@ -107,6 +130,12 @@ describe("groupByKind", () => {
   });
   test("labels", () => {
     assert.deepEqual(Object.values(KIND_LABELS), ["Profile", "Preferences", "Facts", "Decisions", "Tasks"]);
+  });
+});
+
+describe("forgetFailed", () => {
+  test("names what happened and why", () => {
+    assert.equal(forgetFailed("Fake forget failed"), "Chat cleared, but couldn't forget memory: Fake forget failed");
   });
 });
 

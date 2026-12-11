@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
-import { saveMemoryError } from "../lib/memory";
+import { forgetFailed, saveMemoryError } from "../lib/memory";
 import type { Bot } from "../lib/types";
 import { secondaryButton } from "./fields";
 
@@ -157,7 +157,7 @@ export function ClearHistoryDialog({ bot, onClose }: { bot: Bot; onClose: () => 
         await backend.forgetMemory(bot.id);
       } catch (e) {
         if (!closed.current) {
-          setError(`Chat cleared, but couldn't forget memory: ${errorText(e)}`);
+          setError(forgetFailed(errorText(e)));
           setClearedOnly(true);
           setState("idle");
         }

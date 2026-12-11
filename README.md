@@ -130,7 +130,8 @@ needs.
 Add `?claude=loggedOut` (or `notInstalled`, `notSubscription`) to the URL to see
 the Connect Claude screen. `?seed=memory` starts with a bot "Memo" that already
 remembers a summary and five facts, and `?flush=fail` (or `timeout`, `slow`)
-makes saving memory fail, time out or take 3 seconds.
+makes saving memory fail, time out or take 3 seconds. `?forget=fail` makes
+forgetting memory fail.
 
 ## Project layout
 

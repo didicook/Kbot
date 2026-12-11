@@ -10,6 +10,7 @@ import {
   cleanFact,
   groupByKind,
   ITEM_LENGTH,
+  keepEdited,
   KIND_LABELS,
   KIND_NAMES,
   lastUpdatedText,
@@ -35,12 +36,18 @@ const iconButton =
 const dangerButton =
   "rounded-[15px] border border-button-line bg-surface px-[13px] py-1.5 text-[13px] font-medium text-danger disabled:opacity-50";
 
-/** A fact row in edit mode, with the memory version it started from. */
+/**
+ * A fact row in edit mode, with the memory version it started from, and the
+ * fact and its place in the list when the edit started (kept listed if a
+ * background change removes it).
+ */
 interface FactEdit {
   id: string;
   text: string;
   kind: MemoryKind;
   start: number;
+  item: MemoryItem;
+  index: number;
   error?: string;
 }
 
@@ -78,6 +85,7 @@ export function MemoryTab({
   const [addKind, setAddKind] = useState<MemoryKind>("fact");
   const [addError, setAddError] = useState<string>();
   const alive = useRef(true);
+  const loaded = useRef<Memory | undefined>(undefined);
   const botId = bot.id;
 
   const setSummaryDraft = (value: string | null) => {
@@ -113,12 +121,21 @@ export function MemoryTab({
     };
   }, [botId, reload]);
 
-  // R-5: a changed, valid summary still being typed when the dialog closes is saved once.
+  useEffect(() => {
+    loaded.current = memory;
+  }, [memory]);
+
+  // R-5: a changed, valid summary still being typed when the dialog closes is
+  // saved once. The tab is gone, so a refusal (a conflict, a failure) can only
+  // be logged (review r1 m2).
   useEffect(
     () => () => {
       const draft = summaryRef.current;
       if (draft === null || chars(draft) > MEMORY_LIMITS.summary) return;
-      backend.setMemorySummary(botId, draft, summaryStart.current).catch(() => {});
+      if (loaded.current && draft.trim() === loaded.current.summary) return;
+      backend
+        .setMemorySummary(botId, draft, summaryStart.current)
+        .catch((e) => console.warn(`Couldn't save the memory summary when the dialog closed: ${errorText(e)}`));
     },
     [botId],
   );
@@ -167,8 +184,10 @@ export function MemoryTab({
     }
     const m = await run(() => backend.setMemorySummary(botId, draft, summaryStart.current));
     if (m && alive.current) {
-      // Only drop the draft if it wasn't changed again while saving.
+      // Only drop the draft if it wasn't changed again while saving. If it
+      // was, the next save starts from this write, not a conflict (review r1 m3).
       if (summaryRef.current === draft) setSummaryDraft(null);
+      else summaryStart.current = m.version;
       setMemory(m);
     }
   };
@@ -177,13 +196,26 @@ export function MemoryTab({
   const pinned = memory.items.filter((i) => i.pinned).length;
   const full = memory.items.length >= MEMORY_LIMITS.items;
 
-  const startEdit = (item: MemoryItem) => setEdit({ id: item.id, text: item.text, kind: item.kind, start: memory.version });
+  const startEdit = (item: MemoryItem) =>
+    setEdit({
+      id: item.id,
+      text: item.text,
+      kind: item.kind,
+      start: memory.version,
+      item,
+      index: memory.items.findIndex((i) => i.id === item.id),
+    });
+  // The fact being edited stays listed even if a background change removed it.
+  const listed = keepEdited(memory.items, edit);
   const finishEdit = async () => {
     const current = editRef.current;
     if (!current || saving.current) return;
     const item = memory.items.find((i) => i.id === current.id);
     if (!item) {
-      setEdit(undefined);
+      // A background change removed (or merged) it while it was being edited:
+      // a changed edit can't be saved, so keep it and show the conflict (M1).
+      if (current.text !== current.item.text || current.kind !== current.item.kind) setConflict(true);
+      else setEdit(undefined);
       return;
     }
     let text: string;
@@ -333,10 +365,10 @@ export function MemoryTab({
 
         <div className="flex flex-col gap-1.5">
           <p className="text-[13px] text-subtle">Facts</p>
-          {memory.items.length === 0 ? (
+          {listed.length === 0 ? (
             <p className="rounded-xl border border-modal-line px-3.5 py-3 text-[13px] text-hint">Nothing remembered yet.</p>
           ) : (
-            groupByKind(memory.items).map((group) => (
+            groupByKind(listed).map((group) => (
               <div key={group.kind} className="flex flex-col gap-1">
                 <p className="pt-1 text-[12px] font-medium text-hint">{KIND_LABELS[group.kind]}</p>
                 <ul aria-label={KIND_LABELS[group.kind]} className="rounded-xl border border-modal-line">
