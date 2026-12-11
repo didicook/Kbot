@@ -336,16 +336,24 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
         if let Some(schedule) = &config.schedule {
             crate::scheduler::check_date(schedule, old.config.schedule.as_ref(), chrono::Local::now())?;
         }
-        if old.config != config {
-            store.set_config(&bot_id, &config)?;
-            if !same_session(&old.config, &config) {
-                store.forget_sessions(&bot_id)?;
-            }
-        }
+        save_config(&store, &bot_id, &old.config, &config)?;
         store.bot(&bot_id)?
     };
     events::bots_changed(&app);
     Ok(bot)
+}
+
+/// Stores a changed config and forgets the bot's CLI sessions unless
+/// `same_session` says they still fit, so the next message starts a new
+/// session (no `--resume`). Saving the same config again changes nothing.
+fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentConfig) -> Result<(), String> {
+    if old != config {
+        store.set_config(bot_id, config)?;
+        if !same_session(old, config) {
+            store.forget_sessions(bot_id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a bot keeps its CLI sessions after its config changed from `old`
@@ -1082,10 +1090,54 @@ mod tests {
         let old = AgentConfig::for_new_bot();
         assert!(same_session(&old, &old.clone()));
         assert!(!same_session(&old, &AgentConfig { memory: false, ..old.clone() }));
+        // TC-003-30 row 2: false → true too.
+        let off = AgentConfig { memory: false, ..old.clone() };
+        assert!(!same_session(&off, &AgentConfig { memory: true, ..off.clone() }));
+        assert!(same_session(&off, &off.clone()));
         assert!(same_session(&old, &AgentConfig { model: Some("claude-opus-5-5".into()), ..old.clone() }));
         assert!(same_session(&old, &AgentConfig { effort: Some(crate::models::Effort::High), ..old.clone() }));
         assert!(same_session(&old, &AgentConfig { provider: Some(crate::models::Provider::Codex), ..old.clone() }));
         assert!(!same_session(&old, &AgentConfig { instructions: "New".into(), ..old.clone() }));
+    }
+
+    /// TC-003-30: the memory switch alone (either way) drops the CLI
+    /// sessions, so the next message runs without `--resume` (`agent.rs`
+    /// resumes only a stored session id); saving the same config keeps them.
+    /// Other config fields and the chat stay as they were.
+    #[test]
+    fn tc_003_30_memory_switch_drops_sessions_either_way() {
+        use crate::models::{Message, MessageBody, Provider};
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = Bot { config: AgentConfig { instructions: "Be brief".into(), ..AgentConfig::for_new_bot() }, ..new_bot("Mem", BotImage::Bot01).unwrap() };
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        store.push_message(id, Message::new(MessageBody::User { text: "hello".into() })).unwrap();
+        store.push_message(id, Message::new(MessageBody::Agent { text: "hi".into() })).unwrap();
+        let session = |store: &Store| store.session_id(id, Provider::Claude).unwrap();
+        let start = |store: &Store, sid: &str| {
+            store.set_session_id(id, Provider::Claude, Some(sid)).unwrap();
+            store.set_session_id(id, Provider::Codex, Some(sid)).unwrap();
+        };
+        let save = |store: &Store, config: &AgentConfig| {
+            let old = store.bot(id).unwrap().config;
+            save_config(store, id, &old, config).unwrap();
+        };
+        let on = store.bot(id).unwrap().config;
+        assert!(on.memory);
+        let off = AgentConfig { memory: false, ..on.clone() };
+
+        for (from, to, kept) in [(&on, &off, false), (&off, &off, true), (&off, &on, false), (&on, &on, true)] {
+            assert_eq!(&store.bot(id).unwrap().config, from);
+            start(&store, "s1");
+            save(&store, to);
+            let want = kept.then(|| "s1".to_string());
+            assert_eq!(session(&store), want, "memory {} -> {}", from.memory, to.memory);
+            assert_eq!(store.session_id(id, Provider::Codex).unwrap(), want);
+            // Only the switch differs; the chat is untouched.
+            assert_eq!(store.bot(id).unwrap().config, *to);
+            assert_eq!(store.bot(id).unwrap().config.instructions, "Be brief");
+            assert_eq!(store.messages(id).len(), 2);
+        }
     }
 
     #[test]

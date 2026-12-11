@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, launch } from "./app.ts";
+import { type Browser, button, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -169,4 +169,73 @@ test("deleting a bot deletes its memory; an exported file has none and an import
   } finally {
     await session.close();
   }
+});
+
+// TC-003-30 (desktop, fake CLI): turning the memory switch off or on starts a
+// new CLI session on the next message; saving the same config resumes it.
+test("changing only the memory switch starts a new CLI session; saving the same config keeps it", async () => {
+  const name = "Switch Bot";
+  const log = join(dataDir, "claude-calls.jsonl");
+  const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log });
+  const at = (args: string[], flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+  const readBot = () => {
+    const [row] = query("SELECT id, config FROM bots");
+    return { id: String(row.id), config: JSON.parse(String(row.config)) as Record<string, unknown> };
+  };
+  let before: Record<string, unknown>;
+  let botId: string;
+  try {
+    const { browser } = session;
+    await createBot(browser, name);
+    await waitForText(browser, `Hi, I'm ${name}!`);
+    await browser.$(button("Skip setup")).click();
+    ({ id: botId, config: before } = readBot());
+    assert.equal(before.memory, true);
+
+    const turn = async (text: string) => {
+      await send(browser, name, text);
+      await waitForText(browser, `Fake reply to: ${text}`);
+      await waitForRunEnd(browser);
+    };
+    const save = (config: Record<string, unknown>) => invoke(browser, "update_bot_config", { botId, config });
+
+    await turn("first");
+    await save({ ...before, memory: false }); // true → false
+    await turn("second");
+    await save({ ...before, memory: false }); // no change
+    await turn("third");
+    await save({ ...before, memory: true }); // false → true
+    await turn("fourth");
+
+    // Only the switch changed, and the chat is all still there.
+    assert.deepEqual(readBot().config, before);
+    const texts = query(
+      "SELECT json_extract(body, '$.text') AS t FROM messages WHERE bot_id = ? AND json_extract(body, '$.type') IN ('user', 'agent') ORDER BY created_at",
+      botId,
+    ).map((r) => String(r.t));
+    for (const text of ["first", "second", "third", "fourth"]) {
+      assert.ok(texts.includes(text), `user message ${text}`);
+      assert.ok(texts.some((t) => t.includes(`Fake reply to: ${text}`)), `reply to ${text}`);
+    }
+  } finally {
+    await session.close();
+  }
+
+  const runs = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l) as string[])
+    .filter((a) => a[0] === "-p" && !a.includes("--json-schema"));
+  assert.equal(runs.length, 4);
+  const resumed = runs.map((a) => at(a, "--resume"));
+  const started = runs.map((a) => at(a, "--session-id"));
+  // first: new; second (after true → false): new; third (same config): resumes second's; fourth (false → true): new.
+  assert.deepEqual(
+    resumed.map((r) => r !== undefined),
+    [false, false, true, false],
+  );
+  assert.ok(started[0] && started[1] && started[3]);
+  assert.notEqual(started[1], started[0]);
+  assert.equal(resumed[2], started[1]);
+  assert.notEqual(started[3], started[1]);
 });

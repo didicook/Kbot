@@ -263,6 +263,19 @@ fn archive_item(conn: &Connection, item_id: &str, now: i64) -> Result<(), String
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lines `log_memory` wrote on this thread, so tests can check them.
+    static MEMORY_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Logs a memory decision (e.g. a summarizer op that was dropped) to stderr.
+fn log_memory(line: String) {
+    #[cfg(test)]
+    MEMORY_LOG.with(|log| log.borrow_mut().push(line.clone()));
+    eprintln!("{line}");
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -988,7 +1001,7 @@ impl Store {
             return Err(memory::MEMORY_CHANGED.into());
         }
         let items = memory_items(&tx, bot_id)?;
-        let dropped = |op: &str, why: &str| eprintln!("memory {bot_id}: dropped {op}: {why}");
+        let dropped = |op: &str, why: &str| log_memory(format!("memory {bot_id}: dropped {op}: {why}"));
         // Facts the summarizer may change: auto and not pinned.
         let editable = |id: &str, op: &str| -> bool {
             match items.iter().find(|i| i.id == id) {
@@ -1033,7 +1046,8 @@ impl Store {
             .collect();
         let mut adds = Vec::new();
         for add in &ops.add {
-            let op = format!("add {:?}", add.text);
+            // Redacted: a dropped op's text must not leak a secret into the log (R10).
+            let op = format!("add {:?}", memory::redact(&add.text));
             match memory::clean_fact(&add.text) {
                 Err(e) => dropped(&op, &e),
                 Ok(text) if texts.contains(&text.to_lowercase()) => dropped(&op, "duplicate"),
@@ -2083,5 +2097,335 @@ mod tests {
         let m = store.memory("a").unwrap();
         assert!(m.block_chars <= 6000 && m.block_chars > 5000, "{}", m.block_chars);
         assert_eq!(m.block_chars, store.memory_block("a").unwrap().chars().count());
+    }
+
+    // Round 2 (TASK-003 E2E r1 gaps): TC-003-24, -27, -28, -29.
+
+    fn new_fact(kind: MemoryKind, text: &str, importance: u8) -> NewFact {
+        NewFact { kind, text: text.into(), importance, source_message_id: None }
+    }
+
+    /// An `auto` fact of `kind`, as the summarizer would write it.
+    fn add_auto_kind(store: &mut Store, bot_id: &str, kind: MemoryKind, text: &str) -> MemoryItem {
+        let version = store.memory(bot_id).unwrap().version;
+        let ops = MemoryOps { add: vec![new_fact(kind, text, 2)], ..MemoryOps::default() };
+        store.apply_memory_ops(bot_id, version, &ops, RevisionReason::Auto).unwrap().items.into_iter().find(|i| i.text == text).unwrap()
+    }
+
+    fn apply(store: &mut Store, bot_id: &str, ops: MemoryOps) -> Memory {
+        let version = store.memory(bot_id).unwrap().version;
+        store.apply_memory_ops(bot_id, version, &ops, RevisionReason::Auto).unwrap()
+    }
+
+    /// What `log_memory` wrote on this thread since the last call.
+    fn take_log() -> Vec<String> {
+        MEMORY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// `(id, summary, items)` of every revision of a bot, newest first.
+    fn revision_rows(store: &Store, bot_id: &str) -> Vec<(i64, String, Vec<MemoryItem>)> {
+        store
+            .conn
+            .prepare("SELECT id, summary, items FROM bot_memory_revisions WHERE bot_id = ?1 ORDER BY id DESC")
+            .unwrap()
+            .query_map([bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))
+            .unwrap()
+            .map(|r| {
+                let (id, summary, items) = r.unwrap();
+                (id, summary, serde_json::from_str(&items).unwrap())
+            })
+            .collect()
+    }
+
+    fn archived_row(store: &Store, item_id: &str) -> (bool, String) {
+        store
+            .conn
+            .query_row("SELECT archived, text FROM bot_memory_items WHERE id = ?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    /// TC-003-24 (P1): the case's Given/When/Then as written, incl. the
+    /// archived fact X, the empty add, the redacted add and the log lines.
+    #[test]
+    fn tc_003_24_apply_ops_drops_protected_archived_and_invalid_ops() {
+        let mut store = memory_store();
+        let u = add(&mut store, "Team lead is An");
+        let p = add_auto_kind(&mut store, "a", MemoryKind::Fact, "Use Postgres");
+        store.update_memory_item("a", &p.id, &patch(None, None, Some(true)), None).unwrap();
+        let a1 = add_auto_kind(&mut store, "a", MemoryKind::Fact, "Ship on Friday");
+        let a2 = add_auto_kind(&mut store, "a", MemoryKind::Task, "Send draft");
+        let x = add_auto_kind(&mut store, "a", MemoryKind::Fact, "Gone");
+        apply(&mut store, "a", MemoryOps { remove: vec![x.id.clone()], ..MemoryOps::default() });
+        store.set_memory_summary("a", "Old summary", None).unwrap();
+        apply(&mut store, "a", MemoryOps { watermark_at: Some(100), ..MemoryOps::default() });
+        let before = store.memory("a").unwrap();
+        assert_eq!((before.summary.as_str(), before.watermark_at, before.items.len()), ("Old summary", Some(100), 4));
+        assert_eq!(archived_row(&store, &x.id), (true, "Gone".into()));
+        let revisions = revision_rows(&store, "a").len();
+        take_log();
+
+        let ops = MemoryOps {
+            summary: Some("New summary".into()),
+            update: vec![
+                FactUpdate { id: u.id.clone(), text: "Team lead is Binh".into() },
+                FactUpdate { id: a1.id.clone(), text: "Ship on Monday".into() },
+                FactUpdate { id: x.id.clone(), text: "Back".into() },
+            ],
+            remove: vec![p.id.clone(), a2.id.clone()],
+            add: vec![
+                new_fact(MemoryKind::Fact, "team lead is an", 2),
+                new_fact(MemoryKind::Fact, &"x".repeat(301), 2),
+                new_fact(MemoryKind::Fact, "", 2),
+                new_fact(MemoryKind::Preference, "Answer briefly", 3),
+                new_fact(MemoryKind::Fact, "Key is sk-abcdefghijklmnop1234", 2),
+            ],
+            watermark_at: Some(200),
+        };
+        let after = store.apply_memory_ops("a", before.version, &ops, RevisionReason::Auto).unwrap();
+        let log = take_log();
+
+        let item = |id: &str| after.items.iter().find(|i| i.id == id).cloned();
+        let u_after = item(&u.id).unwrap();
+        assert_eq!((u_after.text.as_str(), u_after.source), ("Team lead is An", MemorySource::User));
+        let p_after = item(&p.id).unwrap();
+        assert_eq!((p_after.text.as_str(), p_after.pinned, p_after.source), ("Use Postgres", true, MemorySource::Auto));
+        assert_eq!(item(&x.id), None);
+        assert_eq!(archived_row(&store, &x.id), (true, "Gone".into()));
+        assert_eq!(item(&a1.id).unwrap().text, "Ship on Monday");
+        assert_eq!(item(&a2.id), None);
+        let mut added: Vec<_> = after
+            .items
+            .iter()
+            .filter(|i| ![&u.id, &p.id, &a1.id].contains(&&i.id))
+            .map(|i| (i.text.clone(), i.kind, i.importance, i.source))
+            .collect();
+        added.sort_by(|l, r| l.0.cmp(&r.0));
+        assert_eq!(
+            added,
+            [
+                ("Answer briefly".to_string(), MemoryKind::Preference, 3, MemorySource::Auto),
+                ("Key is [redacted]".to_string(), MemoryKind::Fact, 2, MemorySource::Auto),
+            ]
+        );
+        assert_eq!((after.summary.as_str(), after.version, after.watermark_at), ("New summary", before.version + 1, Some(200)));
+
+        // Exactly one new revision, holding the state before: U, P, A1 "Ship on Friday", A2.
+        let revs = revision_rows(&store, "a");
+        assert_eq!(revs.len(), revisions + 1);
+        let (_, summary, items) = &revs[0];
+        assert_eq!(summary, "Old summary");
+        assert_eq!(items, &before.items);
+        let mut held: Vec<_> = items.iter().map(|i| (i.id.as_str(), i.text.as_str())).collect();
+        held.sort();
+        let mut want = vec![(u.id.as_str(), "Team lead is An"), (p.id.as_str(), "Use Postgres"), (a1.id.as_str(), "Ship on Friday"), (a2.id.as_str(), "Send draft")];
+        want.sort();
+        assert_eq!(held, want);
+
+        // The six dropped ops are logged, one line each, and nothing else.
+        let dropped = |op: &str, why: &str| format!("memory a: dropped {op}: {why}");
+        let mut want = vec![
+            dropped(&format!("remove {}", p.id), "pinned fact"),
+            dropped(&format!("update {}", u.id), "user fact"),
+            dropped(&format!("update {}", x.id), "unknown or archived fact"),
+            dropped("add \"team lead is an\"", "duplicate"),
+            dropped(&format!("add {:?}", "x".repeat(301)), ITEM_LENGTH),
+            dropped("add \"\"", ITEM_LENGTH),
+        ];
+        let mut log_sorted = log.clone();
+        log_sorted.sort();
+        want.sort();
+        assert_eq!(log_sorted, want, "{log:#?}");
+    }
+
+    /// TC-003-24 (redaction on the apply path): a secret is redacted in an
+    /// added fact, an updated fact and the summary, and never written to the
+    /// log when its op is dropped.
+    #[test]
+    fn tc_003_24_apply_ops_redacts_and_never_logs_a_secret() {
+        let mut store = memory_store();
+        let auto = add_auto_kind(&mut store, "a", MemoryKind::Fact, "Deploy key");
+        let secret = "sk-abcdefghijklmnop1234";
+        take_log();
+        let m = apply(
+            &mut store,
+            "a",
+            MemoryOps {
+                summary: Some(format!("User shared password: hunter2 and {secret}")),
+                update: vec![FactUpdate { id: auto.id.clone(), text: format!("Deploy key is {secret}") }],
+                add: vec![new_fact(MemoryKind::Fact, "password: hunter2", 2)],
+                ..MemoryOps::default()
+            },
+        );
+        assert_eq!(m.summary, "User shared password: [redacted] and [redacted]");
+        assert_eq!(m.items.iter().find(|i| i.id == auto.id).unwrap().text, "Deploy key is [redacted]");
+        assert!(m.items.iter().any(|i| i.text == "password: [redacted]" && i.source == MemorySource::Auto));
+        let stored: String =
+            store.conn.query_row("SELECT group_concat(text, '|') FROM bot_memory_items WHERE bot_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert!(!stored.contains(secret) && !stored.contains("hunter2"), "{stored}");
+        assert!(take_log().is_empty());
+
+        // Dropped ops that carry a secret: a duplicate, an over-long fact,
+        // and an update of a user fact. The log shows them redacted.
+        let user = add(&mut store, "User fact");
+        let m = apply(
+            &mut store,
+            "a",
+            MemoryOps {
+                update: vec![FactUpdate { id: user.id.clone(), text: format!("x {secret}") }],
+                add: vec![
+                    new_fact(MemoryKind::Fact, "PASSWORD: hunter2", 2),
+                    new_fact(MemoryKind::Fact, &format!("{} {secret}", "y".repeat(300)), 2),
+                ],
+                ..MemoryOps::default()
+            },
+        );
+        assert_eq!(m.items.len(), 3);
+        let log = take_log();
+        assert_eq!(log.len(), 3, "{log:#?}");
+        for line in &log {
+            assert!(!line.contains(secret) && !line.contains("hunter2"), "secret in log: {line}");
+        }
+        assert!(log.iter().any(|l| l.contains("[redacted]") && l.ends_with(": duplicate")), "{log:#?}");
+    }
+
+    /// TC-003-27 row 1: 10 revisions kept, built with `apply_memory_ops`;
+    /// another bot's revision and archived fact are untouched.
+    #[test]
+    fn tc_003_27_revision_cap_with_apply_ops_spares_other_bots() {
+        let mut store = memory_store();
+        let b_fact = store.add_memory_item("b", MemoryKind::Fact, "B fact", false).unwrap();
+        store.delete_memory_item("b", &b_fact.id).unwrap();
+        // B: exactly 1 revision and 1 archived fact (the add's snapshot is dropped by hand).
+        store.conn.execute("DELETE FROM bot_memory_revisions WHERE bot_id = 'b' AND id <> (SELECT MAX(id) FROM bot_memory_revisions WHERE bot_id = 'b')", []).unwrap();
+        let b_revs = revision_rows(&store, "b");
+        assert_eq!(b_revs.len(), 1);
+        assert_eq!(archived_row(&store, &b_fact.id), (true, "B fact".into()));
+
+        store.set_memory_summary("a", "S1", None).unwrap();
+        for n in 2..=12 {
+            let m = apply(&mut store, "a", MemoryOps { summary: Some(format!("S{n}")), ..MemoryOps::default() });
+            assert_eq!(m.summary, format!("S{n}"));
+        }
+        let summaries: Vec<String> = revision_rows(&store, "a").into_iter().map(|(_, s, _)| s).collect();
+        assert_eq!(summaries, (2..=11).rev().map(|n| format!("S{n}")).collect::<Vec<_>>());
+        assert!(!summaries.contains(&"S1".to_string()));
+        let reasons: Vec<_> = store.memory_revisions("a").unwrap().into_iter().map(|r| r.reason).collect();
+        assert_eq!(reasons, [RevisionReason::Auto; 10]);
+
+        assert_eq!(revision_rows(&store, "b"), b_revs);
+        assert_eq!(archived_row(&store, &b_fact.id), (true, "B fact".into()));
+        assert_eq!(count(&store, "bot_memory_items", "b"), 1);
+    }
+
+    /// TC-003-27 row 2: 201 facts added and deleted one by one: 200 archived
+    /// remain, "D1" purged, "D201" kept; another bot untouched.
+    #[test]
+    fn tc_003_27_archived_cap_201_spares_other_bots() {
+        let mut store = memory_store();
+        let b_fact = store.add_memory_item("b", MemoryKind::Fact, "B fact", false).unwrap();
+        store.delete_memory_item("b", &b_fact.id).unwrap();
+        let b_revs = revision_rows(&store, "b");
+
+        let mut ids = Vec::new();
+        for n in 1..=201 {
+            let item = add(&mut store, &format!("D{n}"));
+            store.delete_memory_item("a", &item.id).unwrap();
+            ids.push(item.id);
+        }
+        let archived: Vec<String> = store
+            .conn
+            .prepare("SELECT text FROM bot_memory_items WHERE bot_id = 'a' AND archived = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(archived.len(), 200);
+        assert!(!archived.contains(&"D1".to_string()));
+        assert!(archived.contains(&"D2".to_string()) && archived.contains(&"D201".to_string()));
+        assert_eq!(count(&store, "bot_memory_items", "a"), 200);
+
+        assert_eq!(revision_rows(&store, "b"), b_revs);
+        assert_eq!(archived_row(&store, &b_fact.id), (true, "B fact".into()));
+    }
+
+    /// TC-003-28: restoring an `apply_memory_ops` snapshot brings back the
+    /// summary, the pinned user fact and the auto fact with their kinds;
+    /// `memory_block` follows.
+    #[test]
+    fn tc_003_28_restore_an_apply_ops_snapshot() {
+        let mut store = memory_store();
+        store.set_memory_summary("a", "Before", None).unwrap();
+        let f1 = store.add_memory_item("a", MemoryKind::Preference, "Answer in Vietnamese", true).unwrap();
+        let f2 = add_auto_kind(&mut store, "a", MemoryKind::Task, "Send the Q1 draft");
+        let m = apply(
+            &mut store,
+            "a",
+            MemoryOps {
+                summary: Some("After".into()),
+                remove: vec![f2.id.clone()],
+                add: vec![new_fact(MemoryKind::Decision, "Use MySQL", 3)],
+                ..MemoryOps::default()
+            },
+        );
+        assert_eq!(m.summary, "After");
+        assert_eq!(m.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Answer in Vietnamese", "Use MySQL"]);
+        let f3 = m.items.iter().find(|i| i.text == "Use MySQL").unwrap().clone();
+        let r = store.memory_revisions("a").unwrap()[0].clone();
+        assert_eq!(r.reason, RevisionReason::Auto);
+        assert_eq!(revision_rows(&store, "a")[0].1, "Before");
+        let v = m.version;
+
+        let restored = store.restore_memory_revision("a", r.id).unwrap();
+        assert_eq!(restored, store.memory("a").unwrap());
+        assert_eq!(restored.summary, "Before");
+        assert!(restored.version > v);
+        let ids: Vec<_> = restored.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, [f1.id.as_str(), f2.id.as_str()]);
+        let r1 = &restored.items[0];
+        assert_eq!(
+            (r1.text.as_str(), r1.kind, r1.pinned, r1.source),
+            ("Answer in Vietnamese", MemoryKind::Preference, true, MemorySource::User)
+        );
+        let r2 = &restored.items[1];
+        assert_eq!((r2.text.as_str(), r2.kind, r2.pinned, r2.source), ("Send the Q1 draft", MemoryKind::Task, false, MemorySource::Auto));
+        assert_eq!(archived_row(&store, &f3.id), (true, "Use MySQL".into()));
+
+        let block = store.memory_block("a").unwrap();
+        assert!(block.contains("## Summary\nBefore\n"), "{block}");
+        assert!(block.contains("- (preference) Answer in Vietnamese"), "{block}");
+        assert!(block.contains("- (task) Send the Q1 draft"), "{block}");
+        assert!(!block.contains("Use MySQL") && !block.contains("After"), "{block}");
+        assert_eq!(restored.block_chars, block.chars().count());
+    }
+
+    /// TC-003-29, all three rows with 50 user/agent messages M1…M50 and
+    /// system notes between them.
+    #[test]
+    fn tc_003_29_pending_messages_rows_1_to_3() {
+        let mut store = memory_store();
+        let mut m = Vec::new();
+        for n in 1..=50i64 {
+            let body = if n % 2 == 1 { MessageBody::User { text: format!("M{n}") } } else { MessageBody::Agent { text: format!("M{n}") } };
+            m.push(store.push_message("a", Message { created_at: 1000 + n * 10, ..Message::new(body) }).unwrap());
+            store.push_message("a", Message { created_at: 1005 + n * 10, ..Message::new(MessageBody::System { text: "note".into() }) }).unwrap();
+        }
+        let ids = |list: Vec<Message>| list.into_iter().map(|x| x.id).collect::<Vec<_>>();
+        let want = |range: std::ops::RangeInclusive<usize>| m[range.start() - 1..*range.end()].iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+
+        // Row 1: watermarkAt null → M11…M50, oldest first.
+        assert_eq!(store.memory("a").unwrap().watermark_at, None);
+        assert_eq!(ids(store.pending_messages("a").unwrap()), want(11..=50));
+        // Row 2: watermarkAt = created_at of M45 → M46…M50.
+        let w = apply(&mut store, "a", MemoryOps { watermark_at: Some(m[44].created_at), ..MemoryOps::default() }).watermark_at;
+        assert_eq!(w, Some(m[44].created_at));
+        assert_eq!(ids(store.pending_messages("a").unwrap()), want(46..=50));
+        // Row 3: watermarkAt = created_at of M50 (the newest) → empty.
+        let w = apply(&mut store, "a", MemoryOps { watermark_at: Some(m[49].created_at), ..MemoryOps::default() }).watermark_at;
+        assert_eq!(w, Some(m[49].created_at));
+        assert!(store.pending_messages("a").unwrap().is_empty());
+        // A system note after M50 doesn't make it non-empty.
+        store.push_message("a", Message { created_at: 9000, ..Message::new(MessageBody::System { text: "late note".into() }) }).unwrap();
+        assert!(store.pending_messages("a").unwrap().is_empty());
     }
 }

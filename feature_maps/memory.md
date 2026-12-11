@@ -38,9 +38,9 @@ await backend.botMemory(bot.id);
 ```
 
 ## Related tests
-- Rust: `memory::tests`, `store::tests` (`migration_0008_…`, `add_update_delete_round_trip`, `limits_60_active_20_pinned`, `apply_ops_validates_and_snapshots`, `revisions_capped_and_restorable`, `archived_capped_at_200`, `forget_empties_and_moves_watermark`, `pending_messages_after_watermark`, `deleting_a_bot_deletes_its_memory`, …), `sharing::tests` (`exports_never_contain_memory`, `imported_bots_start_with_empty_memory`), `commands::tests::memory_switch_is_not_an_ai_field`.
+- Rust: `memory::tests`, `store::tests` (`migration_0008_…`, `add_update_delete_round_trip`, `limits_60_active_20_pinned`, `apply_ops_validates_and_snapshots`, `revisions_capped_and_restorable`, `archived_capped_at_200`, `forget_empties_and_moves_watermark`, `pending_messages_after_watermark`, `deleting_a_bot_deletes_its_memory`, the `tc_003_24_…` / `tc_003_27_…` / `tc_003_28_…` / `tc_003_29_…` case tests, …), `sharing::tests` (`exports_never_contain_memory`, `imported_bots_start_with_empty_memory`), `commands::tests` (`memory_switch_is_not_an_ai_field`, `tc_003_30_memory_switch_drops_sessions_either_way`).
 - TS: `unit/memory.test.ts`.
-- e2e: `e2e/memory.test.ts` (2 tests).
+- e2e: `e2e/memory.test.ts` (3 tests; the third checks `--resume` in the fake CLI's log after the memory switch changes).
 
 ```sh
 npm run build:e2e
