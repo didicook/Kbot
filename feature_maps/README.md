@@ -14,16 +14,16 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [Unread counts and Dock badge](unread-counts-dock-badge.md) | 1.0.0 | 1 |
 | [Questions and approvals](questions-and-approvals.md) | 1.0.0 | 1 |
 | [Your data stays local](local-data.md) | 1.0.0 | 5 |
-| [Edit any time](edit-any-time.md) | 1.0.1 | 4 |
+| [Edit any time](edit-any-time.md) | 1.0.1 | 6 |
 | [Bot pictures and a resizable sidebar](bot-pictures-resizable-sidebar.md) | 1.0.1 | 1 |
 | [Claude or Codex, plus dark mode](claude-or-codex-dark-mode.md) | 1.0.2 | 3 |
 | [Tags, filters and search](tags-filters-search.md) | 1.0.3 | 1 |
-| [Chat commands](chat-commands.md) | 1.0.3 | 4 |
+| [Chat commands](chat-commands.md) | 1.0.3 | 9 |
 | [Agent Teams](agent-teams.md) | 1.0.4 | 1 |
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
 | [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
-| [Bot memory](memory.md) | unreleased | 11 |
+| [Bot memory](memory.md) | unreleased | 52 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 
@@ -56,6 +56,17 @@ Use this when a test fails, or to see what a test protects.
 | `commands.test.ts` | the / menu filters commands, and /clear-history and /delete ask before acting | chat-commands |
 | `create-bot.test.ts` | a new bot is saved to SQLite and listed in the sidebar | personal-agents, bot-pictures-resizable-sidebar, local-data |
 | `memory.test.ts` | a new bot has memory on and empty; facts and the summary round-trip within the limits | memory, local-data |
+| `memory-cases.test.ts` | all 14 `TC-003-…` cases (storage rules: limits, versions, secrets, forget, delete, export) | memory, local-data |
+| `memory-inject-cases.test.ts` | all 10 `TC-004-…` cases (memory in new sessions, `<memory_update>`, switch, provider switch, Run now) | memory, antigravity-provider, chat-commands |
+| `memory-compact.test.ts` | all 6 tests (background updates, protected facts, failures, the switch, job results) | memory |
+| `memory-compact-cases.test.ts` | all 7 `TC-005-…` cases | memory |
+| `memory-ui.test.ts` | /remember adds a `you` fact with a note, the live session hears about it, and errors keep the text | memory, chat-commands |
+| `memory-ui.test.ts` | Edit › Memory: add, edit, pin, delete, summary, Undo step by step, Forget everything | memory, edit-any-time |
+| `memory-ui.test.ts` | Update now: Memory updated / Nothing new; failures show, then the error line; a success clears it | memory |
+| `memory-ui.test.ts` | the three Clear History tests (keep memory, failed save → Clear anyway, Also forget) | memory, chat-commands |
+| `memory-ui.test.ts` | the switch is saved only with Save; off makes the tab read-only; on again learns the off period | memory, edit-any-time |
+| `memory-ui.test.ts` | a background change refreshes the open tab, keeps the edit in progress, then refuses it with Reload | memory |
+| `memory-ui.test.ts` | /memory opens Edit on the Memory tab | memory, chat-commands |
 | `memory.test.ts` | deleting a bot deletes its memory; an exported file has none and an imported bot starts empty | memory, local-data |
 | `memory-inject.test.ts` | Claude: memory starts every new session, survives Clear History, reaches a live session once, and the switch turns it off | memory, chat-commands, edit-any-time |
 | `memory-inject.test.ts` | Antigravity: memory in <system_instructions>, an update on resume, and a lost conversation starts over with memory | memory, antigravity-provider |
@@ -82,4 +93,4 @@ Each feature file's Notes has the details. The largest gaps:
 - **Dock badge:** WebDriver can't read it, so it isn't tested.
 - **Scheduler:** daily and interval jobs firing on time are tested only by unit tests in `scheduler.rs`.
 
-Run the Rust unit tests with `cd src-tauri && cargo test`.
+Run the Rust unit tests with `cd src-tauri && cargo test`. Run the TS unit tests (`unit/memory.test.ts`, `unit/memoryUi.test.ts`, `unit/botAi.test.ts`) with `npm run test:unit`.

@@ -65,7 +65,14 @@ using your own Claude subscription. Built with [Tauri 2](https://tauri.app)
 - **Resizable sidebar.** Drag the sidebar's right edge to make it wider or
   narrower; double-click it to restore the default width.
 - **Clear or delete.** Right-click an agent in the sidebar to clear its chat
-  history (it also forgets the conversation) or delete it.
+  history (it also forgets the conversation) or delete it. Clearing keeps what
+  the agent remembers (it saves the chat into memory first) unless you tick
+  "Also forget what {agent} remembers".
+- **Memory you can see and edit.** Each agent keeps a short summary and up to
+  60 facts between conversations. Right-click › **Edit** › **Memory** (or type
+  `/memory`) to read, add, edit, pin or delete them, update memory now, undo
+  the last change, forget everything, or turn memory off. Type
+  `/remember <text>` in the chat to add a fact yourself.
 - **Full access.** Agents run Claude Code with all its tools and
   `--permission-mode bypassPermissions`: they can run shell commands and read,
   create, change or delete files anywhere your user account can, without
@@ -121,7 +128,9 @@ needs.
 `npm run dev` runs only the UI in a browser against an in-memory mock backend
 (`src/lib/mockBackend.ts`), which is handy for UI work without a Rust build.
 Add `?claude=loggedOut` (or `notInstalled`, `notSubscription`) to the URL to see
-the Connect Claude screen.
+the Connect Claude screen. `?seed=memory` starts with a bot "Memo" that already
+remembers a summary and five facts, and `?flush=fail` (or `timeout`, `slow`)
+makes saving memory fail, time out or take 3 seconds.
 
 ## Project layout
 

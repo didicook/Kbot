@@ -3152,8 +3152,11 @@ mod tests {
 
     // TASK-006: Undo (plan B.3.1).
 
+    /// Fact texts, sorted: facts written in the same millisecond have no fixed order.
     fn texts_of(m: &Memory) -> Vec<&str> {
-        m.items.iter().map(|i| i.text.as_str()).collect()
+        let mut texts: Vec<&str> = m.items.iter().map(|i| i.text.as_str()).collect();
+        texts.sort();
+        texts
     }
 
     fn reasons(store: &Store, bot_id: &str) -> Vec<RevisionReason> {
@@ -3168,7 +3171,7 @@ mod tests {
         add(&mut store, "A");
         add(&mut store, "B");
         let s2 = store.memory("a").unwrap();
-        assert_eq!((s2.version, s2.can_undo, texts_of(&s2)), (2, true, vec!["B", "A"]));
+        assert_eq!((s2.version, s2.can_undo, texts_of(&s2)), (2, true, vec!["A", "B"]));
         let s3 = store.undo_memory("a", Some(2)).unwrap();
         assert_eq!((s3.version, s3.can_undo, texts_of(&s3)), (3, true, vec!["A"]), "B removed");
         assert_eq!(reasons(&store, "a"), [RevisionReason::Undo, RevisionReason::User], "u1 added, r2 deleted");
@@ -3195,7 +3198,7 @@ mod tests {
             steps += 1;
         }
         assert_eq!(steps, memory::MAX_REVISIONS, "every kept step");
-        assert_eq!(texts_of(&store.memory("a").unwrap()), vec!["F1", "F0"], "back to before the oldest kept step");
+        assert_eq!(texts_of(&store.memory("a").unwrap()), vec!["F0", "F1"], "back to before the oldest kept step");
         assert!(store.memory_revisions("a").unwrap().len() <= memory::MAX_REVISIONS);
     }
 
@@ -3214,7 +3217,7 @@ mod tests {
         };
         let after = store.apply_memory_ops("a", before.version, &ops, RevisionReason::Auto).unwrap();
         assert_eq!((after.summary.as_str(), after.watermark_at), ("New summary", Some(500)));
-        assert_eq!(texts_of(&after), vec!["Typed", "Auto Y"]);
+        assert_eq!(texts_of(&after), vec!["Auto Y", "Typed"]);
         let undone = store.undo_memory("a", Some(after.version)).unwrap();
         assert_eq!(undone.summary, before.summary);
         assert_eq!(undone.items, before.items, "X back as it was, Y gone");

@@ -10,11 +10,12 @@
   - **Save** applies it and posts "Setup updated". **Exit setup** posts "Setup closed. Nothing changed." and marks any open change "Not saved".
   - A newer request replaces the change under review. Nothing is saved until you press Save.
 - **/setup on a bot with no setup** (skipped onboarding, no team, no instructions) starts onboarding over. See [setup-in-chat.md](setup-in-chat.md).
-- **Right-click → Edit** opens the Edit bot dialog with three tabs:
+- **Right-click → Edit** opens the Edit bot dialog with four tabs:
   - **Agent Info**: Name, Description, Instructions, Folders, "Search the web", "MCP servers & tools".
   - **AI Provider**: see [ai-model-per-bot.md](ai-model-per-bot.md).
+  - **Memory** (TASK-006): the switch "Remember things between conversations", what the bot remembers and its controls; `/memory` opens the dialog here. See [memory.md](memory.md).
   - **Tags**: see [tags-filters-search.md](tags-filters-search.md).
-  - Agent Info and AI Provider edits are held until **Save**. "Unsaved changes" shows when the draft differs. Cancel or Escape drops them. Nothing is posted in the chat.
+  - Agent Info and AI Provider edits, and the memory switch, are held until **Save** (the Memory nav item shows the unsaved dot). Everything else on the Memory tab saves right away, like Tags. "Unsaved changes" shows when the draft differs. Cancel or Escape drops them. Nothing is posted in the chat.
 - Edit is disabled in the menu while the bot is busy. Team members have the same Edit item.
 
 ## How it works
@@ -36,7 +37,7 @@
 
 ### Edit bot dialog
 1. `Sidebar` `BotRow` (or `TeamMemberRow`) `onContextMenu` → `ContextMenu` → "Edit" → `EditBotDialog`.
-2. The dialog keeps `name` and a `Draft` (`infoOf` + `aiOf`) in local state. `renamed`, `changed` and `dirty` compare the draft with `bot.config`.
+2. The dialog keeps `name` and a `Draft` (`infoOf` + `aiOf` + `memory`) in local state. `initialTab` picks the first tab (`"ai"` from the AI chip's "More settings…", `"memory"` from `/memory`). The Memory tab body is `MemoryTab.tsx`, rendered inside the dialog's form so Save / Cancel are shared. `renamed`, `changed` and `dirty` compare the draft with `bot.config`.
 3. `save()` calls `backend.renameBot(id, name)` if the name changed, then `backend.updateBotConfig(id, { ...bot.config, ...draft })` if the config changed. The schedule is kept as it is. Errors show in the dialog.
 4. `commands::rename_bot` → `Bot::clean_name`, `Store::set_name`, `forget_sessions` (the system prompt names the bot), then `kbot://bots`.
 5. `commands::update_bot_config`:
@@ -55,7 +56,7 @@
 | `src-tauri/src/models.rs` | `MessageBody::SetupCurrent`, `MessageBody::SetupReview` (`previous`, `name`, `discarded`), `AgentConfig`, `Bot::editing` |
 | `src/components/messages/SetupCards.tsx` | `SetupCurrentCard`, `SetupReviewCard` (Save, Edit, "changed" marks, "Not saved"), `Summary` |
 | `src/components/ChatView.tsx` | `runCommand`, `inSetup`, "Exit setup" link |
-| `src/components/EditBotDialog.tsx` | `EditBotDialog`, `infoOf`, `draftOf`, `save`; `TagsTab` and `BotAiFields` are other tabs |
+| `src/components/EditBotDialog.tsx` | `EditBotDialog`, `EditBotTab`, `infoOf`, `draftOf`, `save`; `TagsTab`, `BotAiFields` and `MemoryTab.tsx` are other tabs |
 | `src/components/Sidebar.tsx` | `BotRow` and `TeamMemberRow` context menus ("Edit", disabled while `busy`) |
 | `src/lib/api.ts` | `sendMessage`, `exitSetup`, `renameBot`, `updateBotConfig` |
 | `src/lib/mockBackend.ts` | `setupCommand`, `advance`, `discardChanges`, `exitSetup`, `renameBot`, `updateBotConfig` |
@@ -82,6 +83,7 @@ node --test --test-concurrency=1 e2e/setup-command.test.ts
 
 ## Notes
 - Not covered by e2e: Folders and "MCP servers & tools" in the dialog, schedule changes made through `/setup`, and `/setup` on a team member (`has_setup` via `team_id`). Rust unit tests cover these rules: `edit_takes_requests_then_saves_the_draft`, `setup_command_edits_bots_set_up_any_way`, `apply_edit_keeps_what_claude_got_wrong`, `edit_name_keeps_a_name_that_doesnt_fit` (`cargo test` in `src-tauri/`).
+- `memory-ui.test.ts` opens the Edit dialog's Memory tab (switch saved only with Save, read-only when off). See [memory.md](memory.md).
 - `tags.test.ts` also opens the Edit dialog, but for the Tags tab. See [tags-filters-search.md](tags-filters-search.md).
 - The chat header's Settings panel (`SettingsPanel`) is a third place that calls `updateBotConfig` (description, instructions, schedule, access, model). It also has "Redo setup". Schedule details: [scheduled-jobs.md](scheduled-jobs.md).
 - Clearing history while editing drops the edit (`clear_chat` sets `SetupState::Done` with no step).
