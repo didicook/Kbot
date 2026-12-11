@@ -1,6 +1,7 @@
 //! Local persistence: a SQLite database (`kbot.db`) in the OS app-data
 //! directory. The schema is created and upgraded by `migrate::run` on open.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -276,6 +277,21 @@ fn log_memory(line: String) {
     eprintln!("{line}");
 }
 
+/// Forgets what every provider's session saw of memory (sessions forgotten).
+const RESET_INJECTED: &str = "UPDATE bot_memory SET injected = '{}' WHERE bot_id = ?1";
+
+/// What one turn sends of a bot's memory (TASK-004).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnMemory {
+    /// The memory version the turn was built from; recorded as seen once
+    /// the CLI takes the turn.
+    pub version: i64,
+    /// The `# Memory` section for the system prompt (`""` when empty).
+    pub block: String,
+    /// The `<memory_update>` to put in front of a resumed session's prompt.
+    pub update: Option<String>,
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -446,8 +462,9 @@ impl Store {
         Ok(message)
     }
 
-    /// Deletes a bot's chat history and forgets its agent sessions, so the
-    /// next reply starts fresh. Config and setup state are kept.
+    /// Deletes a bot's chat history and forgets its agent sessions (and what
+    /// they saw of memory), so the next reply starts fresh. Config, setup
+    /// state and memory are kept.
     pub fn clear_messages(&mut self, bot_id: &str) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(err)?;
         let updated = tx
@@ -458,6 +475,7 @@ impl Store {
             return Err(format!("unknown bot {bot_id}"));
         }
         tx.execute("DELETE FROM messages WHERE bot_id = ?1", params![bot_id]).map_err(err)?;
+        tx.execute(RESET_INJECTED, params![bot_id]).map_err(err)?;
         tx.commit().map_err(err)
     }
 
@@ -509,15 +527,30 @@ impl Store {
         self.conn.query_row(&sql, [bot_id], |r| r.get(0)).map_err(err)
     }
 
-    /// `None` makes the next run on `provider` start a fresh session.
+    /// `None` makes the next run on `provider` start a fresh session (and
+    /// drops that provider's `injected` record).
     pub fn set_session_id(&self, bot_id: &str, provider: Provider, session_id: Option<&str>) -> Result<(), String> {
-        self.update_bot(bot_id, &format!("{} = ?2", session_column(provider)), &[&session_id])
+        if session_id.is_some() {
+            return self.update_bot(bot_id, &format!("{} = ?2", session_column(provider)), &[&session_id]);
+        }
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        self.update_bot(bot_id, &format!("{} = NULL", session_column(provider)), &[])?;
+        tx.execute(
+            "UPDATE bot_memory SET injected = json_remove(injected, '$.' || ?2)
+             WHERE bot_id = ?1 AND json_valid(injected)",
+            params![bot_id, to_text(&provider)],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
     }
 
     /// Makes the next run on any provider start fresh, e.g. after the bot's
-    /// instructions change.
+    /// instructions change. Also clears the `injected` record.
     pub fn forget_sessions(&self, bot_id: &str) -> Result<(), String> {
-        self.update_bot(bot_id, "claude_session_id = NULL, codex_session_id = NULL, antigravity_session_id = NULL", &[])
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        self.update_bot(bot_id, "claude_session_id = NULL, codex_session_id = NULL, antigravity_session_id = NULL", &[])?;
+        tx.execute(RESET_INJECTED, params![bot_id]).map_err(err)?;
+        tx.commit().map_err(err)
     }
 
     /// Returns whether the flag changed.
@@ -826,7 +859,7 @@ impl Store {
 
     /// The `# Memory` section for the system prompt (R15); `""` when empty.
     /// Doesn't look at `config.memory` (the caller does, TASK-004).
-    #[allow(dead_code)] // Used by TASK-004.
+    #[allow(dead_code)] // Tests; `memory_for_turn` builds the same block.
     pub fn memory_block(&self, bot_id: &str) -> Result<String, String> {
         Ok(memory::block(&self.memory(bot_id)?))
     }
@@ -1118,7 +1151,7 @@ impl Store {
     }
 
     /// Undo snapshots, newest first.
-    #[allow(dead_code)] // Used by TASK-004/006.
+    #[allow(dead_code)] // Used by TASK-006.
     pub fn memory_revisions(&self, bot_id: &str) -> Result<Vec<MemoryRevision>, String> {
         self.memory_bot(bot_id)?;
         self.conn
@@ -1180,6 +1213,94 @@ impl Store {
         bump_memory(&tx, bot_id, None, now)?;
         tx.commit().map_err(err)?;
         self.memory(bot_id)
+    }
+
+    /// What each provider's current session has seen of memory
+    /// (`bot_memory.injected`, provider label → version). Empty without a
+    /// row; bad JSON reads as empty (logged).
+    pub fn memory_injected(&self, bot_id: &str) -> Result<BTreeMap<String, i64>, String> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT injected FROM bot_memory WHERE bot_id = ?1", [bot_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        let Some(json) = json else { return Ok(BTreeMap::new()) };
+        Ok(serde_json::from_str(&json).unwrap_or_else(|e| {
+            log_memory(format!("memory {bot_id}: bad injected record {json:?}, reading it as empty: {e}"));
+            BTreeMap::new()
+        }))
+    }
+
+    /// Records that `provider`'s session has seen memory `version`.
+    /// Bookkeeping only: no version bump, revision, `updated_at` or event.
+    pub fn set_memory_injected(&self, bot_id: &str, provider: Provider, version: i64) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        ensure_memory_row(&tx, bot_id, now_ms())?;
+        tx.execute(
+            "UPDATE bot_memory SET injected = json_set(
+                CASE WHEN json_valid(injected) AND json_type(injected) = 'object' THEN injected ELSE '{}' END,
+                '$.' || ?2, ?3)
+             WHERE bot_id = ?1",
+            params![bot_id, to_text(&provider), version],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// What one turn on `provider` sends (TASK-004, plan B.4): the `# Memory`
+    /// block and, when `resume`, the `<memory_update>` for the changes the
+    /// user made since that session last saw memory (`memory::update_block`).
+    /// Doesn't look at `config.memory` (the caller does).
+    pub fn memory_for_turn(&self, bot_id: &str, provider: Provider, resume: bool) -> Result<TurnMemory, String> {
+        let memory = self.memory(bot_id)?;
+        let block = memory::block(&memory);
+        let version = memory.version;
+        if !resume {
+            return Ok(TurnMemory { version, block, update: None });
+        }
+        let update = match self.memory_injected(bot_id)?.get(&to_text(&provider)).copied() {
+            None => memory::update_block(memory::UpdateBase::Unknown, &memory),
+            Some(seen) if seen >= version => None,
+            Some(seen) => self.memory_update_since(bot_id, seen, &memory)?,
+        };
+        Ok(TurnMemory { version, block, update })
+    }
+
+    /// `memory_for_turn` for a session that saw version `seen` (< current).
+    /// Each revision holds the memory as it was at its `version`, saved just
+    /// before the change to the next one, so the revision at `seen` is what
+    /// the session saw and the ones after it are every change since.
+    fn memory_update_since(&self, bot_id: &str, seen: i64, memory: &Memory) -> Result<Option<String>, String> {
+        let revs: Vec<(i64, String, String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT version, reason, summary, items FROM bot_memory_revisions
+                 WHERE bot_id = ?1 AND version >= ?2 ORDER BY id",
+            )
+            .map_err(err)?
+            .query_map(params![bot_id, seen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)?;
+        let Some((first_version, _, summary, items)) = revs.first() else {
+            return Ok(memory::update_block(memory::UpdateBase::Lost, memory));
+        };
+        if *first_version != seen {
+            return Ok(memory::update_block(memory::UpdateBase::Lost, memory));
+        }
+        let by_user = revs.iter().any(|(_, reason, ..)| {
+            matches!(RevisionReason::parse(reason), RevisionReason::User | RevisionReason::Clear)
+        });
+        if !by_user {
+            return Ok(None);
+        }
+        match serde_json::from_str::<Vec<MemoryItem>>(items) {
+            Ok(items) => Ok(memory::update_block(memory::UpdateBase::Seen { summary, items: &items }, memory)),
+            Err(e) => {
+                log_memory(format!("memory {bot_id}: bad snapshot of version {seen}, sending all of memory: {e}"));
+                Ok(memory::update_block(memory::UpdateBase::Lost, memory))
+            }
+        }
     }
 
     /// User/agent messages not folded into memory yet, oldest first: newer
@@ -2118,6 +2239,216 @@ mod tests {
     }
 
     /// What `log_memory` wrote on this thread since the last call.
+    // TASK-004: what sessions saw of memory, and what a turn sends.
+
+    fn injected(store: &Store, bot_id: &str) -> Vec<(String, i64)> {
+        store.memory_injected(bot_id).unwrap().into_iter().collect()
+    }
+
+    fn see(store: &Store, provider: Provider) {
+        let version = store.memory("a").unwrap().version;
+        store.set_memory_injected("a", provider, version).unwrap();
+    }
+
+    fn update(store: &Store, provider: Provider) -> Option<String> {
+        store.memory_for_turn("a", provider, true).unwrap().update
+    }
+
+    #[test]
+    fn injected_is_bookkeeping_only() {
+        let mut store = memory_store();
+        // A bot with no memory row: recording makes one that still reads as never written.
+        store.set_memory_injected("b", Provider::Claude, 0).unwrap();
+        assert_eq!(injected(&store, "b"), [("claude".to_string(), 0)]);
+        let empty = store.memory("b").unwrap();
+        assert_eq!((empty.version, empty.updated_at), (0, None));
+
+        add(&mut store, "Alpha");
+        let before = store.memory("a").unwrap();
+        let revisions = count(&store, "bot_memory_revisions", "a");
+        store.set_memory_injected("a", Provider::Claude, 3).unwrap();
+        store.set_memory_injected("a", Provider::Codex, 2).unwrap();
+        store.set_memory_injected("a", Provider::Claude, 1).unwrap();
+        assert_eq!(injected(&store, "a"), [("claude".to_string(), 1), ("codex".to_string(), 2)]);
+        assert_eq!(store.memory("a").unwrap(), before, "version and updated_at unchanged");
+        assert_eq!(count(&store, "bot_memory_revisions", "a"), revisions);
+        assert!(injected(&store, "b").iter().all(|(p, _)| p == "claude"), "other bots untouched");
+
+        // A corrupt record reads as empty (logged) and is rewritten on the next record.
+        store.conn.execute("UPDATE bot_memory SET injected = 'not json' WHERE bot_id = 'a'", []).unwrap();
+        take_log();
+        assert!(injected(&store, "a").is_empty());
+        assert!(take_log()[0].starts_with("memory a: bad injected record"));
+        store.set_memory_injected("a", Provider::Antigravity, 4).unwrap();
+        assert_eq!(injected(&store, "a"), [("antigravity".to_string(), 4)]);
+    }
+
+    #[test]
+    fn forgetting_sessions_resets_injected() {
+        let mut store = memory_store();
+        add(&mut store, "Alpha");
+        let all = |store: &Store| {
+            for p in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+                store.set_memory_injected("a", p, 1).unwrap();
+            }
+        };
+        all(&store);
+        store.set_session_id("a", Provider::Claude, Some("x")).unwrap();
+        assert_eq!(injected(&store, "a").len(), 3, "a saved session id leaves the record alone");
+        store.set_session_id("a", Provider::Claude, None).unwrap();
+        assert_eq!(injected(&store, "a"), [("antigravity".to_string(), 1), ("codex".to_string(), 1)]);
+        assert_eq!(store.session_id("a", Provider::Claude).unwrap(), None);
+        store.forget_sessions("a").unwrap();
+        assert!(injected(&store, "a").is_empty());
+        all(&store);
+        store.set_session_id("a", Provider::Codex, Some("t")).unwrap();
+        store.clear_messages("a").unwrap();
+        assert!(injected(&store, "a").is_empty());
+        assert_eq!(store.session_id("a", Provider::Codex).unwrap(), None);
+        assert_eq!(store.memory("a").unwrap().items.len(), 1, "Clear History keeps memory");
+        // Bots without a memory row, and unknown bots, behave as before.
+        store.forget_sessions("b").unwrap();
+        store.set_session_id("b", Provider::Claude, None).unwrap();
+        assert!(store.forget_sessions("nope").is_err());
+        assert!(store.set_session_id("nope", Provider::Claude, None).is_err());
+    }
+
+    #[test]
+    fn memory_for_turn_new_session_has_block_and_no_update() {
+        let mut store = memory_store();
+        let empty = store.memory_for_turn("a", Provider::Claude, false).unwrap();
+        assert_eq!(empty, TurnMemory { version: 0, block: String::new(), update: None });
+        add(&mut store, "Alpha");
+        see(&store, Provider::Claude);
+        add(&mut store, "Beta");
+        let turn = store.memory_for_turn("a", Provider::Claude, false).unwrap();
+        assert_eq!(turn.block, store.memory_block("a").unwrap());
+        assert!(turn.block.contains("- (fact) Beta"));
+        assert_eq!(turn.version, store.memory("a").unwrap().version);
+        assert_eq!(turn.update, None, "a new session gets everything in # Memory");
+        assert!(store.memory_for_turn("nope", Provider::Claude, false).is_err());
+    }
+
+    #[test]
+    fn memory_for_turn_resume_user_edit_sends_form1() {
+        let mut store = memory_store();
+        let f1 = add(&mut store, "F1");
+        add(&mut store, "F2");
+        see(&store, Provider::Claude);
+        assert_eq!(update(&store, Provider::Claude), None, "nothing changed");
+        store.delete_memory_item("a", &f1.id).unwrap();
+        let turn = store.memory_for_turn("a", Provider::Claude, true).unwrap();
+        assert_eq!(
+            turn.update.as_deref(),
+            Some(format!("<memory_update>\n{}\nRemoved:\n- (fact) F1\n</memory_update>", memory::UPDATE_CHANGED).as_str())
+        );
+        // Once the CLI took the turn, the next one has nothing to say.
+        store.set_memory_injected("a", Provider::Claude, turn.version).unwrap();
+        assert_eq!(update(&store, Provider::Claude), None);
+        // Each provider keeps its own record: Codex never saw anything yet.
+        see(&store, Provider::Codex);
+        let f3 = add(&mut store, "F3");
+        store.update_memory_item("a", &f3.id, &patch(Some("F3 v2"), Some(MemoryKind::Decision), None), None).unwrap();
+        store.set_memory_summary("a", "Plans Q1.", None).unwrap();
+        let both = format!(
+            "<memory_update>\n{}\nAdded:\n- (decision) F3 v2\nSummary now:\nPlans Q1.\n</memory_update>",
+            memory::UPDATE_CHANGED
+        );
+        assert_eq!(update(&store, Provider::Claude).as_deref(), Some(both.as_str()));
+        assert_eq!(update(&store, Provider::Codex).as_deref(), Some(both.as_str()));
+        // Pin-only and net-zero changes say nothing.
+        see(&store, Provider::Claude);
+        store.update_memory_item("a", &f3.id, &patch(None, None, Some(true)), None).unwrap();
+        let tmp = add(&mut store, "Gone again");
+        store.delete_memory_item("a", &tmp.id).unwrap();
+        assert_eq!(update(&store, Provider::Claude), None);
+        // Restoring an undo snapshot is a user change too.
+        store.set_memory_summary("a", "Plans Q2.", None).unwrap();
+        see(&store, Provider::Claude);
+        let undo = store.memory_revisions("a").unwrap()[0].id;
+        store.restore_memory_revision("a", undo).unwrap();
+        assert_eq!(
+            update(&store, Provider::Claude),
+            Some(format!("<memory_update>\n{}\nSummary now:\nPlans Q1.\n</memory_update>", memory::UPDATE_CHANGED))
+        );
+    }
+
+    #[test]
+    fn memory_for_turn_ignores_auto_changes() {
+        let mut store = memory_store();
+        add(&mut store, "User fact");
+        see(&store, Provider::Claude);
+        add_auto(&mut store, "Auto fact", 2);
+        assert_eq!(update(&store, Provider::Claude), None, "summarizer changes don't reach a live session");
+        // A user edit after it: the net change, auto fact included.
+        add(&mut store, "Typed fact");
+        let text = update(&store, Provider::Claude).unwrap();
+        assert!(text.contains("Added:\n- (fact) Typed fact\n- (fact) Auto fact\n"), "{text}");
+    }
+
+    #[test]
+    fn memory_for_turn_lost_and_unknown() {
+        let mut store = memory_store();
+        add(&mut store, "Alpha");
+        let all = |store: &Store| format!("<memory_update>\n{}\n\n{}</memory_update>", memory::UPDATE_ALL, store.memory_block("a").unwrap());
+        let cleared = format!("<memory_update>\n{}\n</memory_update>", memory::UPDATE_CLEARED);
+        // No record (a session from before this version) with memory: all of it, once.
+        assert_eq!(update(&store, Provider::Claude), Some(all(&store)));
+        // No record and empty memory: nothing.
+        let b = store.memory_for_turn("b", Provider::Claude, true).unwrap();
+        assert_eq!(b.update, None);
+        // A record at or past the current version: nothing.
+        see(&store, Provider::Claude);
+        assert_eq!(update(&store, Provider::Claude), None);
+        let v = store.memory("a").unwrap().version;
+        store.set_memory_injected("a", Provider::Claude, v + 5).unwrap();
+        assert_eq!(update(&store, Provider::Claude), None);
+        // More than 10 changes since: the snapshot it saw is purged → Form 2.
+        see(&store, Provider::Claude);
+        for n in 0..11 {
+            add(&mut store, &format!("More {n}"));
+        }
+        assert_eq!(update(&store, Provider::Claude), Some(all(&store)));
+        // Exactly 10 changes since still lists them.
+        let mut store = memory_store();
+        add(&mut store, "Alpha");
+        see(&store, Provider::Claude);
+        for n in 0..10 {
+            add(&mut store, &format!("More {n}"));
+        }
+        assert!(update(&store, Provider::Claude).unwrap().contains("Added:\n"));
+        // Forget after recording → Form 3; Forget then a new fact → Form 1.
+        see(&store, Provider::Claude);
+        store.forget_memory("a").unwrap();
+        assert_eq!(update(&store, Provider::Claude), Some(cleared.clone()));
+        add(&mut store, "Fresh");
+        let text = update(&store, Provider::Claude).unwrap();
+        assert!(text.contains("Added:\n- (fact) Fresh\nRemoved:\n- (fact) More 9\n"), "{text}");
+        // Lost snapshot and empty memory now → Form 3.
+        see(&store, Provider::Claude);
+        for n in 0..11 {
+            store.set_memory_summary("a", &format!("S{n}"), None).unwrap();
+        }
+        store.forget_memory("a").unwrap();
+        assert_eq!(update(&store, Provider::Claude), Some(cleared));
+        // A snapshot that can't be read → Form 2 (logged).
+        see(&store, Provider::Claude);
+        add(&mut store, "Beta");
+        store.conn.execute("UPDATE bot_memory_revisions SET items = 'oops' WHERE bot_id = 'a'", []).unwrap();
+        take_log();
+        assert_eq!(update(&store, Provider::Claude), Some(all(&store)));
+        assert!(take_log()[0].contains("bad snapshot"));
+    }
+
+    #[test]
+    fn memory_for_turn_fails_when_memory_unreadable() {
+        let mut store = memory_store();
+        add(&mut store, "Alpha");
+        store.conn.execute_batch("ALTER TABLE bot_memory_items RENAME TO x").unwrap();
+        assert!(store.memory_for_turn("a", Provider::Claude, false).is_err());
+        assert!(store.memory_for_turn("a", Provider::Claude, true).is_err());
+    }
+
     fn take_log() -> Vec<String> {
         MEMORY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
     }

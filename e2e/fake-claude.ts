@@ -19,6 +19,8 @@
 // (`--input-format stream-json`).
 //
 // Every call's arguments are appended to FAKE_CLAUDE_LOG (JSON lines) if set.
+// Every `-p` call's arguments and prompt are appended to FAKE_CLAUDE_PROMPTS
+// (JSON lines of {args, prompt}) if set.
 
 import { appendFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -60,6 +62,7 @@ if (args[0] !== "-p") {
 const stdin = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const readLine = async () => JSON.parse((await stdin.next()).value as string);
 const prompt: string = (await readLine()).message.content;
+if (process.env.FAKE_CLAUDE_PROMPTS) appendFileSync(process.env.FAKE_CLAUDE_PROMPTS, JSON.stringify({ args, prompt }) + "\n");
 const sessionId = flag("--session-id") ?? flag("--resume") ?? randomUUID();
 out({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", tools: [], model: "fake" });
 

@@ -130,6 +130,98 @@ pub fn block(memory: &Memory) -> String {
     out
 }
 
+// The `<memory_update>` block (TASK-004, PRD B.5): what a resumed session
+// is told when the user changed memory since it last saw it.
+
+/// First line of Form 1 (the list of changes).
+pub const UPDATE_CHANGED: &str =
+    "The user changed what you remember. Where this differs from what you were told before, this is right.";
+/// First line of Form 2 (all of memory, replacing what the session was told).
+pub const UPDATE_ALL: &str =
+    "The user changed what you remember. This is all of it now and replaces what you were told before.";
+/// The whole of Form 3 (memory is empty now).
+pub const UPDATE_CLEARED: &str =
+    "The user cleared what you remember. Don't rely on the earlier # Memory section any more.";
+
+/// What a resumed session last saw of memory.
+#[derive(Debug, Clone, Copy)]
+pub enum UpdateBase<'a> {
+    /// The memory as the session last saw it (an undo snapshot).
+    Seen { summary: &'a str, items: &'a [MemoryItem] },
+    /// The session saw an older version whose snapshot is gone (more than
+    /// `MAX_REVISIONS` changes since, or Forget without undo).
+    Lost,
+    /// No record of what the session saw (it started before TASK-004).
+    Unknown,
+}
+
+fn wrap_update(first_line: &str, body: &str) -> String {
+    format!("<memory_update>\n{first_line}\n{body}</memory_update>")
+}
+
+fn all_update(current: &Memory) -> String {
+    wrap_update(UPDATE_ALL, &format!("\n{}", block(current)))
+}
+
+fn fact_line(item: &MemoryItem) -> String {
+    format!("- ({}) {}", item.kind.label(), item.text)
+}
+
+/// Plan A.4: the `<memory_update>` for a resumed session, or `None` when there
+/// is nothing the model would see (no change, pin-only, or a net-zero one).
+/// Form 1 lists the changes from `base`; Form 2 sends the whole block when
+/// `base` isn't known or Form 1 would be longer than `MAX_BLOCK_CHARS`;
+/// Form 3 says memory was cleared.
+pub fn update_block(base: UpdateBase, current: &Memory) -> Option<String> {
+    let empty = current.summary.is_empty() && current.items.is_empty();
+    let (base_summary, base_items) = match base {
+        UpdateBase::Unknown if empty => return None,
+        UpdateBase::Unknown => return Some(all_update(current)),
+        UpdateBase::Lost if empty => return Some(wrap_update(UPDATE_CLEARED, "")),
+        UpdateBase::Lost => return Some(all_update(current)),
+        UpdateBase::Seen { summary, items } => (summary, items),
+    };
+    let base_empty = base_summary.is_empty() && base_items.is_empty();
+    if empty {
+        return (!base_empty).then(|| wrap_update(UPDATE_CLEARED, ""));
+    }
+    let find = |items: &'_ [MemoryItem], id: &str| items.iter().position(|i| i.id == id);
+    let mut added = String::new();
+    let mut changed = String::new();
+    for item in &current.items {
+        match find(base_items, &item.id).map(|n| &base_items[n]) {
+            None => added += &format!("{}\n", fact_line(item)),
+            Some(old) if old.text != item.text || old.kind != item.kind => {
+                changed += &format!("{} (was: ({}) {})\n", fact_line(item), old.kind.label(), old.text)
+            }
+            Some(_) => {}
+        }
+    }
+    let removed: String =
+        base_items.iter().filter(|i| find(&current.items, &i.id).is_none()).map(|i| format!("{}\n", fact_line(i))).collect();
+    let summary = match (base_summary == current.summary, current.summary.is_empty()) {
+        (true, _) => String::new(),
+        (false, true) => "The summary was cleared.\n".to_string(),
+        (false, false) => format!("Summary now:\n{}\n", current.summary),
+    };
+    let mut body = String::new();
+    for (label, lines) in [("Added:\n", &added), ("Changed:\n", &changed), ("Removed:\n", &removed)] {
+        if !lines.is_empty() {
+            body += label;
+            body += lines;
+        }
+    }
+    body += &summary;
+    if body.is_empty() {
+        return None;
+    }
+    let update = wrap_update(UPDATE_CHANGED, &body);
+    if update.chars().count() > MAX_BLOCK_CHARS {
+        return Some(all_update(current));
+    }
+    Some(update)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +371,109 @@ mod tests {
         }
         // A short low-priority fact fills the leftover space.
         assert_eq!(*lines.last().unwrap(), "- (fact) tiny");
+    }
+
+    fn fact(id: &str, kind: MemoryKind, text: &str) -> MemoryItem {
+        MemoryItem { kind, ..item(id, false, MemorySource::User, 2, 1, text) }
+    }
+
+    fn mem(summary: &str, items: Vec<MemoryItem>) -> Memory {
+        Memory { summary: summary.into(), items, ..Memory::default() }
+    }
+
+    #[test]
+    fn update_form1_lists_added_changed_removed_and_summary() {
+        use MemoryKind::{Decision, Fact, Preference};
+        let base = [fact("a", Fact, "Alpha"), fact("b", Decision, "Use Postgres for the reporting DB."), fact("c", Fact, "Team lead is An.")];
+        let current = mem(
+            "S2",
+            vec![fact("d", Preference, "Always answer in Vietnamese."), fact("a", Fact, "Alpha"), fact("c", Fact, "Team lead is Binh.")],
+        );
+        let update = update_block(UpdateBase::Seen { summary: "S1", items: &base }, &current).unwrap();
+        assert_eq!(
+            update,
+            "<memory_update>\n\
+             The user changed what you remember. Where this differs from what you were told before, this is right.\n\
+             Added:\n\
+             - (preference) Always answer in Vietnamese.\n\
+             Changed:\n\
+             - (fact) Team lead is Binh. (was: (fact) Team lead is An.)\n\
+             Removed:\n\
+             - (decision) Use Postgres for the reporting DB.\n\
+             Summary now:\n\
+             S2\n\
+             </memory_update>"
+        );
+        // Only the parts that have lines, in order.
+        let only_removed = update_block(UpdateBase::Seen { summary: "S2", items: &base[..2] }, &mem("S2", vec![base[0].clone()])).unwrap();
+        assert_eq!(
+            only_removed,
+            format!("<memory_update>\n{UPDATE_CHANGED}\nRemoved:\n- (decision) Use Postgres for the reporting DB.\n</memory_update>")
+        );
+        // Empty base (memory was empty when the session started): everything is Added.
+        let first = update_block(UpdateBase::Seen { summary: "", items: &[] }, &mem("", vec![base[0].clone()])).unwrap();
+        assert_eq!(first, format!("<memory_update>\n{UPDATE_CHANGED}\nAdded:\n- (fact) Alpha\n</memory_update>"));
+    }
+
+    #[test]
+    fn update_summary_cleared_and_kind_change() {
+        use MemoryKind::{Fact, Preference};
+        let base = [fact("a", Preference, "Short answers.")];
+        let current = mem("", vec![fact("a", Fact, "Short answers.")]);
+        assert_eq!(
+            update_block(UpdateBase::Seen { summary: "Old summary", items: &base }, &current).unwrap(),
+            format!(
+                "<memory_update>\n{UPDATE_CHANGED}\nChanged:\n- (fact) Short answers. (was: (preference) Short answers.)\n\
+                 The summary was cleared.\n</memory_update>"
+            )
+        );
+        let summary_only = update_block(UpdateBase::Seen { summary: "", items: &base }, &mem("New\nlines", base.to_vec())).unwrap();
+        assert_eq!(summary_only, format!("<memory_update>\n{UPDATE_CHANGED}\nSummary now:\nNew\nlines\n</memory_update>"));
+    }
+
+    #[test]
+    fn update_none_for_pin_only_and_net_zero() {
+        let base = [fact("a", MemoryKind::Fact, "Alpha")];
+        let pinned = MemoryItem { pinned: true, importance: 3, ..base[0].clone() };
+        assert_eq!(update_block(UpdateBase::Seen { summary: "S", items: &base }, &mem("S", vec![pinned])), None);
+        assert_eq!(update_block(UpdateBase::Seen { summary: "S", items: &base }, &mem("S", base.to_vec())), None);
+        assert_eq!(update_block(UpdateBase::Seen { summary: "", items: &[] }, &Memory::default()), None);
+    }
+
+    #[test]
+    fn update_unknown_lost_and_cleared_forms() {
+        let current = mem("S", vec![fact("a", MemoryKind::Fact, "Alpha")]);
+        let all = format!("<memory_update>\n{UPDATE_ALL}\n\n{}</memory_update>", block(&current));
+        let cleared = format!("<memory_update>\n{UPDATE_CLEARED}\n</memory_update>");
+        assert_eq!(update_block(UpdateBase::Unknown, &Memory::default()), None);
+        assert_eq!(update_block(UpdateBase::Unknown, &current).unwrap(), all);
+        assert!(all.contains("\n\n# Memory\nWhat you remember") && all.ends_with("- (fact) Alpha\n</memory_update>"));
+        assert_eq!(update_block(UpdateBase::Lost, &Memory::default()).unwrap(), cleared);
+        assert_eq!(update_block(UpdateBase::Lost, &current).unwrap(), all);
+        let base = current.items.clone();
+        assert_eq!(update_block(UpdateBase::Seen { summary: "S", items: &base }, &Memory::default()).unwrap(), cleared);
+        assert_eq!(update_block(UpdateBase::Seen { summary: "S", items: &[] }, &Memory::default()).unwrap(), cleared);
+        assert_eq!(
+            cleared,
+            "<memory_update>\nThe user cleared what you remember. Don't rely on the earlier # Memory section any more.\n</memory_update>"
+        );
+    }
+
+    #[test]
+    fn update_falls_back_to_all_when_long() {
+        let facts = |p: &str| -> Vec<MemoryItem> {
+            (0..60).map(|n| fact(&format!("{p}{n}"), MemoryKind::Fact, &format!("{p}{n:02}{}", "x".repeat(296)))).collect()
+        };
+        let base = facts("old");
+        let current = mem("", facts("new"));
+        let update = update_block(UpdateBase::Seen { summary: "", items: &base }, &current).unwrap();
+        assert!(update.starts_with(&format!("<memory_update>\n{UPDATE_ALL}\n\n# Memory\n")), "Form 2");
+        assert!(!update.contains("Removed:"));
+        let header = format!("<memory_update>\n{UPDATE_ALL}\n\n</memory_update>").chars().count();
+        assert!(update.chars().count() <= MAX_BLOCK_CHARS + header);
+        // A short change list stays Form 1.
+        let small = update_block(UpdateBase::Seen { summary: "", items: &base }, &mem("", base[1..].to_vec())).unwrap();
+        assert!(small.contains("Removed:\n- (fact) old00"));
     }
 
     #[test]
