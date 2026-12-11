@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, noopSummarizer, send, waitForRunEnd, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -87,14 +87,16 @@ async function clearChat(browser: Browser, name: string) {
   await contextMenu(browser, name, "Clear History");
   await waitForText(browser, `Delete all messages with ${name}?`);
   await browser.$('//*[@role="alertdialog"]//button[normalize-space()="Clear History"]').click();
-  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true });
+  // It saves memory first (TASK-006), then clears and closes.
+  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true, timeout: 15_000 });
 }
 
 test("Claude: memory starts every new session, survives Clear History, reaches a live session once, and the switch turns it off", async () => {
   const name = "Memo Bot";
   const log = join(dataDir, "claude-calls.jsonl");
   const prompts = join(dataDir, "claude-prompts.jsonl");
-  const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_PROMPTS: prompts });
+  // Clear History saves memory first (TASK-006); here it learns nothing.
+  const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_PROMPTS: prompts, ...noopSummarizer(dataDir) });
   const runs = () => lines<Run>(prompts).filter((r) => !r.args.includes("--json-schema"));
   const last = () => runs().at(-1)!;
   try {

@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, NOOP_SUMMARIZER, send, waitForRunEnd, waitForText } from "./app.ts";
 
 // ---------- exact texts (e2e-cases.md) ----------
 const MARKER = "You keep the long-term memory of a bot in Kbot.";
@@ -219,7 +219,11 @@ async function open(fake: object) {
     revisions: () => query("SELECT reason FROM bot_memory_revisions WHERE bot_id = ?", botId).map((r) => r.reason),
     config: () => JSON.parse(String(query("SELECT config FROM bots WHERE id = ?", botId)[0].config)) as Record<string, unknown>,
     saveConfig: (patch: Record<string, unknown>) => invoke(browser, "update_bot_config", { botId, config: { ...c.config(), ...patch } }),
-    chatText: async () => (await browser.execute(() => (document.querySelector("main") ?? document.body).innerText)) as string,
+    /** The chat's messages only (not the composer's "/" menu, which can list /memory). */
+    chatText: async () =>
+      (await browser.execute(
+        () => (document.querySelector('[role="log"][aria-label="Messages"]') ?? document.querySelector("main") ?? document.body).innerText,
+      )) as string,
     bodyText: async () => (await browser.execute(() => document.body.innerText)) as string,
 
     /** PRE-BOT-C: New bot, onboarding through "Chat with me" until "Setup complete"; memory empty. */
@@ -721,10 +725,15 @@ test("TC-005-29: an automatic update sends no <memory_update>; the next new sess
     assert.ok(!r6.args.includes("--session-id"));
     assert.ok(!r6.prompt.includes("<memory_update>"));
 
+    // Clear History saves m6 into memory first (TASK-006); here the
+    // summarizer learns nothing from it, so memory stays as the Given left it.
+    c.fake(NOOP_SUMMARIZER);
     await contextMenu(c.browser, c.name, "Clear History");
     await waitForText(c.browser, `Delete all messages with ${c.name}?`);
     await c.browser.$('//*[@role="alertdialog"]//button[normalize-space()="Clear History"]').click();
-    await c.browser.$('[role="alertdialog"]').waitForExist({ reverse: true });
+    await c.browser.$('[role="alertdialog"]').waitForExist({ reverse: true, timeout: 15_000 });
+    assert.equal(c.sums().length, 1, "Clear History's flush");
+    assert.ok(c.sums()[0].prompt.includes("User: m6"), "the flush held m6");
     const { r } = await c.SEND("hello");
     const msgs = await c.messages();
     assert.deepEqual(
@@ -748,5 +757,5 @@ test("TC-005-29: an automatic update sends no <memory_update>; the next new sess
     const m = await c.memory();
     assert.equal(m.summary, "User is testing Kbot memory.", "Clear History keeps memory");
     assert.ok(m.items.some((i) => i.text === "The user is testing Kbot."));
-    assert.equal(c.sums().length, 0, "no summarizer call since the Given");
+    assert.equal(c.sums().length, 1, "no summarizer call since the Given but Clear History's flush");
   }));

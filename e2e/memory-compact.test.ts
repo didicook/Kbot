@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, NOOP_SUMMARIZER, send, waitForRunEnd, waitForText } from "./app.ts";
 
 const MARKER = "You keep the long-term memory of a bot in Kbot.";
 
@@ -187,7 +187,8 @@ async function clearChat(browser: Browser, name: string) {
   await contextMenu(browser, name, "Clear History");
   await waitForText(browser, `Delete all messages with ${name}?`);
   await browser.$('//*[@role="alertdialog"]//button[normalize-space()="Clear History"]').click();
-  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true });
+  // It saves memory first (TASK-006), then clears and closes.
+  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true, timeout: 15_000 });
 }
 
 test("after the 5th reply memory updates in the background with one Haiku call; the live session isn't told, the next one is", async () => {
@@ -230,15 +231,21 @@ test("after the 5th reply memory updates in the background with one Haiku call; 
     const m6 = app.chats().at(-1)!;
     assert.ok(m6.prompt.endsWith("msg 6") && at(m6.args, "--resume"));
     assert.ok(!m6.prompt.includes("<memory_update>"));
-    // After Clear History the next new session's # Memory holds it.
+    // After Clear History the next new session's # Memory holds it. Clear
+    // History first saves msg 6 into memory (TASK-006); the summarizer
+    // learns nothing new from it here.
+    app.fake(NOOP_SUMMARIZER);
     await clearChat(app.browser, name);
+    const flushed = app.summarizer();
+    assert.equal(flushed.length, 2, "one more call: Clear History's flush");
+    assert.ok(flushed[1].prompt.endsWith("User: msg 6\n\nBot: Fake reply to: msg 6"), flushed[1].prompt);
     await app.turn("msg 7");
     const m7 = app.chats().at(-1)!;
     assert.ok(at(m7.args, "--session-id") && !at(m7.args, "--resume"));
     const sp = at(m7.args, "--system-prompt")!;
     assert.ok(sp.includes("## Summary\nFake summary of 10 messages. Last: msg 5\n"), sp);
     assert.ok(sp.includes("- (fact) Talked about: msg 5\n"), sp);
-    assert.equal(app.summarizer().length, 1, "still one call");
+    assert.equal(app.summarizer().length, 2, "no call for msg 7");
   } finally {
     await app.session.close();
   }

@@ -3,6 +3,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { remote } from "webdriverio";
 
@@ -18,6 +19,22 @@ export const FAKE_CLAUDE = join(import.meta.dirname, "fake-claude.ts");
 
 /** Stands in for the Antigravity CLI (`agy`); see the file for the env vars it reads. */
 export const FAKE_AGY = join(import.meta.dirname, "fake-agy.ts");
+
+/**
+ * A summarizer reply (fake-claude's FAKE_CLAUDE_MEMORY) that changes nothing:
+ * an empty summary keeps the current one and no ops leave the facts, so only
+ * the watermark moves (no version bump, no revision). Clear History saves
+ * memory first (TASK-006), so suites that clear a chat but don't test memory
+ * use it.
+ */
+export const NOOP_SUMMARIZER = { mode: "ok", ops: { summary: "", add: [], update: [], remove: [] } };
+
+/** Writes `NOOP_SUMMARIZER` into `dataDir` and returns the env that points fake-claude at it. */
+export function noopSummarizer(dataDir: string): Record<string, string> {
+  const file = join(dataDir, "fake-memory-noop.json");
+  writeFileSync(file, JSON.stringify(NOOP_SUMMARIZER));
+  return { FAKE_CLAUDE_MEMORY: file };
+}
 
 /**
  * Starts the app with its database in `dataDir` and opens a WebDriver session

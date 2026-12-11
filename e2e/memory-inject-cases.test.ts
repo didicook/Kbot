@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, noopSummarizer, send, waitForRunEnd, waitForText } from "./app.ts";
 
 // ---------- exact texts (e2e-cases.md "Exact texts") ----------
 const INTRO =
@@ -50,6 +50,8 @@ function open(t: TestContext) {
     FAKE_CLAUDE_PROMPTS: files.claudePrompts,
     FAKE_AGY_LOG: files.agyLog,
     FAKE_AGY_SESSIONS: files.agySessions,
+    // Clear History saves memory first (TASK-006); here it learns nothing.
+    ...noopSummarizer(dataDir),
   });
 }
 
@@ -158,8 +160,11 @@ async function invoke<T>(browser: Browser, cmd: string, args: object = {}): Prom
 }
 
 /** The chat's text (the main section). */
+/** The chat's messages only (not the composer's "/" menu, which can list /memory). */
 const chatText = async (browser: Browser) =>
-  (await browser.execute(() => (document.querySelector("main") ?? document.body).innerText)) as string;
+  (await browser.execute(
+    () => (document.querySelector('[role="log"][aria-label="Messages"]') ?? document.querySelector("main") ?? document.body).innerText,
+  )) as string;
 
 /** PRE-BOT-C / PRE-BOT-A: New bot, then onboarding as a chat bot until "Setup complete". */
 async function newChatBot(browser: Browser, name: string, image = "bot01") {
@@ -228,7 +233,8 @@ async function clearHistory(browser: Browser, name: string) {
   await contextMenu(browser, name, "Clear History");
   await waitForText(browser, `Delete all messages with ${name}?`);
   await browser.$('//*[@role="alertdialog"]//button[normalize-space()="Clear History"]').click();
-  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true });
+  // It saves memory first (TASK-006), then clears and closes.
+  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true, timeout: 15_000 });
 }
 
 // ================= A. Memory in a new session (AC-1, AC-2) =================

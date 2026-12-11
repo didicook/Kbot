@@ -133,6 +133,19 @@ export interface Backend {
    * "Update now" and before Clear History.
    */
   flushMemory(botId: string): Promise<void>;
+  /**
+   * Undo (TASK-006): memory as it was before the latest change (any: an
+   * edit, `/remember`, Update now, an automatic update), one step further
+   * back on each call, up to 10. Rejects `Nothing to undo.` or, with a stale
+   * `expectedVersion`, `MEMORY_CHANGED`. The watermark doesn't move back.
+   */
+  undoMemory(botId: string, expectedVersion?: number): Promise<Memory>;
+  /**
+   * `/remember <text>` (TASK-006): adds a `user` fact of kind `fact` and
+   * posts the chat note "Remembered: {text}" (the stored text). Rejects when
+   * the bot's saved config has memory off, over 300 chars or at 60 facts.
+   */
+  remember(botId: string, text: string): Promise<MemoryItem>;
   /** A bot's memory changed (`kbot://memory`). */
   onMemory(cb: (e: MemoryEvent) => void): () => void;
   onBots(cb: (bots: Bot[]) => void): () => void;
@@ -242,6 +255,8 @@ const tauriBackend: Backend = {
     invoke("set_memory_summary", { botId, summary, expectedVersion: expectedVersion ?? null }),
   forgetMemory: (botId) => invoke("forget_memory", { botId }),
   flushMemory: (botId) => invoke("flush_memory", { botId }),
+  undoMemory: (botId, expectedVersion) => invoke("undo_memory", { botId, expectedVersion: expectedVersion ?? null }),
+  remember: (botId, text) => invoke("remember", { botId, text }),
   onMemory: (cb) => subscribe("kbot://memory", cb),
   onBots: (cb) => subscribe("kbot://bots", cb),
   onTeams: (cb) => subscribe("kbot://teams", cb),

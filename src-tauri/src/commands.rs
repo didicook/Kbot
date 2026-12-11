@@ -1073,6 +1073,25 @@ pub fn set_memory_summary(
     Ok(memory)
 }
 
+/// Undo (TASK-006): memory as it was before the latest change, one step
+/// further back on each call.
+#[tauri::command]
+pub fn undo_memory(app: AppHandle, state: State<AppState>, bot_id: String, expected_version: Option<i64>) -> CmdResult<Memory> {
+    let memory = state.store.lock().unwrap().undo_memory(&bot_id, expected_version)?;
+    events::memory_changed(&app, &bot_id);
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
+}
+
+/// `/remember <text>` (TASK-006): adds a `user` fact and posts the system
+/// note "Remembered: {text}" (the stored text). Never waits for a reply.
+#[tauri::command]
+pub fn remember(app: AppHandle, state: State<AppState>, bot_id: String, text: String) -> CmdResult<MemoryItem> {
+    let item = memory::remember_with(&mut state.store.lock().unwrap(), &bot_id, &text)?;
+    events::memory_changed(&app, &bot_id);
+    agent::post(&app, &bot_id, MessageBody::System { text: memory::remembered(&item.text) });
+    Ok(item)
+}
+
 /// Empties the memory (summary and all facts).
 #[tauri::command]
 pub fn forget_memory(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdResult<()> {

@@ -366,8 +366,9 @@ export interface AgentConfig {
   /**
    * Remember things between conversations (summary + facts, see
    * `botMemory`). On for every bot, including configs saved before it
-   * existed; not shown in the UI yet (TASK-006). Changing it starts a new
-   * CLI session.
+   * existed. The switch in Edit › Memory (TASK-006), saved with the dialog's
+   * Save. Changing it starts a new CLI session; off → on learns what was
+   * said while it was off (background flush, TASK-005).
    */
   memory: boolean;
 }
@@ -408,6 +409,8 @@ export interface Memory {
    * successful flush or an app restart. TASK-006 shows it in the Memory tab.
    */
   error: string | null;
+  /** Whether Undo has a step to go back to (TASK-006; `undoMemory`). */
+  canUndo: boolean;
 }
 
 /** `updateMemoryItem`: only the fields given change. */
