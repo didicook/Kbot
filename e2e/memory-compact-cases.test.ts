@@ -6,7 +6,10 @@
 //
 // Every case launches its own app with KBOT_MEMORY_AUTO=1. The summarizer is
 // fake-claude's memory branch, set through the FAKE_CLAUDE_MEMORY file
-// ({mode, delayMs, ops}); every run is logged to FAKE_CLAUDE_PROMPTS. Memory
+// ({mode, delayMs, holdFile, ops}); `hold: true` in a case's fake config
+// holds the summarizer until the case calls release(), so no assert depends
+// on a run ending inside a fixed delay. Every run is logged to
+// FAKE_CLAUDE_PROMPTS. Memory
 // has no UI yet (TASK-006), so the cases read it through the commands.
 //
 // Run with `npm run test:e2e`.
@@ -152,8 +155,20 @@ async function open(fake: object) {
   const dataDir = mkdtempSync(join(tmpdir(), "kbot-e2e-"));
   const prompts = join(dataDir, "claude-prompts.jsonl");
   const memoryFile = join(dataDir, "fake-memory.json");
-  writeFileSync(memoryFile, JSON.stringify(fake));
-  const session = await launch(dataDir, { KBOT_MEMORY_AUTO: "1", FAKE_CLAUDE_PROMPTS: prompts, FAKE_CLAUDE_MEMORY: memoryFile });
+  const holdFile = join(dataDir, "summarizer-release");
+  /** `{hold: true}` becomes fake-claude's `holdFile`: the summarizer answers once release() has run. */
+  const writeFake = (fake: object) => {
+    const { hold, ...conf } = fake as { hold?: boolean };
+    writeFileSync(memoryFile, JSON.stringify(hold ? { ...conf, holdFile } : conf));
+  };
+  writeFake(fake);
+  let session: Awaited<ReturnType<typeof launch>>;
+  try {
+    session = await launch(dataDir, { KBOT_MEMORY_AUTO: "1", FAKE_CLAUDE_PROMPTS: prompts, FAKE_CLAUDE_MEMORY: memoryFile });
+  } catch (e) {
+    rmSync(dataDir, { recursive: true, force: true });
+    throw e;
+  }
   const { browser } = session;
   const runs = () =>
     existsSync(prompts)
@@ -184,11 +199,16 @@ async function open(fake: object) {
       return botId;
     },
     async close() {
-      await session.close();
-      rmSync(dataDir, { recursive: true, force: true });
+      try {
+        await session.close();
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
     },
     /** FAKE-MEM: what the next summarizer runs do. */
-    fake: (conf: object) => writeFileSync(memoryFile, JSON.stringify(conf)),
+    fake: (conf: object) => writeFake(conf),
+    /** Lets a held summarizer (`hold: true`) answer. */
+    release: () => writeFileSync(holdFile, ""),
     /** SUMCALLs since the end of the Given. */
     sums: () => runs().filter(isSummarizer).slice(base),
     chatRuns: () => runs().filter((r) => !r.args.includes("--json-schema")),
@@ -247,6 +267,44 @@ async function open(fake: object) {
     },
     events: async () => (await browser.execute(() => (window as unknown as { __e2eEvents: unknown[] }).__e2eEvents)) as unknown[],
     clearEvents: () => browser.execute(() => void ((window as unknown as { __e2eEvents: unknown[] }).__e2eEvents = [])),
+    /**
+     * EVENTS once `n` have arrived: the event is emitted after the write, so
+     * it can come a little after bot_memory shows the new version. Polls up
+     * to 3 s, then waits 300 ms more so an extra event would still be seen.
+     */
+    async waitEvents(n: number) {
+      await c.poll(async () => (await c.events()).length >= n, `${n} kbot://memory event(s)`, 3000);
+      await sleep(300);
+      return c.events();
+    },
+
+    /**
+     * Starts recording, with a MutationObserver, the most typing indicators
+     * (`[data-testid="typing"]`, ChatView's Typing) and Stop buttons the
+     * window has shown at once, so a short appearance between polls counts.
+     */
+    watchUi: () =>
+      browser.execute(() => {
+        type W = { __e2eUi?: { typing: number; stop: number }; __e2eUiObserver?: MutationObserver };
+        const w = window as unknown as W;
+        w.__e2eUiObserver?.disconnect();
+        const ui = (w.__e2eUi = { typing: 0, stop: 0 });
+        const look = () => {
+          ui.typing = Math.max(ui.typing, document.querySelectorAll('[data-testid="typing"]').length);
+          ui.stop = Math.max(ui.stop, document.querySelectorAll('button[aria-label="Stop"]').length);
+        };
+        look();
+        w.__e2eUiObserver = new MutationObserver(look);
+        w.__e2eUiObserver.observe(document.body, { childList: true, subtree: true, attributes: true });
+      }),
+    /** The most typing indicators and Stop buttons seen at once since watchUi(). */
+    uiSeen: async () => {
+      const seen = (await browser.execute(() => {
+        const ui = (window as unknown as { __e2eUi: { typing: number; stop: number } }).__e2eUi;
+        return { ...ui, typingNow: document.querySelectorAll('[data-testid="typing"]').length };
+      })) as { typing: number; stop: number; typingNow: number };
+      return { typing: Math.max(seen.typing, seen.typingNow), stop: seen.stop };
+    },
 
     /** SEND(x): sends, waits until the run has ended, and returns the user message and the reply as stored. */
     async SEND(text: string): Promise<Exchange> {
@@ -340,8 +398,7 @@ test("TC-005-01: after the 5th reply (10 messages) memory updates in the backgro
     assert.equal(m.watermarkAt, ex[4].r.createdAt, "watermarkAt = r5");
     assert.ok((m.updatedAt ?? 0) >= before - 5 && (m.updatedAt ?? 0) > (m4.updatedAt ?? 0), `updatedAt ${m.updatedAt} is after the EXCH(5) step`);
     assert.deepEqual(c.revisions(), ["auto"]);
-    await sleep(300);
-    assert.deepEqual(await c.events(), [{ botId: c.botId }]);
+    assert.deepEqual(await c.waitEvents(1), [{ botId: c.botId }]);
 
     const sums = c.sums();
     assert.equal(sums.length, 1, "SUMCOUNT");
@@ -376,32 +433,40 @@ test("TC-005-04: the user can send the next message while memory updates, and th
       for (let n = 1; n <= 4; n++) ex.push(await c.SEND(`m${n}`));
       await c.endGiven();
       ex.push(await c.SEND("m5"));
+      // The summarizer is held (hold: true) until release() below, so it is
+      // still running during all of m6, however slow the machine is.
+      await c.poll(() => c.sums().length === 1, "the summarizer call for m1 … r5 has started");
+
+      // Control: m6's own run shows the typing indicator and Stop, so the
+      // selectors below match the real elements and the "none" check can fail.
+      await c.watchUi();
       ex.push(await c.SEND("m6"));
+      const during = await c.uiSeen();
+      assert.ok(during.typing >= 1, `control: [data-testid="typing"] shown during m6's run: ${JSON.stringify(during)}`);
+      assert.ok(during.stop >= 1, `control: Stop shown during m6's run: ${JSON.stringify(during)}`);
       const body = await c.bodyText();
       assert.ok(!body.includes(BUSY), "no BUSY text");
       assert.ok(body.includes(ex[5].r.text!), "r6 shown");
       assert.equal((await c.memory()).version, 0, "the summarizer is still waiting when r6 shows");
+      assert.equal(c.sums().length, 1, "still the one summarizer call");
 
       // From r6 until version 1: the bot is never running, no Stop, no typing indicator.
-      const seen: { running: string[]; stop: boolean; typing: number }[] = [];
-      const end = Date.now() + 10_000;
-      let m = await c.memory();
-      while (m.version !== 1) {
-        assert.ok(Date.now() < end, `WAITMEM(version === 1) timed out: ${JSON.stringify(m)}`);
-        const running = await invoke<string[]>(c.browser, "running_bots");
-        const ui = (await c.browser.execute(() => ({
-          stop: !!document.querySelector('button[aria-label="Stop"]'),
-          typing: document.querySelectorAll('[aria-label*="typing" i], [class*="typing" i], [data-typing]').length,
-        }))) as { stop: boolean; typing: number };
-        seen.push({ running, ...ui });
+      await c.watchUi();
+      const running: string[][] = [];
+      for (let k = 0; k < 8; k++) {
+        running.push(await invoke<string[]>(c.browser, "running_bots"));
         await sleep(250);
-        m = await c.memory();
       }
-      assert.ok(seen.length > 0, "polled at least once while the summarizer waited");
+      assert.equal((await c.memory()).version, 0, "still held after 2 s of checks");
+      c.release();
+      const m = await c.waitMem((m) => m.version === 1, "version === 1");
+      running.push(await invoke<string[]>(c.browser, "running_bots"));
+      const after = await c.uiSeen();
       assert.ok(
-        seen.every((s) => !s.running.includes(c.botId) && !s.stop && s.typing === 0),
-        `running_bots / Stop / typing while it ran: ${JSON.stringify(seen)}`,
+        running.every((r) => !r.includes(c.botId)),
+        `running_bots while the summarizer ran: ${JSON.stringify(running)}`,
       );
+      assert.deepEqual(after, { typing: 0, stop: 0 }, "no typing indicator and no Stop while the summarizer ran");
       assert.equal(m.watermarkAt, ex[4].r.createdAt, "watermarkAt = r5, not r6");
       assert.equal(c.sums().length, 1, "SUMCOUNT");
       const p = c.sums()[0].prompt;
@@ -418,7 +483,7 @@ test("TC-005-04: the user can send the next message while memory updates, and th
       assert.equal(countLines(msgsec(p2), "Bot: "), 1);
       assert.equal((await c.memory()).watermarkAt, ex[5].r.createdAt, "watermarkAt = r6");
     },
-    { mode: "ok", ops: REPLY1, delayMs: 6000 },
+    { mode: "ok", ops: REPLY1, hold: true },
   ));
 
 test("TC-005-06: an update or remove of a user or pinned fact is ignored, while the rest of the reply is applied", () =>
@@ -498,8 +563,7 @@ test("TC-005-09: flush_memory folds what is pending and resolves after the write
     assert.equal(c.sums().length, 1, "SUMCOUNT");
     assert.equal(msgsec(c.sums()[0].prompt), RENDER([m1, r1]), "MSGSEC is exactly RENDER(m1, r1)");
     assert.deepEqual(c.revisions(), ["auto"]);
-    await sleep(500);
-    assert.deepEqual(await c.events(), [{ botId: c.botId }]);
+    assert.deepEqual(await c.waitEvents(1), [{ botId: c.botId }]);
 
     await c.clearEvents();
     await c.flush();
@@ -576,11 +640,11 @@ test("TC-005-21: two failures keep retrying; the third stops auto compaction and
       // Step 3: EXCH(7) → failure 3 sets the error and stops auto compaction.
       await c.SEND("m7");
       await c.poll(async () => c.sums().length === 3 && (await c.memory()).error !== null, "SUMCOUNT === 3 and error set");
-      await sleep(300);
+      const step3Events = await c.waitEvents(1);
       const error = (await nothingWritten("step 3")).error;
       assert.match(error ?? "", ERR_RE);
       assert.equal(c.sums().length, 3, "step 3: SUMCOUNT");
-      assert.deepEqual(await c.events(), [{ botId: c.botId }], "step 3: EVENTS");
+      assert.deepEqual(step3Events, [{ botId: c.botId }], "step 3: EVENTS");
 
       // Step 4: stopped, so nothing over the thresholds makes a call.
       await c.SEND("m8");
@@ -598,8 +662,7 @@ test("TC-005-21: two failures keep retrying; the third stops auto compaction and
       assert.equal(c.sums().length, 4, "recovery: SUMCOUNT");
       assert.equal(m.error, null);
       assert.equal(m.version, 1);
-      await sleep(300);
-      assert.ok((await c.events()).length > eventsBefore, "recovery: an event");
+      assert.ok((await c.waitEvents(eventsBefore + 1)).length > eventsBefore, "recovery: an event");
 
       // After-turn compaction has resumed.
       await c.SEND(A8000);
