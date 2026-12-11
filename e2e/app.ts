@@ -34,6 +34,9 @@ export async function launch(dataDir: string, env: Record<string, string> = {}) 
       KBOT_CLAUDE_BIN: FAKE_CLAUDE,
       // Never the user's real `agy`, even in tests that don't pick Antigravity.
       KBOT_AGY_BIN: FAKE_AGY,
+      // No background memory updates (TASK-005) unless a test asks for them:
+      // they would add summarizer calls and memory changes to other suites.
+      KBOT_MEMORY_AUTO: "0",
       ...env,
     },
     stdio: "inherit",

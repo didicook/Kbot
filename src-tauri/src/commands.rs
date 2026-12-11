@@ -10,6 +10,7 @@ use crate::claude::{self, ClaudeStatus};
 use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
+use crate::memory;
 use crate::models::{
     AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
     MessageBody, PermissionAnswer, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
@@ -275,6 +276,8 @@ pub fn delete_bot(app: AppHandle, state: State<AppState>, bot_id: String) -> Cmd
         leave_team(&store, &state, &bot_id)?;
         store.delete_bot(&bot_id)?;
     }
+    // A compaction in flight writes nothing (TASK-005).
+    state.memory.cancel(&bot_id);
     let workdir = agent::workdir(&app, &bot_id);
     let _ = std::fs::remove_dir_all(&workdir);
     // Its transcripts in Claude Code's own folder, in the background since
@@ -330,22 +333,27 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     if let Some(schedule) = &config.schedule {
         schedule.validate()?;
     }
-    let bot = {
+    let (bot, switched_on) = {
         let store = state.store.lock().unwrap();
         let old = store.bot(&bot_id)?;
         if let Some(schedule) = &config.schedule {
             crate::scheduler::check_date(schedule, old.config.schedule.as_ref(), chrono::Local::now())?;
         }
         save_config(&store, &bot_id, &old.config, &config)?;
-        store.bot(&bot_id)?
+        (store.bot(&bot_id)?, !old.config.memory && config.memory)
     };
     events::bots_changed(&app);
+    if switched_on {
+        memory::after_switch_on(&app, &bot_id);
+    }
     Ok(bot)
 }
 
 /// Stores a changed config and forgets the bot's CLI sessions unless
 /// `same_session` says they still fit, so the next message starts a new
 /// session (no `--resume`). Saving the same config again changes nothing.
+/// The memory watermark is left alone, so turning memory back on still
+/// learns what was said while it was off (owner decision, TASK-005).
 fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentConfig) -> Result<(), String> {
     if old != config {
         store.set_config(bot_id, config)?;
@@ -983,10 +991,20 @@ pub fn import_kbot(app: AppHandle, state: State<AppState>, file: sharing::KbotFi
 // the bot's `Runs` ticket). `kbot://memory` is emitted only when the memory
 // version changed, so reads, refused calls and no-ops emit nothing.
 
-/// A bot's memory: summary and active facts.
+/// A bot's memory: summary and active facts, plus `error` while automatic
+/// updates are stopped after 3 failures (TASK-005).
 #[tauri::command]
 pub fn bot_memory(state: State<AppState>, bot_id: String) -> CmdResult<Memory> {
-    state.store.lock().unwrap().memory(&bot_id)
+    let memory = state.store.lock().unwrap().memory(&bot_id)?;
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
+}
+
+/// Folds every pending message into memory now and waits (at most 60 s):
+/// "Update now" and before Clear History (TASK-006). `Ok` without a call
+/// when memory is off, the bot is being set up or nothing is pending.
+#[tauri::command]
+pub async fn flush_memory(app: AppHandle, bot_id: String) -> CmdResult<()> {
+    memory::flush(&app, &bot_id, memory::FLUSH_TIMEOUT, memory::Why::Flush).await
 }
 
 /// Adds a fact the user typed.
@@ -1112,7 +1130,7 @@ mod tests {
         store.insert_bot(bot.clone()).unwrap();
         let id = bot.id.as_str();
         store.push_message(id, Message::new(MessageBody::User { text: "hello".into() })).unwrap();
-        store.push_message(id, Message::new(MessageBody::Agent { text: "hi".into() })).unwrap();
+        store.push_message(id, Message::new(MessageBody::agent("hi"))).unwrap();
         let session = |store: &Store| store.session_id(id, Provider::Claude).unwrap();
         let start = |store: &Store, sid: &str| {
             store.set_session_id(id, Provider::Claude, Some(sid)).unwrap();
@@ -1138,6 +1156,35 @@ mod tests {
             assert_eq!(store.bot(id).unwrap().config.instructions, "Be brief");
             assert_eq!(store.messages(id).len(), 2);
         }
+    }
+
+    /// Owner decision (plan Q1, TASK-005): turning memory back on doesn't skip
+    /// what was said while it was off; those messages stay pending.
+    #[test]
+    fn memory_off_to_on_keeps_the_off_period_pending() {
+        use crate::models::{Message, MessageBody};
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mem", BotImage::Bot01).unwrap();
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        store.set_setup(id, SetupState::Done, None).unwrap();
+        let say = |store: &mut Store, at: i64, text: &str| {
+            store.push_message(id, Message { created_at: at, ..Message::new(MessageBody::User { text: text.into() }) }).unwrap();
+            store.push_message(id, Message { created_at: at + 1, ..Message::new(MessageBody::agent("ok")) }).unwrap();
+        };
+        say(&mut store, 100, "before");
+        let v = store.memory(id).unwrap().version;
+        let ops = crate::models::MemoryOps { watermark_at: Some(101), ..Default::default() };
+        store.apply_memory_ops(id, v, &ops, crate::models::RevisionReason::Auto).unwrap();
+        let on = store.bot(id).unwrap().config;
+        let off = AgentConfig { memory: false, ..on.clone() };
+        save_config(&store, id, &on, &off).unwrap();
+        say(&mut store, 200, "while off");
+        save_config(&store, id, &off, &on).unwrap();
+        let m = store.memory(id).unwrap();
+        assert_eq!((m.watermark_at, m.version), (Some(101), v), "the watermark didn't move");
+        let pending: Vec<_> = store.pending_messages(id).unwrap().into_iter().map(|m| m.created_at).collect();
+        assert_eq!(pending, [200, 201], "the off period is still to learn");
     }
 
     #[test]

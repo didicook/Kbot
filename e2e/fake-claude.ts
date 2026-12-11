@@ -10,6 +10,17 @@
 //   "rename yourself to <name>" renames the bot; "turn off/on ... web" and
 //   "turn off/on ... MCP/tools" flip `webAccess` / `extendedTools`; any other
 //   appends the request to the instructions and takes any "HH:MM" as the time.
+// - `-p ... --json-schema` with the memory summarizer's system prompt
+//   ("You keep the long-term memory of a bot in Kbot.", TASK-005): reads
+//   FAKE_CLAUDE_MEMORY (a JSON file, read on every call; missing = defaults)
+//   `{ "mode": "ok" | "fail" | "invalid", "delayMs": 0, "holdFile": "", "ops": {...} }`.
+//   `ok` returns `ops` as they are, or without them the summary
+//   "Fake summary of {n} messages. Last: {last user text}" and one fact
+//   "Talked about: {last user text}" (importance 2). `fail` returns an error
+//   result "Fake summarizer failed"; `invalid` a reply missing three keys.
+//   `delayMs` waits before answering. `holdFile` (a path) waits until that
+//   file exists, so a test decides when the summarizer answers instead of
+//   racing a fixed delay.
 // - `-p ...`: a streamed reply quoting the last line of the prompt. A prompt
 //   ending in "ask me" first asks "Coffee or tea?" with AskUserQuestion; one
 //   ending in "needs approval" first asks to run a Bash command. Both wait for
@@ -22,8 +33,9 @@
 // Every `-p` call's arguments and prompt are appended to FAKE_CLAUDE_PROMPTS
 // (JSON lines of {args, prompt}) if set.
 
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
@@ -65,6 +77,38 @@ const prompt: string = (await readLine()).message.content;
 if (process.env.FAKE_CLAUDE_PROMPTS) appendFileSync(process.env.FAKE_CLAUDE_PROMPTS, JSON.stringify({ args, prompt }) + "\n");
 const sessionId = flag("--session-id") ?? flag("--resume") ?? randomUUID();
 out({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", tools: [], model: "fake" });
+
+// The memory summarizer (TASK-005), told apart by its system prompt's first line.
+if (flag("--system-prompt")?.startsWith("You keep the long-term memory of a bot in Kbot.")) {
+  const file = process.env.FAKE_CLAUDE_MEMORY;
+  const conf: { mode?: "ok" | "fail" | "invalid"; delayMs?: number; holdFile?: string; ops?: object } =
+    file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  if (conf.delayMs) await new Promise((r) => setTimeout(r, conf.delayMs));
+  // Also stops holding once the test's data folder is gone, so a failed test leaves no process behind.
+  while (conf.holdFile && !existsSync(conf.holdFile) && existsSync(dirname(conf.holdFile))) await new Promise((r) => setTimeout(r, 50));
+  if (conf.mode === "fail") {
+    out({ type: "result", subtype: "error_during_execution", is_error: true, result: "Fake summarizer failed", session_id: sessionId });
+    process.exit(0);
+  }
+  const body = prompt.split("New messages since the last update (oldest first):\n\n")[1] ?? "";
+  const starts = /(?:^|\n\n)(User|Bot(?: \(scheduled job\))?): /g;
+  const blocks = [...body.matchAll(starts)];
+  const lastUser = blocks.filter((m) => m[1] === "User").at(-1);
+  const lastUserText = lastUser
+    ? body.slice(lastUser.index + lastUser[0].length).split(/\n\n(?:User|Bot(?: \(scheduled job\))?): /)[0]
+    : "";
+  const structured =
+    conf.mode === "invalid"
+      ? { summary: "x" }
+      : (conf.ops ?? {
+          summary: `Fake summary of ${blocks.length} messages. Last: ${lastUserText}`.slice(0, 2400),
+          add: [{ kind: "fact", text: `Talked about: ${lastUserText}`.slice(0, 300), importance: 2 }],
+          update: [],
+          remove: [],
+        });
+  out({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(structured), structured_output: structured });
+  process.exit(0);
+}
 
 const schema = flag("--json-schema");
 if (schema) {

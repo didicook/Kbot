@@ -124,8 +124,15 @@ export interface Backend {
   deleteMemoryItem(botId: string, itemId: string): Promise<void>;
   /** Replaces the summary (`""` clears it); rejects with `MEMORY_CHANGED` if `expectedVersion` is stale. */
   setMemorySummary(botId: string, summary: string, expectedVersion?: number): Promise<Memory>;
-  /** Empties the memory (summary and all facts). */
+  /** Empties the memory (summary and all facts) for good: no undo. */
   forgetMemory(botId: string): Promise<void>;
+  /**
+   * Folds every message not in memory yet into it now and waits (at most
+   * 60 s). Resolves without a call when memory is off or nothing is pending;
+   * rejects with `Couldn't update memory: {reason}`. TASK-006 uses it for
+   * "Update now" and before Clear History.
+   */
+  flushMemory(botId: string): Promise<void>;
   /** A bot's memory changed (`kbot://memory`). */
   onMemory(cb: (e: MemoryEvent) => void): () => void;
   onBots(cb: (bots: Bot[]) => void): () => void;
@@ -234,6 +241,7 @@ const tauriBackend: Backend = {
   setMemorySummary: (botId, summary, expectedVersion) =>
     invoke("set_memory_summary", { botId, summary, expectedVersion: expectedVersion ?? null }),
   forgetMemory: (botId) => invoke("forget_memory", { botId }),
+  flushMemory: (botId) => invoke("flush_memory", { botId }),
   onMemory: (cb) => subscribe("kbot://memory", cb),
   onBots: (cb) => subscribe("kbot://bots", cb),
   onTeams: (cb) => subscribe("kbot://teams", cb),

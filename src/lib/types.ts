@@ -402,6 +402,12 @@ export interface Memory {
   items: MemoryItem[];
   /** Length of the injected `# Memory` block, in chars. */
   blockChars: number;
+  /**
+   * `Couldn't update memory: {reason}` while automatic updates are stopped
+   * after 3 failures in a row (TASK-005); null otherwise. Cleared by a
+   * successful flush or an app restart. TASK-006 shows it in the Memory tab.
+   */
+  error: string | null;
 }
 
 /** `updateMemoryItem`: only the fields given change. */
@@ -514,7 +520,8 @@ export type Control = "user" | "agent";
 
 export type MessageBody =
   | { type: "user"; text: string }
-  | { type: "agent"; text: string }
+  /** `job`: a scheduled job's or Run now's result (absent on chat replies). */
+  | { type: "agent"; text: string; job?: boolean }
   | { type: "system"; text: string }
   | { type: "computer"; prompt: string; control: Control }
   | { type: "setupChoice"; step: string; question: string; options: string[]; selected: string | null }

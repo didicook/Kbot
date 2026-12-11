@@ -271,10 +271,16 @@ thread_local! {
 }
 
 /// Logs a memory decision (e.g. a summarizer op that was dropped) to stderr.
-fn log_memory(line: String) {
+pub(crate) fn log_memory(line: String) {
     #[cfg(test)]
     MEMORY_LOG.with(|log| log.borrow_mut().push(line.clone()));
     eprintln!("{line}");
+}
+
+/// The memory log lines of this thread since the last call (tests only).
+#[cfg(test)]
+pub(crate) fn take_memory_log() -> Vec<String> {
+    MEMORY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
 /// Forgets what every provider's session saw of memory (sessions forgotten).
@@ -401,7 +407,7 @@ impl Store {
     pub fn push_message(&mut self, bot_id: &str, message: Message) -> Result<Message, String> {
         let tx = self.conn.transaction().map_err(err)?;
         let preview = match &message.body {
-            MessageBody::User { text } | MessageBody::Agent { text } => Some(text.clone()),
+            MessageBody::User { text } | MessageBody::Agent { text, .. } => Some(text.clone()),
             MessageBody::Member { name, text, .. } => Some(format!("{name}: {text}")),
             MessageBody::Brief { from, text, .. } => Some(format!("{from}: {text}")),
             MessageBody::Permission { questions, .. } if !questions.is_empty() => Some(questions[0].question.clone()),
@@ -422,8 +428,11 @@ impl Store {
         if updated == 0 {
             return Err(format!("unknown bot {bot_id}"));
         }
+        // A message posted while its bot is being set up is onboarding, never
+        // folded into memory (TASK-005; migration 0010).
         tx.execute(
-            "INSERT INTO messages (id, bot_id, created_at, body) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO messages (id, bot_id, created_at, body, onboarding)
+             VALUES (?1, ?2, ?3, ?4, COALESCE((SELECT setup_state = 'pending' FROM bots WHERE id = ?2), 0))",
             params![message.id, bot_id, message.created_at, serde_json::to_string(&message.body).map_err(err)?],
         )
         .map_err(err)?;
@@ -454,7 +463,7 @@ impl Store {
         )
         .map_err(err)?;
         // A streamed agent reply grows after it was pushed; keep the preview in step.
-        if let MessageBody::Agent { text } = &message.body {
+        if let MessageBody::Agent { text, .. } = &message.body {
             tx.execute("UPDATE bots SET preview = ?2 WHERE id = ?1", params![bot_id, text]).map_err(err)?;
             tx.execute("UPDATE teams SET preview = ?2 WHERE id = ?1", params![bot_id, text]).map_err(err)?;
         }
@@ -517,6 +526,8 @@ impl Store {
     }
 
     /// Moves onboarding to `step` (`None` = not onboarding) and sets the setup state.
+    /// Messages posted while the state is `pending` are onboarding and never
+    /// folded into memory (`push_message`; TASK-005 F-1).
     pub fn set_setup(&self, bot_id: &str, state: SetupState, step: Option<&Step>) -> Result<(), String> {
         let step = step.map(serde_json::to_string).transpose().map_err(err)?;
         self.update_bot(bot_id, "setup_state = ?2, setup_step = ?3", &[&to_text(&state), &step])
@@ -852,7 +863,7 @@ impl Store {
     pub fn memory(&self, bot_id: &str) -> Result<Memory, String> {
         self.memory_bot(bot_id)?;
         let (summary, version, watermark_at, updated_at) = memory_row(&self.conn, bot_id)?;
-        let mut memory = Memory { summary, version, watermark_at, updated_at, items: memory_items(&self.conn, bot_id)?, block_chars: 0 };
+        let mut memory = Memory { summary, version, watermark_at, updated_at, items: memory_items(&self.conn, bot_id)?, block_chars: 0, error: None };
         memory.block_chars = memory::block(&memory).chars().count();
         Ok(memory)
     }
@@ -985,15 +996,22 @@ impl Store {
         self.memory(bot_id)
     }
 
-    /// R13: empties summary and facts (archived ones too), keeps one `clear`
-    /// snapshot for undo (`memory::FORGET_KEEPS_UNDO`) and moves the watermark
+    /// R13: empties summary and facts (archived ones too) and, with
+    /// `memory::FORGET_KEEPS_UNDO` off (the owner's choice), every undo
+    /// snapshot, so nothing can be restored; with it on, keeps one `clear`
+    /// snapshot instead. Moves the watermark
     /// to the newest user/agent message so the chat on screen isn't learned again.
     pub fn forget_memory(&mut self, bot_id: &str) -> Result<(), String> {
+        self.forget_memory_with(bot_id, memory::FORGET_KEEPS_UNDO)
+    }
+
+    /// `forget_memory` with or without the undo snapshot (both are tested).
+    fn forget_memory_with(&mut self, bot_id: &str, keep_undo: bool) -> Result<(), String> {
         self.memory_bot(bot_id)?;
         let now = now_ms();
         let tx = self.conn.transaction().map_err(err)?;
         ensure_memory_row(&tx, bot_id, now)?;
-        if memory::FORGET_KEEPS_UNDO {
+        if keep_undo {
             memory_snapshot(&tx, bot_id, RevisionReason::Clear, now)?;
         } else {
             tx.execute("DELETE FROM bot_memory_revisions WHERE bot_id = ?1", [bot_id]).map_err(err)?;
@@ -1017,7 +1035,6 @@ impl Store {
     /// undo snapshot of the state before. Stale `expected_version` →
     /// `MEMORY_CHANGED`, nothing written. The caller emits `kbot://memory`
     /// when the returned version differs.
-    #[allow(dead_code)] // Used by TASK-005.
     pub fn apply_memory_ops(
         &mut self,
         bot_id: &str,
@@ -1078,9 +1095,9 @@ impl Store {
             .map(|i| updates.iter().find(|(id, _)| *id == i.id).map_or(&i.text, |(_, t)| t).to_lowercase())
             .collect();
         let mut adds = Vec::new();
-        for add in &ops.add {
-            // Redacted: a dropped op's text must not leak a secret into the log (R10).
-            let op = format!("add {:?}", memory::redact(&add.text));
+        for (n, add) in ops.add.iter().enumerate() {
+            // Never the fact's text: logs carry no memory or message text (TASK-005 F-3).
+            let op = format!("add #{} ({})", n + 1, add.kind.label());
             match memory::clean_fact(&add.text) {
                 Err(e) => dropped(&op, &e),
                 Ok(text) if texts.contains(&text.to_lowercase()) => dropped(&op, "duplicate"),
@@ -1305,10 +1322,11 @@ impl Store {
 
     /// User/agent messages not folded into memory yet, oldest first: newer
     /// than `watermark_at`, or the last `BACKFILL_MESSAGES` when it's unset.
-    #[allow(dead_code)] // Used by TASK-005.
     pub fn pending_messages(&self, bot_id: &str) -> Result<Vec<Message>, String> {
         self.memory_bot(bot_id)?;
         const KINDS: &str = "json_extract(body, '$.type') IN ('user', 'agent')";
+        // Onboarding is never pending.
+        const AFTER_SETUP: &str = "onboarding = 0";
         let collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<Message>, String> {
             self.conn
                 .prepare_cached(sql)
@@ -1322,6 +1340,7 @@ impl Store {
             Some(watermark) => collect(
                 &format!(
                     "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 AND {KINDS} AND created_at > ?2
+                       AND {AFTER_SETUP}
                      ORDER BY created_at, rowid"
                 ),
                 &[&bot_id, &watermark],
@@ -1329,7 +1348,7 @@ impl Store {
             None => {
                 let mut last = collect(
                     &format!(
-                        "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 AND {KINDS}
+                        "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 AND {KINDS} AND {AFTER_SETUP}
                          ORDER BY created_at DESC, rowid DESC LIMIT ?2"
                     ),
                     &[&bot_id, &(memory::BACKFILL_MESSAGES as i64)],
@@ -1338,6 +1357,43 @@ impl Store {
                 Ok(last)
             }
         }
+    }
+
+    /// When the newest message of a bot's chat (any kind) was posted.
+    pub fn last_message_at(&self, bot_id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row("SELECT MAX(created_at) FROM messages WHERE bot_id = ?1", [bot_id], |r| r.get(0))
+            .map_err(err)
+    }
+
+    /// Idle flush candidates (TASK-005 T2): set-up bots (not teams, not in a
+    /// `/setup` change) with memory on, whose newest message is at or before
+    /// `before_ms` and with at least 2 user/agent messages after the
+    /// watermark (all of them when it is unset; `memory::pending` checks the
+    /// exact count). Quietest chat first.
+    pub fn idle_memory_bots(&self, before_ms: i64) -> Result<Vec<String>, String> {
+        self.conn
+            .prepare_cached(
+                "SELECT b.id FROM (
+                     SELECT bots.id, (SELECT MAX(created_at) FROM messages WHERE bot_id = bots.id) AS newest,
+                            (SELECT watermark_at FROM bot_memory WHERE bot_id = bots.id) AS watermark
+                     FROM bots
+                     WHERE setup_state != 'pending'
+                       AND NOT (setup_state = 'done' AND setup_step IS NOT NULL)
+                       AND COALESCE(json_extract(config, '$.memory'), 1) = 1
+                 ) AS b
+                 WHERE b.newest <= ?1
+                   AND (SELECT COUNT(*) FROM messages
+                        WHERE bot_id = b.id AND json_extract(body, '$.type') IN ('user', 'agent')
+                          AND created_at > COALESCE(b.watermark, -9223372036854775808)
+                          AND onboarding = 0) >= 2
+                 ORDER BY b.newest, b.id",
+            )
+            .map_err(err)?
+            .query_map([before_ms], |r| r.get(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
     }
 }
 
@@ -1742,10 +1798,12 @@ mod tests {
     use crate::memory::{ITEM_LENGTH, MEMORY_CHANGED, PIN_LIMIT, SUMMARY_LENGTH};
     use crate::models::{FactUpdate, NewFact};
 
+    /// Set-up bots "a" (Scout) and "b": chat in a bot still being set up is
+    /// onboarding and never pending for memory.
     fn memory_store() -> Store {
         let mut store = Store::open_in_memory().unwrap();
-        store.insert_bot(Bot { name: "Scout".into(), ..bot("a", 1) }).unwrap();
-        store.insert_bot(bot("b", 2)).unwrap();
+        store.insert_bot(Bot { name: "Scout".into(), setup_state: SetupState::Done, ..bot("a", 1) }).unwrap();
+        store.insert_bot(Bot { setup_state: SetupState::Done, ..bot("b", 2) }).unwrap();
         store
     }
 
@@ -1796,7 +1854,7 @@ mod tests {
 
         let mut store = Store::init(conn).unwrap();
         let applied: i64 = store.conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(applied, 8);
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
         let old = store.bot("old").unwrap();
         assert!(old.config.memory && old.config.web_access);
         assert_eq!(store.memory("old").unwrap(), Memory::default());
@@ -1809,7 +1867,7 @@ mod tests {
         // Applying again does nothing.
         migrate::run(&mut store.conn).unwrap();
         let applied: i64 = store.conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(applied, 8);
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
     }
 
     #[test]
@@ -2143,27 +2201,59 @@ mod tests {
         add(&mut store, "Fact");
         store.set_memory_summary("a", "Summary", None).unwrap();
         let user = store.push_message("a", Message { created_at: 100, ..Message::new(MessageBody::User { text: "hi".into() }) }).unwrap();
-        store.push_message("a", Message { created_at: 200, ..Message::new(MessageBody::Agent { text: "hello".into() }) }).unwrap();
+        store.push_message("a", Message { created_at: 200, ..Message::new(MessageBody::agent("hello")) }).unwrap();
         store.push_message("a", Message { created_at: 300, ..Message::new(MessageBody::System { text: "note".into() }) }).unwrap();
         let v = store.memory("a").unwrap().version;
+        assert!(!store.memory_revisions("a").unwrap().is_empty(), "edits before Forget left snapshots");
         store.forget_memory("a").unwrap();
         let m = store.memory("a").unwrap();
         assert_eq!((m.summary.as_str(), m.items.len(), m.version, m.watermark_at, m.block_chars), ("", 0, v + 1, Some(200), 0));
         assert_eq!(count(&store, "bot_memory_items", "a"), 0);
-        let revs = store.memory_revisions("a").unwrap();
-        assert_eq!((revs[0].reason, revs[0].version), (RevisionReason::Clear, v));
-        // Forget can be undone.
-        let back = store.restore_memory_revision("a", revs[0].id).unwrap();
-        assert_eq!((back.summary.as_str(), back.items.len()), ("Summary", 1));
+        // Owner decision (TASK-005): Forget is for good, every snapshot goes too.
+        const { assert!(!memory::FORGET_KEEPS_UNDO) };
+        assert!(store.memory_revisions("a").unwrap().is_empty());
+        assert_eq!(count(&store, "bot_memory_revisions", "a"), 0);
         assert!(store.pending_messages("a").unwrap().is_empty());
         assert_eq!(user.created_at, 100);
+    }
+
+    #[test]
+    fn forget_without_undo_deletes_every_revision_and_spares_other_bots() {
+        let mut store = memory_store();
+        add(&mut store, "A fact");
+        store.set_memory_summary("a", "Summary", None).unwrap();
+        store.add_memory_item("b", MemoryKind::Fact, "B fact", false).unwrap();
+        store.set_memory_summary("b", "B summary", None).unwrap();
+        let b_revisions = count(&store, "bot_memory_revisions", "b");
+        assert!(count(&store, "bot_memory_revisions", "a") > 0 && b_revisions > 0);
+        store.forget_memory_with("a", false).unwrap();
+        assert_eq!(count(&store, "bot_memory_revisions", "a"), 0, "nothing left to restore");
+        assert_eq!(count(&store, "bot_memory_items", "a"), 0, "archived facts go too");
+        assert_eq!(count(&store, "bot_memory_revisions", "b"), b_revisions);
+        assert_eq!(store.memory("b").unwrap().summary, "B summary");
+        // The next change starts a fresh history.
+        add(&mut store, "After");
+        assert_eq!(store.memory_revisions("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forget_with_undo_keeps_one_clear_snapshot() {
+        let mut store = memory_store();
+        add(&mut store, "Fact");
+        store.set_memory_summary("a", "Summary", None).unwrap();
+        let v = store.memory("a").unwrap().version;
+        store.forget_memory_with("a", true).unwrap();
+        let revs = store.memory_revisions("a").unwrap();
+        assert_eq!((revs[0].reason, revs[0].version), (RevisionReason::Clear, v));
+        let back = store.restore_memory_revision("a", revs[0].id).unwrap();
+        assert_eq!((back.summary.as_str(), back.items.len()), ("Summary", 1));
     }
 
     #[test]
     fn pending_messages_after_watermark() {
         let mut store = memory_store();
         for n in 0..45 {
-            let body = if n % 2 == 0 { MessageBody::User { text: format!("u{n}") } } else { MessageBody::Agent { text: format!("a{n}") } };
+            let body = if n % 2 == 0 { MessageBody::User { text: format!("u{n}") } } else { MessageBody::agent(format!("a{n}")) };
             store.push_message("a", Message { created_at: 1000 + n * 10, ..Message::new(body) }).unwrap();
             store.push_message("a", Message { created_at: 1001 + n * 10, ..Message::new(MessageBody::System { text: "s".into() }) }).unwrap();
         }
@@ -2177,6 +2267,212 @@ mod tests {
         let pending = store.pending_messages("a").unwrap();
         assert_eq!(pending.iter().map(|m| m.created_at).collect::<Vec<_>>(), [1410, 1420, 1430, 1440]);
         assert!(store.pending_messages("b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_memory_bots_filters() {
+        let mut store = Store::open_in_memory().unwrap();
+        let say = |store: &mut Store, id: &str, at: i64, n: i64| {
+            for k in 0..n {
+                let body = if k % 2 == 0 { MessageBody::User { text: "u".into() } } else { MessageBody::agent("a") };
+                store.push_message(id, Message { created_at: at + k, ..Message::new(body) }).unwrap();
+            }
+        };
+        for (id, state) in [("ok", SetupState::Done), ("old", SetupState::Skipped), ("off", SetupState::Done), ("setup", SetupState::Pending),
+            ("editing", SetupState::Done), ("one", SetupState::Done), ("recent", SetupState::Done), ("folded", SetupState::Done)]
+        {
+            store.insert_bot(bot(id, 1)).unwrap();
+            store.set_setup(id, state, None).unwrap();
+        }
+        store.set_config("off", &AgentConfig { memory: false, ..AgentConfig::default() }).unwrap();
+        store.set_setup("editing", SetupState::Done, Some(&Step::Description)).unwrap();
+        say(&mut store, "ok", 2000, 2);
+        say(&mut store, "old", 1000, 3);
+        say(&mut store, "off", 1000, 4);
+        say(&mut store, "setup", 1000, 4);
+        say(&mut store, "editing", 1000, 4);
+        say(&mut store, "one", 1000, 1);
+        store.push_message("one", Message { created_at: 1001, ..Message::new(MessageBody::System { text: "s".into() }) }).unwrap();
+        say(&mut store, "recent", 9000, 4);
+        say(&mut store, "folded", 1000, 3);
+        let v = store.memory("folded").unwrap().version;
+        store.apply_memory_ops("folded", v, &MemoryOps { watermark_at: Some(1001), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
+        // A team chat is never listed.
+        store.insert_team(&team("t1", "ok")).unwrap();
+        store.push_message("t1", Message { created_at: 10, ..Message::new(MessageBody::User { text: "u".into() }) }).unwrap();
+        store.push_message("t1", Message { created_at: 11, ..Message::new(MessageBody::agent("a")) }).unwrap();
+        // Quietest first; not recent, not 1 pending, not past the watermark.
+        assert_eq!(store.idle_memory_bots(5000).unwrap(), ["old", "ok"]);
+        assert_eq!(store.idle_memory_bots(1500).unwrap(), ["old"]);
+        assert!(store.idle_memory_bots(500).unwrap().is_empty());
+        assert_eq!(store.last_message_at("one").unwrap(), Some(1001), "any kind of message");
+        assert_eq!(store.last_message_at("nope").unwrap(), None);
+    }
+
+    /// TASK-005 F-1 (TC-005-01/04/21/24): the onboarding conversation (its
+    /// prompts and the user's answers, stored as plain agent/user messages) is
+    /// never pending, for after-turn, flush, backfill and the idle list. The
+    /// watermark stays unset.
+    #[test]
+    fn onboarding_messages_are_never_pending() {
+        let at = |store: &mut Store, id: &str, at: i64, body: MessageBody| {
+            store.push_message(id, Message { created_at: at, ..Message::new(body) }).unwrap();
+        };
+        let onboard = |store: &mut Store, id: &str| {
+            store.insert_bot(bot(id, 1)).unwrap();
+            at(store, id, 10, MessageBody::SetupChoice { step: "kind".into(), question: "q".into(), options: vec![], selected: None });
+            at(store, id, 11, MessageBody::agent("Describe what I should do. For example: Help me write replies to customer emails"));
+            at(store, id, 12, MessageBody::User { text: "Help me plan my week".into() });
+            at(store, id, 13, MessageBody::agent("A few quick questions so I get this right. Which topics matter most to you?"));
+            at(store, id, 14, MessageBody::User { text: "Work and gym".into() });
+        };
+        for state in [SetupState::Done, SetupState::Skipped] {
+            let mut store = Store::open_in_memory().unwrap();
+            onboard(&mut store, "a");
+            store.set_setup("a", state, None).unwrap();
+            at(&mut store, "a", 15, MessageBody::System { text: "Setup complete".into() });
+            assert!(store.pending_messages("a").unwrap().is_empty(), "{state:?}: onboarding is not pending");
+            assert_eq!(store.memory("a").unwrap().watermark_at, None, "the watermark is untouched");
+            at(&mut store, "a", 20, MessageBody::User { text: "m1".into() });
+            at(&mut store, "a", 21, MessageBody::agent("r1"));
+            let texts: Vec<_> = store.pending_messages("a").unwrap().iter().map(|m| m.created_at).collect();
+            assert_eq!(texts, [20, 21], "{state:?}: only the chat after setup");
+            // Idle: 2 pending after setup → listed; the 4 onboarding ones don't count.
+            assert_eq!(store.idle_memory_bots(100).unwrap(), ["a"]);
+            store.conn.execute("DELETE FROM messages WHERE bot_id = 'a' AND created_at = 21", []).unwrap();
+            assert!(store.idle_memory_bots(100).unwrap().is_empty(), "1 pending after setup is not enough");
+        }
+        // With a watermark set later, onboarding stays out too.
+        let mut store = Store::open_in_memory().unwrap();
+        onboard(&mut store, "b");
+        store.set_setup("b", SetupState::Done, None).unwrap();
+        let v = store.memory("b").unwrap().version;
+        store.apply_memory_ops("b", v, &MemoryOps { watermark_at: Some(5), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
+        at(&mut store, "b", 30, MessageBody::User { text: "m".into() });
+        assert_eq!(store.pending_messages("b").unwrap().len(), 1);
+        // A `/setup` change (done → done) doesn't move the start: the chat
+        // before it stays pending.
+        at(&mut store, "b", 31, MessageBody::agent("r"));
+        store.set_setup("b", SetupState::Done, Some(&Step::Description)).unwrap();
+        store.set_setup("b", SetupState::Done, None).unwrap();
+        assert_eq!(store.pending_messages("b").unwrap().len(), 2);
+        // Skipping with no message at all leaves nothing out.
+        store.insert_bot(bot("c", 1)).unwrap();
+        store.set_setup("c", SetupState::Skipped, None).unwrap();
+        at(&mut store, "c", 1, MessageBody::User { text: "first".into() });
+        assert_eq!(store.pending_messages("c").unwrap().len(), 1);
+    }
+
+    /// Code review r1: "Redo setup" leaves out only the new onboarding. Chat
+    /// from before the redo that memory hadn't folded in yet stays pending
+    /// (and counts for idle); so does the first onboarding.
+    #[test]
+    fn redo_setup_keeps_unfolded_chat_and_leaves_out_only_onboarding() {
+        let at = |store: &mut Store, at: i64, body: MessageBody| {
+            store.push_message("a", Message { created_at: at, ..Message::new(body) }).unwrap();
+        };
+        for first in [SetupState::Skipped, SetupState::Done] {
+            let mut store = Store::open_in_memory().unwrap();
+            store.insert_bot(bot("a", 1)).unwrap();
+            at(&mut store, 10, MessageBody::agent("Describe what I should do."));
+            at(&mut store, 11, MessageBody::User { text: "first onboarding answer".into() });
+            store.set_setup("a", first, None).unwrap();
+            // Chat, still under the after-turn thresholds (not folded in).
+            at(&mut store, 20, MessageBody::User { text: "m1".into() });
+            at(&mut store, 21, MessageBody::agent("r1"));
+            at(&mut store, 22, MessageBody::User { text: "m2".into() });
+            // Redo setup (`setup::restart`), onboarding again, then done.
+            store.set_setup("a", SetupState::Pending, None).unwrap();
+            assert!(store.idle_memory_bots(100).unwrap().is_empty(), "{first:?}: no idle compaction during setup");
+            at(&mut store, 30, MessageBody::agent("Describe what I should do."));
+            at(&mut store, 31, MessageBody::User { text: "second onboarding answer".into() });
+            store.set_setup("a", SetupState::Done, None).unwrap();
+            at(&mut store, 32, MessageBody::System { text: "Setup complete".into() });
+            at(&mut store, 40, MessageBody::User { text: "m3".into() });
+            let pending: Vec<_> = store.pending_messages("a").unwrap().iter().map(|m| m.created_at).collect();
+            assert_eq!(pending, [20, 21, 22, 40], "{first:?}: the chat before the redo is kept, onboarding left out");
+            assert_eq!(store.idle_memory_bots(100).unwrap(), ["a"], "{first:?}: it counts for idle");
+            // After a compaction up to 21, the rest is still pending.
+            let v = store.memory("a").unwrap().version;
+            store.apply_memory_ops("a", v, &MemoryOps { watermark_at: Some(21), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
+            let pending: Vec<_> = store.pending_messages("a").unwrap().iter().map(|m| m.created_at).collect();
+            assert_eq!(pending, [22, 40]);
+        }
+    }
+
+    /// Migration 0010 on a database from 0009: what `bots.memory_from` left
+    /// out (and the chat of a bot being set up) is onboarding; the rest isn't.
+    #[test]
+    fn migration_0010_marks_what_memory_from_left_out() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for m in migrate::MIGRATIONS.iter().filter(|m| m.version <= 9) {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, ?2, 0)", params![m.version, m.name]).unwrap();
+        }
+        for (id, state, from) in [("set", "done", Some(11)), ("old", "done", None), ("new", "pending", None)] {
+            conn.execute(
+                "INSERT INTO bots (id, name, kind, icon, color, created_at, updated_at, preview, setup_state, config, memory_from)
+                 VALUES (?1, ?1, 'icon', 'happy', '#000', 1, 1, '', ?2, '{}', ?3)",
+                params![id, state, from],
+            )
+            .unwrap();
+            for (k, at) in [10, 11, 12].into_iter().enumerate() {
+                let body = serde_json::to_string(&MessageBody::User { text: format!("{id} {k}") }).unwrap();
+                conn.execute("INSERT INTO messages (id, bot_id, created_at, body) VALUES (?1, ?2, ?3, ?4)", params![format!("{id}{k}"), id, at, body])
+                    .unwrap();
+            }
+        }
+        let store = Store::init(conn).unwrap();
+        let pending = |id: &str| store.pending_messages(id).unwrap().iter().map(|m| m.created_at).collect::<Vec<_>>();
+        assert_eq!(pending("set"), [12], "at or before memory_from: onboarding");
+        assert_eq!(pending("old"), [10, 11, 12], "no memory_from: nothing left out");
+        assert_eq!(pending("new"), Vec::<i64>::new(), "being set up: onboarding");
+    }
+
+    /// TC-005-26 rows 4–5: a team chat never compacts (after-turn, idle tick,
+    /// flush) and gets no memory row; a team member's own chat follows the
+    /// idle rules like any bot's.
+    #[test]
+    fn tc_005_26_team_chat_never_compacts_and_members_follow_idle_rules() {
+        use crate::memory::{self, Compactions};
+        use std::sync::Mutex;
+        let min = 60_000;
+        let now = 1_000 * min;
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bot(bot("lead", 1)).unwrap();
+        store.set_setup("lead", SetupState::Skipped, None).unwrap();
+        store.insert_team(&team("t1", "lead")).unwrap();
+        assert_eq!(store.bot("lead").unwrap().team_id.as_deref(), Some("t1"));
+        // The team chat: 10 messages, 8,000 chars, idle for 30 min.
+        for k in 0..10 {
+            let body = if k % 2 == 0 { MessageBody::User { text: "u".repeat(800) } } else { MessageBody::agent("a".repeat(800)) };
+            store.push_message("t1", Message { created_at: now - 30 * min + k, ..Message::new(body) }).unwrap();
+        }
+        let store = Mutex::new(store);
+        let c = Compactions::default();
+        assert!(memory::after_turn_start(&store, &c, "t1", None, true).is_none(), "after-turn: no call");
+        assert!(memory::idle_start(&store, &c, &[], now, memory::IDLE_AFTER, true).is_none(), "idle tick: no call");
+        assert!(memory::flush_applies(&store, "t1").unwrap_err().starts_with("unknown bot"), "flush: no call");
+        assert!(!c.any_running());
+        // The member's own chat, idle for 10:00 with 2 pending: idle rules apply.
+        for (k, body) in [MessageBody::User { text: "m".into() }, MessageBody::agent("r")].into_iter().enumerate() {
+            let at = now - 10 * min - 1 + k as i64;
+            store.lock().unwrap().push_message("lead", Message { created_at: at, ..Message::new(body) }).unwrap();
+        }
+        let (guard, snap) = memory::idle_start(&store, &c, &[], now, memory::IDLE_AFTER, true).expect("member's chat is due");
+        assert_eq!(snap.bot.id, "lead");
+        drop(guard);
+        // Nothing was written for the team id.
+        let s = store.lock().unwrap();
+        for table in ["bot_memory", "bot_memory_items", "bot_memory_revisions"] {
+            let n: i64 = s.conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE bot_id = 't1'"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
     }
 
     #[test]
@@ -2446,13 +2742,15 @@ mod tests {
             add(&mut store, &format!("More {n}"));
         }
         assert!(update(&store, Provider::Claude).unwrap().contains("Added:\n"));
-        // Forget after recording → Form 3; Forget then a new fact → Form 1.
+        // Forget after recording → Form 3. Forget then a new fact: Forget
+        // deleted the snapshot the session saw (FORGET_KEEPS_UNDO off) → Form 2.
         see(&store, Provider::Claude);
         store.forget_memory("a").unwrap();
         assert_eq!(update(&store, Provider::Claude), Some(cleared.clone()));
         add(&mut store, "Fresh");
         let text = update(&store, Provider::Claude).unwrap();
-        assert!(text.contains("Added:\n- (fact) Fresh\nRemoved:\n- (fact) More 9\n"), "{text}");
+        assert_eq!(text, all(&store));
+        assert!(text.contains("- (fact) Fresh\n") && !text.contains("More 9"), "{text}");
         // Lost snapshot and empty memory now → Form 3.
         see(&store, Provider::Claude);
         for n in 0..11 {
@@ -2581,15 +2879,17 @@ mod tests {
         want.sort();
         assert_eq!(held, want);
 
-        // The six dropped ops are logged, one line each, and nothing else.
+        // The six dropped ops are logged, one line each, and nothing else. An
+        // add is named by its place in `add` and its kind, never its text
+        // (TASK-005 F-3).
         let dropped = |op: &str, why: &str| format!("memory a: dropped {op}: {why}");
         let mut want = vec![
             dropped(&format!("remove {}", p.id), "pinned fact"),
             dropped(&format!("update {}", u.id), "user fact"),
             dropped(&format!("update {}", x.id), "unknown or archived fact"),
-            dropped("add \"team lead is an\"", "duplicate"),
-            dropped(&format!("add {:?}", "x".repeat(301)), ITEM_LENGTH),
-            dropped("add \"\"", ITEM_LENGTH),
+            dropped("add #1 (fact)", "duplicate"),
+            dropped("add #2 (fact)", ITEM_LENGTH),
+            dropped("add #3 (fact)", ITEM_LENGTH),
         ];
         let mut log_sorted = log.clone();
         log_sorted.sort();
@@ -2625,7 +2925,7 @@ mod tests {
         assert!(take_log().is_empty());
 
         // Dropped ops that carry a secret: a duplicate, an over-long fact,
-        // and an update of a user fact. The log shows them redacted.
+        // and an update of a user fact. The log names them without their text.
         let user = add(&mut store, "User fact");
         let m = apply(
             &mut store,
@@ -2645,7 +2945,10 @@ mod tests {
         for line in &log {
             assert!(!line.contains(secret) && !line.contains("hunter2"), "secret in log: {line}");
         }
-        assert!(log.iter().any(|l| l.contains("[redacted]") && l.ends_with(": duplicate")), "{log:#?}");
+        assert!(log.iter().any(|l| l == "memory a: dropped add #1 (fact): duplicate"), "{log:#?}");
+        for line in &log {
+            assert!(!line.contains("PASSWORD") && !line.contains("yyy") && !line.contains("[redacted]"), "fact text in log: {line}");
+        }
     }
 
     /// TC-003-27 row 1: 10 revisions kept, built with `apply_memory_ops`;
@@ -2766,7 +3069,7 @@ mod tests {
         let mut store = memory_store();
         let mut m = Vec::new();
         for n in 1..=50i64 {
-            let body = if n % 2 == 1 { MessageBody::User { text: format!("M{n}") } } else { MessageBody::Agent { text: format!("M{n}") } };
+            let body = if n % 2 == 1 { MessageBody::User { text: format!("M{n}") } } else { MessageBody::agent(format!("M{n}")) };
             m.push(store.push_message("a", Message { created_at: 1000 + n * 10, ..Message::new(body) }).unwrap());
             store.push_message("a", Message { created_at: 1005 + n * 10, ..Message::new(MessageBody::System { text: "note".into() }) }).unwrap();
         }

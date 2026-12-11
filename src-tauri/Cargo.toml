@@ -38,3 +38,7 @@ strip = true
 [features]
 # Embedded WebDriver server for `npm run test:e2e`. Never enable in shipping builds.
 e2e = ["dep:tauri-plugin-wdio-webdriver"]
+
+[dev-dependencies]
+# Paused clock for the 60 s flush timeout test (TC-005-11).
+tokio = { version = "1", features = ["test-util"] }

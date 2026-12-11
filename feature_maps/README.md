@@ -23,7 +23,7 @@ Read the feature's file before changing it. Then run only the tests it lists.
 | [MCP servers and tools](mcp-servers-and-tools.md) | 1.0.4 | 1 |
 | [An AI model for each bot](ai-model-per-bot.md) | 1.0.5 | 2 |
 | [Antigravity as an AI agent](antigravity-provider.md) | unreleased | 3 |
-| [Bot memory](memory.md) | unreleased | 5 |
+| [Bot memory](memory.md) | unreleased | 11 |
 
 Export and import (`sharing.rs`, `ImportDialog.tsx`, `e2e/sharing.test.ts`) is on `dev` but not in a release yet, so it has no file here.
 
