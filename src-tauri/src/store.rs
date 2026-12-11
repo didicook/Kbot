@@ -271,10 +271,16 @@ thread_local! {
 }
 
 /// Logs a memory decision (e.g. a summarizer op that was dropped) to stderr.
-fn log_memory(line: String) {
+pub(crate) fn log_memory(line: String) {
     #[cfg(test)]
     MEMORY_LOG.with(|log| log.borrow_mut().push(line.clone()));
     eprintln!("{line}");
+}
+
+/// The memory log lines of this thread since the last call (tests only).
+#[cfg(test)]
+pub(crate) fn take_memory_log() -> Vec<String> {
+    MEMORY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
 /// Forgets what every provider's session saw of memory (sessions forgotten).
@@ -517,9 +523,27 @@ impl Store {
     }
 
     /// Moves onboarding to `step` (`None` = not onboarding) and sets the setup state.
+    /// Finishing or skipping onboarding (pending → done/skipped) also sets
+    /// `memory_from` to the newest message, so the onboarding conversation is
+    /// never folded into memory (TASK-005 F-1; `watermark_at` is untouched).
     pub fn set_setup(&self, bot_id: &str, state: SetupState, step: Option<&Step>) -> Result<(), String> {
         let step = step.map(serde_json::to_string).transpose().map_err(err)?;
-        self.update_bot(bot_id, "setup_state = ?2, setup_step = ?3", &[&to_text(&state), &step])
+        let was: Option<String> = self
+            .conn
+            .query_row("SELECT setup_state FROM bots WHERE id = ?1", [bot_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        self.update_bot(bot_id, "setup_state = ?2, setup_step = ?3", &[&to_text(&state), &step])?;
+        if was.as_deref() == Some(to_text(&SetupState::Pending).as_str()) && state != SetupState::Pending && step.is_none() {
+            tx.execute(
+                "UPDATE bots SET memory_from = COALESCE((SELECT MAX(created_at) FROM messages WHERE bot_id = ?1), memory_from)
+                 WHERE id = ?1",
+                [bot_id],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)
     }
 
     pub fn session_id(&self, bot_id: &str, provider: Provider) -> Result<Option<String>, String> {
@@ -1084,9 +1108,9 @@ impl Store {
             .map(|i| updates.iter().find(|(id, _)| *id == i.id).map_or(&i.text, |(_, t)| t).to_lowercase())
             .collect();
         let mut adds = Vec::new();
-        for add in &ops.add {
-            // Redacted: a dropped op's text must not leak a secret into the log (R10).
-            let op = format!("add {:?}", memory::redact(&add.text));
+        for (n, add) in ops.add.iter().enumerate() {
+            // Never the fact's text: logs carry no memory or message text (TASK-005 F-3).
+            let op = format!("add #{} ({})", n + 1, add.kind.label());
             match memory::clean_fact(&add.text) {
                 Err(e) => dropped(&op, &e),
                 Ok(text) if texts.contains(&text.to_lowercase()) => dropped(&op, "duplicate"),
@@ -1314,6 +1338,9 @@ impl Store {
     pub fn pending_messages(&self, bot_id: &str) -> Result<Vec<Message>, String> {
         self.memory_bot(bot_id)?;
         const KINDS: &str = "json_extract(body, '$.type') IN ('user', 'agent')";
+        // Onboarding (at or before `bots.memory_from`) is never pending.
+        const AFTER_SETUP: &str =
+            "created_at > COALESCE((SELECT memory_from FROM bots WHERE id = messages.bot_id), -9223372036854775808)";
         let collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<Message>, String> {
             self.conn
                 .prepare_cached(sql)
@@ -1327,6 +1354,7 @@ impl Store {
             Some(watermark) => collect(
                 &format!(
                     "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 AND {KINDS} AND created_at > ?2
+                       AND {AFTER_SETUP}
                      ORDER BY created_at, rowid"
                 ),
                 &[&bot_id, &watermark],
@@ -1334,7 +1362,7 @@ impl Store {
             None => {
                 let mut last = collect(
                     &format!(
-                        "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 AND {KINDS}
+                        "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 AND {KINDS} AND {AFTER_SETUP}
                          ORDER BY created_at DESC, rowid DESC LIMIT ?2"
                     ),
                     &[&bot_id, &(memory::BACKFILL_MESSAGES as i64)],
@@ -1362,7 +1390,8 @@ impl Store {
             .prepare_cached(
                 "SELECT b.id FROM (
                      SELECT bots.id, (SELECT MAX(created_at) FROM messages WHERE bot_id = bots.id) AS newest,
-                            (SELECT watermark_at FROM bot_memory WHERE bot_id = bots.id) AS watermark
+                            (SELECT watermark_at FROM bot_memory WHERE bot_id = bots.id) AS watermark,
+                            bots.memory_from
                      FROM bots
                      WHERE setup_state != 'pending'
                        AND NOT (setup_state = 'done' AND setup_step IS NOT NULL)
@@ -1371,7 +1400,8 @@ impl Store {
                  WHERE b.newest <= ?1
                    AND (SELECT COUNT(*) FROM messages
                         WHERE bot_id = b.id AND json_extract(body, '$.type') IN ('user', 'agent')
-                          AND created_at > COALESCE(b.watermark, -1)) >= 2
+                          AND created_at > COALESCE(b.watermark, -1)
+                          AND created_at > COALESCE(b.memory_from, -1)) >= 2
                  ORDER BY b.newest, b.id",
             )
             .map_err(err)?
@@ -1837,7 +1867,7 @@ mod tests {
 
         let mut store = Store::init(conn).unwrap();
         let applied: i64 = store.conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(applied, 8);
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
         let old = store.bot("old").unwrap();
         assert!(old.config.memory && old.config.web_access);
         assert_eq!(store.memory("old").unwrap(), Memory::default());
@@ -1850,7 +1880,7 @@ mod tests {
         // Applying again does nothing.
         migrate::run(&mut store.conn).unwrap();
         let applied: i64 = store.conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(applied, 8);
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
     }
 
     #[test]
@@ -2292,6 +2322,101 @@ mod tests {
         assert_eq!(store.last_message_at("nope").unwrap(), None);
     }
 
+    /// TASK-005 F-1 (TC-005-01/04/21/24): the onboarding conversation (its
+    /// prompts and the user's answers, stored as plain agent/user messages) is
+    /// never pending, for after-turn, flush, backfill and the idle list. The
+    /// watermark stays unset.
+    #[test]
+    fn onboarding_messages_are_never_pending() {
+        let at = |store: &mut Store, id: &str, at: i64, body: MessageBody| {
+            store.push_message(id, Message { created_at: at, ..Message::new(body) }).unwrap();
+        };
+        let onboard = |store: &mut Store, id: &str| {
+            store.insert_bot(bot(id, 1)).unwrap();
+            at(store, id, 10, MessageBody::SetupChoice { step: "kind".into(), question: "q".into(), options: vec![], selected: None });
+            at(store, id, 11, MessageBody::agent("Describe what I should do. For example: Help me write replies to customer emails"));
+            at(store, id, 12, MessageBody::User { text: "Help me plan my week".into() });
+            at(store, id, 13, MessageBody::agent("A few quick questions so I get this right. Which topics matter most to you?"));
+            at(store, id, 14, MessageBody::User { text: "Work and gym".into() });
+        };
+        for state in [SetupState::Done, SetupState::Skipped] {
+            let mut store = Store::open_in_memory().unwrap();
+            onboard(&mut store, "a");
+            store.set_setup("a", state, None).unwrap();
+            at(&mut store, "a", 15, MessageBody::System { text: "Setup complete".into() });
+            assert!(store.pending_messages("a").unwrap().is_empty(), "{state:?}: onboarding is not pending");
+            assert_eq!(store.memory("a").unwrap().watermark_at, None, "the watermark is untouched");
+            at(&mut store, "a", 20, MessageBody::User { text: "m1".into() });
+            at(&mut store, "a", 21, MessageBody::agent("r1"));
+            let texts: Vec<_> = store.pending_messages("a").unwrap().iter().map(|m| m.created_at).collect();
+            assert_eq!(texts, [20, 21], "{state:?}: only the chat after setup");
+            // Idle: 2 pending after setup → listed; the 4 onboarding ones don't count.
+            assert_eq!(store.idle_memory_bots(100).unwrap(), ["a"]);
+            store.conn.execute("DELETE FROM messages WHERE bot_id = 'a' AND created_at = 21", []).unwrap();
+            assert!(store.idle_memory_bots(100).unwrap().is_empty(), "1 pending after setup is not enough");
+        }
+        // With a watermark set later, onboarding stays out too.
+        let mut store = Store::open_in_memory().unwrap();
+        onboard(&mut store, "b");
+        store.set_setup("b", SetupState::Done, None).unwrap();
+        let v = store.memory("b").unwrap().version;
+        store.apply_memory_ops("b", v, &MemoryOps { watermark_at: Some(5), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
+        at(&mut store, "b", 30, MessageBody::User { text: "m".into() });
+        assert_eq!(store.pending_messages("b").unwrap().len(), 1);
+        // A `/setup` change (done → done) doesn't move the start: the chat
+        // before it stays pending.
+        at(&mut store, "b", 31, MessageBody::agent("r"));
+        store.set_setup("b", SetupState::Done, Some(&Step::Description)).unwrap();
+        store.set_setup("b", SetupState::Done, None).unwrap();
+        assert_eq!(store.pending_messages("b").unwrap().len(), 2);
+        // Skipping with no message at all leaves nothing out.
+        store.insert_bot(bot("c", 1)).unwrap();
+        store.set_setup("c", SetupState::Skipped, None).unwrap();
+        at(&mut store, "c", 1, MessageBody::User { text: "first".into() });
+        assert_eq!(store.pending_messages("c").unwrap().len(), 1);
+    }
+
+    /// TC-005-26 rows 4–5: a team chat never compacts (after-turn, idle tick,
+    /// flush) and gets no memory row; a team member's own chat follows the
+    /// idle rules like any bot's.
+    #[test]
+    fn tc_005_26_team_chat_never_compacts_and_members_follow_idle_rules() {
+        use crate::memory::{self, Compactions};
+        use std::sync::Mutex;
+        let min = 60_000;
+        let now = 1_000 * min;
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bot(bot("lead", 1)).unwrap();
+        store.set_setup("lead", SetupState::Skipped, None).unwrap();
+        store.insert_team(&team("t1", "lead")).unwrap();
+        assert_eq!(store.bot("lead").unwrap().team_id.as_deref(), Some("t1"));
+        // The team chat: 10 messages, 8,000 chars, idle for 30 min.
+        for k in 0..10 {
+            let body = if k % 2 == 0 { MessageBody::User { text: "u".repeat(800) } } else { MessageBody::agent("a".repeat(800)) };
+            store.push_message("t1", Message { created_at: now - 30 * min + k, ..Message::new(body) }).unwrap();
+        }
+        let store = Mutex::new(store);
+        let c = Compactions::default();
+        assert!(memory::after_turn_start(&store, &c, "t1", None, true).is_none(), "after-turn: no call");
+        assert!(memory::idle_start(&store, &c, &[], now, memory::IDLE_AFTER, true).is_none(), "idle tick: no call");
+        assert!(memory::flush_applies(&store, "t1").unwrap_err().starts_with("unknown bot"), "flush: no call");
+        assert!(!c.any_running());
+        // The member's own chat, idle for 10:00 with 2 pending: idle rules apply.
+        for (k, body) in [MessageBody::User { text: "m".into() }, MessageBody::agent("r")].into_iter().enumerate() {
+            let at = now - 10 * min - 1 + k as i64;
+            store.lock().unwrap().push_message("lead", Message { created_at: at, ..Message::new(body) }).unwrap();
+        }
+        let (guard, snap) = memory::idle_start(&store, &c, &[], now, memory::IDLE_AFTER, true).expect("member's chat is due");
+        assert_eq!(snap.bot.id, "lead");
+        drop(guard);
+        // Nothing was written for the team id.
+        let s = store.lock().unwrap();
+        for table in ["bot_memory", "bot_memory_items", "bot_memory_revisions"] {
+            let n: i64 = s.conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE bot_id = 't1'"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+    }
+
     #[test]
     fn deleting_a_bot_deletes_its_memory() {
         let mut store = memory_store();
@@ -2696,15 +2821,17 @@ mod tests {
         want.sort();
         assert_eq!(held, want);
 
-        // The six dropped ops are logged, one line each, and nothing else.
+        // The six dropped ops are logged, one line each, and nothing else. An
+        // add is named by its place in `add` and its kind, never its text
+        // (TASK-005 F-3).
         let dropped = |op: &str, why: &str| format!("memory a: dropped {op}: {why}");
         let mut want = vec![
             dropped(&format!("remove {}", p.id), "pinned fact"),
             dropped(&format!("update {}", u.id), "user fact"),
             dropped(&format!("update {}", x.id), "unknown or archived fact"),
-            dropped("add \"team lead is an\"", "duplicate"),
-            dropped(&format!("add {:?}", "x".repeat(301)), ITEM_LENGTH),
-            dropped("add \"\"", ITEM_LENGTH),
+            dropped("add #1 (fact)", "duplicate"),
+            dropped("add #2 (fact)", ITEM_LENGTH),
+            dropped("add #3 (fact)", ITEM_LENGTH),
         ];
         let mut log_sorted = log.clone();
         log_sorted.sort();
@@ -2740,7 +2867,7 @@ mod tests {
         assert!(take_log().is_empty());
 
         // Dropped ops that carry a secret: a duplicate, an over-long fact,
-        // and an update of a user fact. The log shows them redacted.
+        // and an update of a user fact. The log names them without their text.
         let user = add(&mut store, "User fact");
         let m = apply(
             &mut store,
@@ -2760,7 +2887,10 @@ mod tests {
         for line in &log {
             assert!(!line.contains(secret) && !line.contains("hunter2"), "secret in log: {line}");
         }
-        assert!(log.iter().any(|l| l.contains("[redacted]") && l.ends_with(": duplicate")), "{log:#?}");
+        assert!(log.iter().any(|l| l == "memory a: dropped add #1 (fact): duplicate"), "{log:#?}");
+        for line in &log {
+            assert!(!line.contains("PASSWORD") && !line.contains("yyy") && !line.contains("[redacted]"), "fact text in log: {line}");
+        }
     }
 
     /// TC-003-27 row 1: 10 revisions kept, built with `apply_memory_ops`;

@@ -214,13 +214,19 @@ fn json_spec(
     }
 }
 
+/// Whether a turn's result starts an after-turn compaction (TASK-005 T1):
+/// only a finished turn, not a stopped or failed one.
+pub fn compacts_after(result: &Result<Outcome, String>) -> bool {
+    matches!(result, Ok(outcome) if !outcome.stopped && !outcome.failed)
+}
+
 /// Starts a run for `ticket.bot_id` in the background. A turn that finished
 /// (not stopped, not failed) may then fold the chat into memory, in the
 /// background and after the bot is free again (TASK-005 T1).
 pub fn spawn(app: AppHandle, ticket: Ticket, trigger: Trigger) {
     tauri::async_runtime::spawn(async move {
         let result = run(&app, &ticket, trigger).await;
-        let finished = matches!(&result, Ok(outcome) if !outcome.stopped && !outcome.failed);
+        let finished = compacts_after(&result);
         if let Err(err) = result {
             post(&app, &ticket.bot_id, MessageBody::System { text: err });
         }
@@ -1136,6 +1142,34 @@ mod tests {
             let s = spec(&other, JsonOptions { model: None, effort: Some(Effort::Low) });
             let want = if provider == Provider::Codex { "gpt-x" } else { "gem-y" };
             assert_eq!((s.model.as_deref(), s.effort), (Some(want), Some(Effort::Low)));
+        }
+    }
+
+    /// TC-005-18: the summarizer's model per provider, through
+    /// `memory::summarizer_options` (what `memory::ask` passes) and the CLI
+    /// spec: Haiku on Claude, the bot's own model on Codex and Antigravity;
+    /// effort low, JSON schema, ephemeral session, no tools, no resume.
+    #[test]
+    fn tc_005_18_summarizer_model_per_provider() {
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        let schema = serde_json::json!({"type": "object"});
+        let rows = [
+            (Provider::Claude, AgentConfig { model: Some("claude-opus-5-5".into()), ..AgentConfig::default() }, "claude-haiku-5-5"),
+            (Provider::Codex, AgentConfig { provider: Some(Provider::Codex), codex_model: Some("gpt-x".into()), ..AgentConfig::default() }, "gpt-x"),
+            (
+                Provider::Antigravity,
+                AgentConfig { provider: Some(Provider::Antigravity), antigravity_model: Some("agy-y".into()), ..AgentConfig::default() },
+                "agy-y",
+            ),
+        ];
+        for (provider, config, want) in rows {
+            let b = bot(config);
+            assert_eq!(settings.provider_for(&b.config), provider);
+            let opts = crate::memory::summarizer_options(settings.provider_for(&b.config));
+            let s = json_spec(&b, &settings, "sys".into(), "p".into(), schema.clone(), false, "/tmp/b".into(), opts);
+            assert_eq!((s.model.as_deref(), s.effort), (Some(want), Some(Effort::Low)), "{provider:?}");
+            assert!(s.json_schema.is_some());
+            assert_eq!((s.session, s.tools, s.add_dirs.len()), (Session::Ephemeral, Tools::None, 0), "{provider:?}");
         }
     }
 

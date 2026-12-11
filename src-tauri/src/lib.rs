@@ -159,7 +159,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event
                 && let Some(state) = app.try_state::<AppState>()
             {
-                state.memory.cancel_all();
+                memory::quit(&state.memory);
             }
         });
 }

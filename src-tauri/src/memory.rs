@@ -369,10 +369,13 @@ pub struct Chunk {
 }
 
 /// Plan A.3 rule 5: oldest first, at most `MAX_CALL_CHARS` rendered chars
-/// each (a line plus its blank-line separator), never splitting messages
-/// with the same `created_at` (a chunk may then go over), at most
-/// `MAX_CHUNKS_PER_RUN`. The last chunk's watermark is `last_at`.
+/// each (the lines joined by a blank line, `\n\n`, between them: none after
+/// the last), never splitting messages with the same `created_at` (a chunk
+/// may then go over), at most `MAX_CHUNKS_PER_RUN`. The last chunk's
+/// watermark is `last_at`.
 pub fn chunks(p: &Pending) -> Vec<Chunk> {
+    // Each line with the separator in front of it; the first line has none,
+    // so a chunk renders as its sum minus 2.
     let size = |l: &Line| l.text.chars().count() + 2;
     let mut groups: Vec<Vec<Line>> = Vec::new();
     for line in &p.lines {
@@ -386,13 +389,13 @@ pub fn chunks(p: &Pending) -> Vec<Chunk> {
     let mut chars = 0;
     for group in groups {
         let need: usize = group.iter().map(size).sum();
-        if !current.is_empty() && chars + need > MAX_CALL_CHARS {
+        if !current.is_empty() && chars + need - 2 > MAX_CALL_CHARS {
             let watermark = current.last().unwrap().created_at;
             out.push(Chunk { lines: std::mem::take(&mut current), watermark });
             chars = 0;
         }
-        if current.is_empty() && need > MAX_CALL_CHARS {
-            eprintln!("memory: {} messages with one timestamp go over one call ({need} chars)", group.len());
+        if current.is_empty() && need - 2 > MAX_CALL_CHARS {
+            log(format!("memory: {} messages with one timestamp go over one call ({} chars)", group.len(), need - 2));
         }
         chars += need;
         current.extend(group);
@@ -726,6 +729,11 @@ impl Compactions {
         f.count
     }
 
+    #[cfg(test)]
+    fn failure_count(&self, bot_id: &str) -> u32 {
+        self.inner.failures.lock().unwrap().get(bot_id).map_or(0, |f| f.count)
+    }
+
     fn record_success(&self, bot_id: &str) {
         self.inner.failures.lock().unwrap().remove(bot_id);
     }
@@ -865,7 +873,7 @@ where
                 }
                 Err(End::GaveUp) if !retried => {
                     retried = true;
-                    eprintln!("memory {bot_id}: memory changed during the call, reading it again");
+                    log(format!("memory {bot_id}: memory changed during the call, reading it again"));
                     match snapshot(store, &bot_id, cutoff) {
                         Ok(Some(fresh)) => snap = fresh,
                         Ok(None) => {
@@ -909,6 +917,12 @@ fn idle_after() -> Duration {
     IDLE_AFTER
 }
 
+/// Logs a compaction decision to stderr (ids, counts and reasons only: never
+/// message or fact text). Captured in tests.
+fn log(line: String) {
+    crate::store::log_memory(line);
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -917,19 +931,21 @@ fn today() -> String {
     chrono::Local::now().format("%A, %B %-d, %Y").to_string()
 }
 
-/// The summarizer call on the bot's provider: Haiku on Claude, the bot's
-/// model elsewhere; effort low.
+/// The summarizer's model and effort on `provider` (PRD B.4): Haiku on
+/// Claude; on Codex and Antigravity no override, so the bot's own model.
+/// Effort is always low.
+pub fn summarizer_options(provider: Provider) -> JsonOptions {
+    JsonOptions { model: (provider == Provider::Claude).then(|| SUMMARIZER_MODEL.to_string()), effort: Some(Effort::Low) }
+}
+
+/// The summarizer call on the bot's provider (`summarizer_options`).
 fn ask(app: &AppHandle, cancel: Arc<Notify>) -> impl FnMut(Bot, String, String) -> BoxFuture + use<> {
     let app = app.clone();
     move |bot: Bot, system: String, prompt: String| {
         let app = app.clone();
         let cancel = cancel.clone();
         Box::pin(async move {
-            let provider = agent::app_settings(&app).provider_for(&bot.config);
-            let opts = JsonOptions {
-                model: (provider == Provider::Claude).then(|| SUMMARIZER_MODEL.to_string()),
-                effort: Some(Effort::Low),
-            };
+            let opts = summarizer_options(agent::app_settings(&app).provider_for(&bot.config));
             agent::ask_json_with(&app, &bot, system, prompt, schema(), cancel, opts).await
         }) as BoxFuture
     }
@@ -950,60 +966,75 @@ fn settle(compactions: &Compactions, bot_id: &str, why: Why, out: &Outcome) -> O
     match &out.end {
         End::Done | End::More if out.calls > 0 => {
             compactions.record_success(bot_id);
-            eprintln!(
+            log(format!(
                 "memory {bot_id}: compacted {} messages in {} call(s) ({}), v{} → v{}",
                 out.messages,
                 out.calls,
                 why.label(),
                 out.from,
                 out.to
-            );
+            ));
             None
         }
         End::Done | End::More => None,
         End::Discarded(reason) => {
-            eprintln!("memory {bot_id}: result discarded ({reason})");
+            log(format!("memory {bot_id}: result discarded ({reason})"));
             None
         }
         End::GaveUp => {
-            eprintln!("memory {bot_id}: memory changed during the call again, trying at the next trigger");
+            log(format!("memory {bot_id}: memory changed during the call again, trying at the next trigger"));
             None
         }
         End::Cancelled => {
-            eprintln!("memory {bot_id}: compaction cancelled");
+            log(format!("memory {bot_id}: compaction cancelled"));
             None
         }
         End::Failed(e) => {
             let count = compactions.record_failure(bot_id, e, now_ms());
-            eprintln!("memory {bot_id}: compaction failed ({count}/{MAX_FAILURES}): {}", failure_reason(e));
+            log(format!("memory {bot_id}: compaction failed ({count}/{MAX_FAILURES}): {}", failure_reason(e)));
             if count == MAX_FAILURES {
-                eprintln!("memory {bot_id}: auto compaction stopped until restart");
+                log(format!("memory {bot_id}: auto compaction stopped until restart"));
             }
             Some(e.clone())
         }
     }
 }
 
-/// T1: after a finished turn, in the background; never awaited by the run.
-pub fn after_turn(app: &AppHandle, bot_id: &str) {
-    let state = app.state::<AppState>();
-    if !auto_enabled() || state.memory.stopped(bot_id).is_some() {
-        return;
+/// T1's decision, without Tauri: claims the bot and returns what to send
+/// when an after-turn compaction is due; `None` (no call) when auto
+/// compaction is off or stopped, one of the bot's is running, the bot isn't
+/// eligible, or it is under both thresholds.
+pub fn after_turn_start(
+    store: &Mutex<Store>,
+    compactions: &Compactions,
+    bot_id: &str,
+    cutoff: Option<i64>,
+    auto: bool,
+) -> Option<(Guard, Snapshot)> {
+    if !auto || compactions.stopped(bot_id).is_some() {
+        return None;
     }
-    let Some(guard) = state.memory.try_begin(bot_id) else { return };
+    let guard = compactions.try_begin(bot_id)?;
+    match snapshot(store, bot_id, cutoff) {
+        Ok(Some(snap)) if due_after_turn(&snap.pending) => Some((guard, snap)),
+        Ok(_) => None,
+        Err(e) => {
+            log(format!("memory {bot_id}: couldn't read what to compact: {e}"));
+            None
+        }
+    }
+}
+
+/// T1: after a finished turn (`agent::compacts_after`), in the background;
+/// never awaited by the run.
+pub fn after_turn(app: &AppHandle, bot_id: &str) {
     let (app, bot_id) = (app.clone(), bot_id.to_string());
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let cutoff = state.runs.started_at(&bot_id);
-        let snap = match snapshot(&state.store, &bot_id, cutoff) {
-            Ok(Some(snap)) if due_after_turn(&snap.pending) => snap,
-            Ok(_) => return,
-            Err(e) => {
-                eprintln!("memory {bot_id}: couldn't read what to compact: {e}");
-                return;
-            }
-        };
-        run(&app, guard, snap, Why::AfterTurn, cutoff).await;
+        if let Some((guard, snap)) = after_turn_start(&state.store, &state.memory, &bot_id, cutoff, auto_enabled()) {
+            run(&app, guard, snap, Why::AfterTurn, cutoff).await;
+        }
     });
 }
 
@@ -1020,45 +1051,65 @@ async fn run(app: &AppHandle, guard: Guard, snap: Snapshot, why: Why, cutoff: Op
     }
 }
 
-/// T2, from the scheduler tick: starts at most one idle compaction, and none
-/// while another compaction runs (D-4).
-pub fn idle_tick(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    if !auto_enabled() || state.memory.any_running() {
-        return;
+/// T2's decision for one scheduler tick, without Tauri: claims and returns
+/// at most one bot due for an idle compaction, and none while any
+/// compaction runs (D-4). Skips bots that are running (`running`), stopped,
+/// or failed less than `IDLE_RETRY_AFTER_FAILURE` ago.
+pub fn idle_start(
+    store: &Mutex<Store>,
+    compactions: &Compactions,
+    running: &[String],
+    now: i64,
+    idle: Duration,
+    auto: bool,
+) -> Option<(Guard, Snapshot)> {
+    if !auto || compactions.any_running() {
+        return None;
     }
-    let now = now_ms();
-    let idle = idle_after();
-    let candidates = match state.store.lock().unwrap().idle_memory_bots(now - idle.as_millis() as i64) {
+    let candidates = match store.lock().unwrap().idle_memory_bots(now - idle.as_millis() as i64) {
         Ok(ids) => ids,
         Err(e) => {
-            eprintln!("memory: couldn't list idle chats: {e}");
-            return;
+            log(format!("memory: couldn't list idle chats: {e}"));
+            return None;
         }
     };
-    let running = state.runs.running();
     for bot_id in candidates {
-        if running.contains(&bot_id) || state.memory.stopped(&bot_id).is_some() {
+        if running.contains(&bot_id) || compactions.stopped(&bot_id).is_some() {
             continue;
         }
-        let failed_at = state.memory.last_failure_at(&bot_id);
+        let failed_at = compactions.last_failure_at(&bot_id);
         if failed_at.is_some_and(|at| now - at < IDLE_RETRY_AFTER_FAILURE.as_millis() as i64) {
             continue;
         }
-        let Some(guard) = state.memory.try_begin(&bot_id) else { continue };
-        let newest = state.store.lock().unwrap().last_message_at(&bot_id).ok().flatten();
-        let snap = match snapshot(&state.store, &bot_id, None) {
-            Ok(Some(snap)) if idle_due(&snap.pending, newest, now, failed_at, idle) => snap,
+        let Some(guard) = compactions.try_begin(&bot_id) else { continue };
+        let newest = store.lock().unwrap().last_message_at(&bot_id).ok().flatten();
+        match snapshot(store, &bot_id, None) {
+            Ok(Some(snap)) if idle_due(&snap.pending, newest, now, failed_at, idle) => return Some((guard, snap)),
             Ok(_) => continue,
             Err(e) => {
-                eprintln!("memory {bot_id}: couldn't read what to compact: {e}");
+                log(format!("memory {bot_id}: couldn't read what to compact: {e}"));
                 continue;
             }
-        };
+        }
+    }
+    None
+}
+
+/// T2, from the scheduler tick: starts at most one idle compaction
+/// (`idle_start`).
+pub fn idle_tick(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let running = state.runs.running();
+    if let Some((guard, snap)) = idle_start(&state.store, &state.memory, &running, now_ms(), idle_after(), auto_enabled()) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move { run(&app, guard, snap, Why::Idle, None).await });
-        return;
     }
+}
+
+/// The app is quitting (`RunEvent::Exit`): every compaction is cancelled;
+/// a compaction cut short writes nothing and its messages stay pending.
+pub fn quit(compactions: &Compactions) {
+    compactions.cancel_all();
 }
 
 /// The flush core, without Tauri (plan B.4): waits for a running compaction
@@ -1106,10 +1157,17 @@ where
                 cancel.notify_one();
             }
             let count = compactions.record_failure(bot_id, FLUSH_TIMED_OUT, now_ms());
-            eprintln!("memory {bot_id}: compaction failed ({count}/{MAX_FAILURES}): {FLUSH_TIMED_OUT}");
+            log(format!("memory {bot_id}: compaction failed ({count}/{MAX_FAILURES}): {FLUSH_TIMED_OUT}"));
             Err(update_failed(FLUSH_TIMED_OUT))
         }
     }
+}
+
+/// Whether a flush of `bot_id` may call the summarizer: `unknown bot` for a
+/// team or a deleted bot; `Ok(false)` (resolve without a call) when memory
+/// is off or the bot is being set up or changed with `/setup`.
+pub fn flush_applies(store: &Mutex<Store>, bot_id: &str) -> Result<bool, String> {
+    Ok(eligible(&store.lock().unwrap().bot(bot_id)?))
 }
 
 /// T3: `flush_memory`, and before rotation (TASK-007). `unknown bot` for a
@@ -1117,8 +1175,7 @@ where
 /// being set up or nothing is pending.
 pub async fn flush(app: &AppHandle, bot_id: &str, timeout: Duration, why: Why) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let bot = state.store.lock().unwrap().bot(bot_id)?;
-    if !eligible(&bot) {
+    if !flush_applies(&state.store, bot_id)? {
         return Ok(());
     }
     let before = seen(app, bot_id);
@@ -2154,3 +2211,7 @@ mod compaction_tests {
         let _ = notified;
     }
 }
+
+#[cfg(test)]
+#[path = "memory_tc005_tests.rs"]
+mod tc005_tests;
