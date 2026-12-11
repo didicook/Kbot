@@ -151,8 +151,28 @@ async fn structured(
     let settings = app_settings(app);
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
+    let spec = json_spec(bot, &settings, system_prompt, prompt, schema, as_bot, workdir(app, &bot.id));
+    match provider {
+        Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
+        Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
+        Provider::Antigravity => antigravity::ask_json(app, &bin, spec, cancel).await,
+    }
+}
+
+/// The run of a structured call. The caller's system prompt and prompt go
+/// through as they are: these calls never get the bot's `# Memory` or a
+/// `<memory_update>` (TASK-004, TC-004-18).
+fn json_spec(
+    bot: &Bot,
+    settings: &AppSettings,
+    system_prompt: String,
+    prompt: String,
+    schema: Value,
+    as_bot: bool,
+    cwd: PathBuf,
+) -> RunSpec {
     let extended = as_bot && bot.config.extended_tools;
-    let spec = RunSpec {
+    RunSpec {
         prompt,
         system_prompt,
         session: Session::Ephemeral,
@@ -161,13 +181,8 @@ async fn structured(
         model: settings.model_for(&bot.config),
         effort: Some(settings.effort_for(&bot.config)),
         json_schema: Some(schema),
-        cwd: workdir(app, &bot.id),
+        cwd,
         extended_tools: extended,
-    };
-    match provider {
-        Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
-        Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
-        Provider::Antigravity => antigravity::ask_json(app, &bin, spec, cancel).await,
     }
 }
 
@@ -1002,6 +1017,38 @@ mod tests {
         let off = bot(AgentConfig { memory: false, ..config });
         assert_eq!(system_prompt(&off, &memory_block()), system_prompt(&off, ""));
         assert!(!system_prompt(&off, &memory_block()).contains("# Memory"));
+    }
+
+    #[test]
+    fn json_calls_never_carry_memory() {
+        // TC-004-18: a bot with memory on and a non-empty # Memory block.
+        let block = memory_block();
+        let with_memory = bot(AgentConfig {
+            instructions: "Be kind.".into(),
+            extended_tools: true,
+            workspace_folders: vec!["/Users/me/notes".into()],
+            ..AgentConfig::default()
+        });
+        assert!(with_memory.config.memory);
+        assert!(system_prompt(&with_memory, &block).contains("# Memory"), "its chat turns do get memory");
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        let system = "You help a user set up a personal AI agent.".to_string();
+        let prompt = "Agent name: Morning Bot".to_string();
+        let schema = serde_json::json!({"type": "object"});
+        // `as_bot` false = `ask_json`, true = `ask_json_as_bot`.
+        for as_bot in [false, true] {
+            let spec = json_spec(&with_memory, &settings, system.clone(), prompt.clone(), schema.clone(), as_bot, "/tmp/b".into());
+            assert_eq!(spec.system_prompt, system, "as_bot={as_bot}");
+            assert_eq!(spec.prompt, prompt, "as_bot={as_bot}");
+            assert!(!spec.system_prompt.contains("# Memory") && !spec.system_prompt.contains(crate::memory::BLOCK_HEADER));
+            assert!(!spec.system_prompt.contains("What you remember from earlier conversations"));
+            assert!(!spec.prompt.contains("<memory_update>"));
+            assert_eq!(spec.session, Session::Ephemeral);
+            assert_eq!(spec.extended_tools, as_bot);
+            // Nor anywhere in the CLI's arguments.
+            let args = spec.args().join("\n");
+            assert!(!args.contains("# Memory") && !args.contains("What you remember from earlier conversations"), "{args}");
+        }
     }
 
     #[test]

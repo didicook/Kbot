@@ -1148,6 +1148,16 @@ mod tests {
     }
 
     #[test]
+    fn setup_prompts_never_have_memory() {
+        // TC-004-18: onboarding and /setup call `ask_json` with these system
+        // prompts only; the bot's # Memory is never added to them.
+        for system in [QUESTIONS_PROMPT, REVIEW_PROMPT, EDIT_PROMPT] {
+            assert!(!system.contains("# Memory"), "{system}");
+            assert!(!system.contains(crate::memory::BLOCK_HEADER) && !system.contains("What you remember from earlier conversations"));
+        }
+    }
+
+    #[test]
     fn step_round_trips_as_json() {
         let edit = Step::Generating {
             what: Generate::Edit { request: "shorter".into(), draft: AgentConfig::default(), name: None },

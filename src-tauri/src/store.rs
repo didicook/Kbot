@@ -2387,6 +2387,35 @@ mod tests {
     }
 
     #[test]
+    fn memory_for_turn_ignores_auto_summary_changes() {
+        // TC-004-22 row 2: a summarizer summary change between two resumed turns.
+        let mut store = memory_store();
+        add(&mut store, "User fact");
+        store.set_memory_summary("a", "Plans Q1.", None).unwrap();
+        // Turn 1 (resumed) took the memory as it was.
+        see(&store, Provider::Claude);
+        assert_eq!(update(&store, Provider::Claude), None);
+        let before = store.memory("a").unwrap();
+        let ops = MemoryOps { summary: Some("Plans Q1 and the Hanoi trip.".into()), ..MemoryOps::default() };
+        let after = store.apply_memory_ops("a", before.version, &ops, RevisionReason::Auto).unwrap();
+        assert_eq!(after.summary, "Plans Q1 and the Hanoi trip.");
+        assert!(after.version > before.version, "the summary change is a new version");
+        // Turn 2 (resumed): no <memory_update>, for any provider that saw the old version.
+        let turn = store.memory_for_turn("a", Provider::Claude, true).unwrap();
+        assert_eq!(turn.update, None, "summarizer summary changes don't reach a live session");
+        assert_eq!(turn.version, after.version);
+        see(&store, Provider::Codex);
+        let ops = MemoryOps { summary: Some("Plans Q2.".into()), ..MemoryOps::default() };
+        store.apply_memory_ops("a", after.version, &ops, RevisionReason::Auto).unwrap();
+        assert_eq!(update(&store, Provider::Codex), None);
+        assert_eq!(update(&store, Provider::Claude), None, "two auto changes in a row: still nothing");
+        // A new session gets the new summary in # Memory.
+        let fresh = store.memory_for_turn("a", Provider::Claude, false).unwrap();
+        assert!(fresh.block.contains("## Summary\nPlans Q2.\n"), "{}", fresh.block);
+        assert_eq!(fresh.update, None);
+    }
+
+    #[test]
     fn memory_for_turn_lost_and_unknown() {
         let mut store = memory_store();
         add(&mut store, "Alpha");
