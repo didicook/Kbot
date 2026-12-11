@@ -415,8 +415,9 @@ function setupCommand(botId: string) {
   // Like `setup::has_setup`: team members and bots with instructions are set up too.
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
-    const { provider, model, codexModel, antigravityModel, effort } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort };
+    // Like `setup::restart`, which keeps the saved config: the switches stay as they are.
+    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools } = b.config;
+    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -429,14 +430,20 @@ function advance(botId: string, step: Step, input: string | Extract<Message, { t
   if (typeof input === "string") {
     if (step === "description") {
       config.description = input;
-      enter(botId, config.schedule ? "schedule" : "web");
+      enter(botId, config.schedule ? "schedule" : "workspace");
     } else if (step === "edit") {
       discardChanges(botId);
       think(botId, () => {
-        // "Rename yourself to …" renames; anything else is added to the instructions.
+        // "Rename yourself to …" renames; "Turn off web search" / "Turn off my MCP
+        // tools" flip the switches; anything else is added to the instructions.
         const name = input.match(/^rename (?:yourself )?to (.+)$/i)?.[1].trim() ?? null;
         const draft = structuredClone(config);
-        if (!name) draft.instructions = `${draft.instructions}\n\n${input}`;
+        const turn = input.match(/\bturn (off|on)\b/i)?.[1].toLowerCase();
+        const web = !!turn && /\bturn (?:off|on)\b.*\bweb\b/i.test(input);
+        const tools = !!turn && /\bturn (?:off|on)\b.*\b(?:mcp|tools)\b/i.test(input);
+        if (web) draft.webAccess = turn === "on";
+        if (tools) draft.extendedTools = turn === "on";
+        if (!name && !web && !tools) draft.instructions = `${draft.instructions}\n\n${input}`;
         push(botId, { type: "setupReview", config: draft, confirmed: false, previous: structuredClone(config), name, discarded: false });
       });
     } else if (step === "clarify") {
@@ -463,6 +470,7 @@ function advance(botId: string, step: Step, input: string | Extract<Message, { t
                 : null;
         enter(botId, "description");
       } else {
+        // A legacy "web" card (not asked any more), like `Step::Web`.
         config.webAccess = input.selected === "Yes";
         enter(botId, "workspace");
       }
@@ -477,7 +485,7 @@ function advance(botId: string, step: Step, input: string | Extract<Message, { t
         monthly: input.monthly,
         notify: input.notify,
       };
-      enter(botId, "web");
+      enter(botId, "workspace");
       break;
     case "setupFolders":
       config.workspaceFolders = input.folders;
@@ -525,7 +533,10 @@ const live = new Map<string, Live>();
 
 const isFinished = (s: TaskStatus) => s === "done" || s === "skipped" || s === "failed";
 
-/** `team_bot`: a bot that skips setup, with web access. */
+/** Like `AgentConfig::for_new_bot`: new bots search the web and use the user's own tools. */
+const newBotConfig = (): AgentConfig => ({ ...structuredClone(EMPTY_CONFIG), webAccess: true, extendedTools: true });
+
+/** `team_bot`: a bot that skips setup, with web access and the user's tools. */
 function teamBot(name: string, image: BotImage, description: string, instructions: string): Bot {
   const clean = name.trim();
   if (!clean) throw new Error("Bot name is required");
@@ -538,7 +549,7 @@ function teamBot(name: string, image: BotImage, description: string, instruction
     updatedAt: Date.now(),
     preview: "",
     setupState: "skipped",
-    config: { ...structuredClone(EMPTY_CONFIG), description: description.trim(), instructions: instructions.trim(), webAccess: true },
+    config: { ...newBotConfig(), description: description.trim(), instructions: instructions.trim() },
     lastRunAt: null,
     editing: false,
     unread: false,
@@ -1103,7 +1114,7 @@ export const mockBackend: Backend = {
       updatedAt: Date.now(),
       preview: "",
       setupState: "pending",
-      config: structuredClone(EMPTY_CONFIG),
+      config: newBotConfig(),
       lastRunAt: null,
       editing: false,
       unread: false,

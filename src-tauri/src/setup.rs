@@ -1,7 +1,9 @@
 //! Onboarding: a new bot asks the user what it should do, in the chat.
 //!
-//! Fixed steps (kind, schedule, web, folders) are answered with cards, so
-//! nothing is parsed from free text. Claude is only used to ask a few
+//! Fixed steps (kind, schedule, folders) are answered with cards, so
+//! nothing is parsed from free text. Web search and the user's own CLI setup
+//! are on from creation (`AgentConfig::for_new_bot`), so onboarding doesn't
+//! ask about them; `/setup` or Edit › Agent Info turns them off. Claude is only used to ask a few
 //! clarifying questions about the description and to turn it into
 //! instructions. The current step is saved in `bots.setup_step`, so a setup
 //! interrupted by quitting the app resumes where it left off.
@@ -39,6 +41,8 @@ pub enum Step {
     Kind,
     Description,
     Schedule,
+    /// Not asked any more; kept so a bot waiting on it when the app was
+    /// upgraded can still answer.
     Web,
     Workspace,
     /// Waiting for Claude; no answers accepted.
@@ -114,7 +118,7 @@ pub fn apply(step: &Step, input: Input, config: &mut AgentConfig) -> Result<Next
         }
         (Step::Description, Input::Text(text)) => {
             config.description = text;
-            Next::Ask(if config.schedule.is_some() { Step::Schedule } else { Step::Web })
+            Next::Ask(if config.schedule.is_some() { Step::Schedule } else { Step::Workspace })
         }
         (Step::Schedule, Input::Card(A::Schedule { time, days, every_minutes, date, monthly, notify })) => {
             let previous = config.schedule.clone().unwrap_or_default();
@@ -126,8 +130,10 @@ pub fn apply(step: &Step, input: Input, config: &mut AgentConfig) -> Result<Next
             schedule.validate()?;
             crate::scheduler::check_date(&schedule, None, chrono::Local::now())?;
             config.schedule = Some(schedule);
-            Next::Ask(Step::Web)
+            Next::Ask(Step::Workspace)
         }
+        // Not asked any more; kept so a bot waiting on it when the app was
+        // upgraded can still answer.
         (Step::Web, Input::Card(A::Choice { option })) => {
             config.web_access = match option.as_str() {
                 YES => true,
@@ -189,6 +195,7 @@ pub fn dedupe(folders: Vec<String>) -> Vec<String> {
 fn card_matches(step: &Step, body: &MessageBody) -> bool {
     match (step, body) {
         (Step::Kind, MessageBody::SetupChoice { step, .. }) => step == "kind",
+        // Kept for upgrade: see `Step::Web`.
         (Step::Web, MessageBody::SetupChoice { step, .. }) => step == "web",
         (Step::Schedule, MessageBody::SetupSchedule { .. }) => true,
         (Step::Workspace, MessageBody::SetupFolders { .. }) => true,
@@ -418,6 +425,7 @@ fn enter(app: &AppHandle, bot: &Bot, step: Step) -> Result<(), String> {
                 submitted: false,
             }
         }
+        // Kept for upgrade: see `Step::Web`.
         Step::Web => MessageBody::SetupChoice {
             step: "web".into(),
             question: "Should I be able to search the web?".into(),
@@ -667,6 +675,7 @@ fn describe_edit(name: &str, draft: &AgentConfig, request: &str) -> String {
         "notify": schedule.notify,
         "task": schedule.task,
         "webAccess": draft.web_access,
+        "extendedTools": draft.extended_tools,
         "workspaceFolders": draft.workspace_folders,
     });
     let current = serde_json::to_string_pretty(&current).unwrap_or_default();
@@ -691,10 +700,11 @@ fn edit_schema() -> Value {
             "notify": flag,
             "task": text,
             "webAccess": flag,
+            "extendedTools": flag,
             "workspaceFolders": {"type": "array", "items": {"type": "string"}},
             "note": text
         },
-        "required": ["name", "description", "instructions", "scheduledJob", "everyMinutes", "time", "days", "date", "monthly", "notify", "task", "webAccess", "workspaceFolders", "note"],
+        "required": ["name", "description", "instructions", "scheduledJob", "everyMinutes", "time", "days", "date", "monthly", "notify", "task", "webAccess", "extendedTools", "workspaceFolders", "note"],
         "additionalProperties": false
     })
 }
@@ -710,6 +720,9 @@ pub fn apply_edit(draft: &AgentConfig, v: &Value, is_dir: impl Fn(&str) -> bool)
     config.instructions = text("instructions").unwrap_or(config.instructions);
     if let Some(web) = v["webAccess"].as_bool() {
         config.web_access = web;
+    }
+    if let Some(tools) = v["extendedTools"].as_bool() {
+        config.extended_tools = tools;
     }
     match v["scheduledJob"].as_bool() {
         Some(false) => config.schedule = None,
@@ -815,6 +828,8 @@ an interval. date: \"YYYY-MM-DD\" for a task that runs once on that date instead
 monthly: a task on a date repeats every month on that day. \
 notify: show a notification when a run finishes. task: what to do on each run, one short paragraph.\n\
 - webAccess: whether it can search the web.\n\
+- extendedTools: whether it uses the user's own CLI setup: their MCP servers (like JIRA), skills, plugins, hooks and \
+Claude in Chrome. \"Turn off my MCP tools\" sets it to false; it is separate from webAccess.\n\
 - workspaceFolders: absolute paths of folders it works with. Add or remove only folders the user names.\n\
 - note: one or two short sentences telling the user what you changed. If the request is unclear, or asks for something \
 the setup doesn't cover (like the agent's icon), change nothing and say so.\n\
@@ -830,7 +845,7 @@ mod tests {
 
     #[test]
     fn daily_job_walks_every_step() {
-        let mut config = AgentConfig::default();
+        let mut config = AgentConfig::for_new_bot();
         assert_eq!(apply(&Step::Kind, choice(DAILY), &mut config), Ok(Next::Ask(Step::Description)));
         assert!(config.schedule.is_some());
         assert_eq!(
@@ -845,8 +860,7 @@ mod tests {
             monthly: false,
             notify: false,
         };
-        assert_eq!(apply(&Step::Schedule, Input::Card(schedule), &mut config), Ok(Next::Ask(Step::Web)));
-        assert_eq!(apply(&Step::Web, choice(YES), &mut config), Ok(Next::Ask(Step::Workspace)));
+        assert_eq!(apply(&Step::Schedule, Input::Card(schedule), &mut config), Ok(Next::Ask(Step::Workspace)));
         let folders = SetupAnswer::Folders { folders: vec!["/a".into(), "/a".into(), " ".into()] };
         assert_eq!(apply(&Step::Workspace, Input::Card(folders), &mut config), Ok(Next::Generate(Generate::Questions)));
 
@@ -868,6 +882,7 @@ mod tests {
         assert_eq!(config.description, "AI news brief");
         assert_eq!(config.instructions, "Be brief.");
         assert!(config.web_access);
+        assert!(config.extended_tools);
         assert_eq!(config.workspace_folders, ["/a"]);
     }
 
@@ -889,7 +904,7 @@ mod tests {
             monthly: false,
             notify: true,
         };
-        assert_eq!(apply(&Step::Schedule, Input::Card(schedule), &mut config), Ok(Next::Ask(Step::Web)));
+        assert_eq!(apply(&Step::Schedule, Input::Card(schedule), &mut config), Ok(Next::Ask(Step::Workspace)));
         let schedule = config.schedule.as_ref().unwrap();
         assert_eq!((schedule.every_minutes, schedule.notify, schedule.time.as_str()), (Some(15), true, "08:00"));
 
@@ -917,7 +932,7 @@ mod tests {
                 notify: true,
             })
         };
-        assert_eq!(apply(&Step::Schedule, card("2099-01-31", true), &mut config), Ok(Next::Ask(Step::Web)));
+        assert_eq!(apply(&Step::Schedule, card("2099-01-31", true), &mut config), Ok(Next::Ask(Step::Workspace)));
         let schedule = config.schedule.clone().unwrap();
         assert_eq!((schedule.date.as_deref(), schedule.monthly, schedule.time.as_str()), (Some("2099-01-31"), true, "09:15"));
         assert!(describe_for_claude(&Bot { config: config.clone(), ..bot() }).contains("runs monthly on the 31st at 09:15"));
@@ -942,11 +957,44 @@ mod tests {
     }
 
     #[test]
-    fn chat_agent_skips_schedule() {
+    fn chat_agent_goes_from_description_to_folders() {
         let mut config = AgentConfig { schedule: Some(Schedule::default()), ..AgentConfig::default() };
         apply(&Step::Kind, choice(CHAT), &mut config).unwrap();
         assert_eq!(config.schedule, None);
-        assert_eq!(apply(&Step::Description, Input::Text("Email helper".into()), &mut config), Ok(Next::Ask(Step::Web)));
+        assert_eq!(
+            apply(&Step::Description, Input::Text("Email helper".into()), &mut config),
+            Ok(Next::Ask(Step::Workspace))
+        );
+    }
+
+    #[test]
+    fn legacy_web_step_still_answers() {
+        let mut config = AgentConfig::for_new_bot();
+        assert_eq!(apply(&Step::Web, choice(NO), &mut config), Ok(Next::Ask(Step::Workspace)));
+        assert!(!config.web_access);
+        assert_eq!(apply(&Step::Web, choice(YES), &mut config), Ok(Next::Ask(Step::Workspace)));
+        assert!(config.web_access);
+        assert_eq!(serde_json::from_str::<Step>(r#"{"step":"web"}"#).unwrap(), Step::Web);
+        let card = MessageBody::SetupChoice {
+            step: "web".into(),
+            question: "Should I be able to search the web?".into(),
+            options: vec![YES.into(), NO.into()],
+            selected: None,
+        };
+        assert!(card_matches(&Step::Web, &card));
+        assert!(!card_matches(&Step::Kind, &card));
+    }
+
+    #[test]
+    fn edit_schema_covers_extended_tools() {
+        let schema = edit_schema();
+        assert_eq!(schema["properties"]["extendedTools"]["type"], "boolean");
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("extendedTools")));
+        // Strict schemas need every property listed as required.
+        assert_eq!(required.len(), schema["properties"].as_object().unwrap().len());
+        assert!(describe_edit("x", &AgentConfig::for_new_bot(), "r").contains("\"extendedTools\": true"));
+        assert!(describe_edit("x", &AgentConfig::default(), "r").contains("\"extendedTools\": false"));
     }
 
     #[test]
@@ -1085,6 +1133,18 @@ mod tests {
         assert_eq!((s.every_minutes, s.date), (Some(30), None), "an interval has no date");
         let s = on_date(&dated, json!({"scheduledJob": true, "date": "soon"}));
         assert_eq!(s.date.as_deref(), Some("2099-03-01"), "a bad date is ignored");
+
+        // MCP servers & tools turn off in words, apart from web search.
+        let fresh = AgentConfig::for_new_bot();
+        let (config, _) = apply_edit(&fresh, &json!({"extendedTools": false}), |_| false);
+        assert!(!config.extended_tools);
+        assert!(config.web_access, "web search stays as it was");
+        let (config, _) = apply_edit(&fresh, &json!({"extendedTools": "no"}), |_| false);
+        assert!(config.extended_tools, "a non-boolean keeps the draft value");
+        let (config, _) = apply_edit(&fresh, &json!({}), |_| false);
+        assert_eq!(config, fresh, "a missing key keeps the draft value");
+        let (config, _) = apply_edit(&AgentConfig::default(), &json!({"extendedTools": true}), |_| false);
+        assert!(config.extended_tools);
     }
 
     #[test]

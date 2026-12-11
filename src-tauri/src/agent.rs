@@ -258,6 +258,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
                 reply.failed = true;
                 let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
                 let text = format!("{} stopped unexpectedly: {detail}", provider.cli());
+                let text = failure_text(text, provider, bot.config.extended_tools);
                 post(app, bot_id, MessageBody::System { text });
             }
             _ => {}
@@ -288,6 +289,19 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         }
         return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
     }
+}
+
+/// The error line of a failed run; a bot on the user's own setup says how to run isolated.
+fn failure_text(text: String, provider: Provider, extended: bool) -> String {
+    if !extended {
+        return text;
+    }
+    let text = text.trim_end();
+    let text = text.strip_suffix('.').unwrap_or(text);
+    format!(
+        "{text}. This bot uses your own {} setup. Turn off MCP servers & tools in Edit \u{203a} Agent Info to run it isolated.",
+        provider.cli()
+    )
 }
 
 fn notify(app: &AppHandle, title: &str, body: String) {
@@ -333,6 +347,8 @@ struct Reply<'a> {
     session_missing: bool,
     rate_limited: bool,
     failed: bool,
+    /// The bot uses the user's own CLI setup: errors say how to run isolated.
+    extended: bool,
 }
 
 impl<'a> Reply<'a> {
@@ -343,7 +359,7 @@ impl<'a> Reply<'a> {
             bot_name: &bot.name,
             provider,
             job,
-            notify: job &&bot.config.schedule.as_ref().is_some_and(|s| s.notify),
+            notify: job && bot.config.schedule.as_ref().is_some_and(|s| s.notify),
             asked: Vec::new(),
             current: None,
             dirty: false,
@@ -353,6 +369,7 @@ impl<'a> Reply<'a> {
             session_missing: false,
             rate_limited: false,
             failed: false,
+            extended: bot.config.extended_tools,
         }
     }
 
@@ -431,7 +448,8 @@ impl<'a> Reply<'a> {
                         self.session_missing = true;
                     } else if !self.rate_limited {
                         let detail = text.filter(|t| !t.is_empty()).unwrap_or_else(|| errors.join("; "));
-                        self.system(format!("{} couldn't finish: {detail}", self.provider.name()));
+                        let text = format!("{} couldn't finish: {detail}", self.provider.name());
+                        self.system(failure_text(text, self.provider, self.extended));
                     }
                 }
             }
@@ -720,6 +738,23 @@ mod tests {
     use super::*;
     use crate::models::{Avatar, BotIcon, Schedule, SetupState};
     use chrono::FixedOffset;
+
+    #[test]
+    fn failure_text_points_to_isolated_mode() {
+        let hint = "Turn off MCP servers & tools in Edit \u{203a} Agent Info to run it isolated.";
+        let text = "Claude Code stopped unexpectedly: bad MCP config".to_string();
+        assert_eq!(failure_text(text.clone(), Provider::Claude, false), text, "isolated bots keep the line as is");
+        assert_eq!(
+            failure_text(text, Provider::Claude, true),
+            format!("Claude Code stopped unexpectedly: bad MCP config. This bot uses your own Claude Code setup. {hint}")
+        );
+        let codex = failure_text("Codex couldn't finish: hook failed.".into(), Provider::Codex, true);
+        assert_eq!(codex, format!("Codex couldn't finish: hook failed. This bot uses your own Codex setup. {hint}"));
+        assert!(!codex.contains(".."));
+        let agy = failure_text("Antigravity couldn't finish: x".into(), Provider::Antigravity, true);
+        assert!(agy.contains("This bot uses your own Antigravity setup."));
+        assert!(!agy.contains('\n'), "system messages are one line");
+    }
 
     fn bot(config: AgentConfig) -> Bot {
         Bot {

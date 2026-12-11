@@ -4,8 +4,8 @@
 
 ## What it does
 - **/setup in the chat** on a bot that is already set up:
-  - Posts "Here's my current setup." with kind, notify, web, folders, description, instructions and the "Each run" task, plus example requests.
-  - You type a change in plain words ("Keep answers under 5 bullets", "Rename yourself to Week Planner", "Run at 7:00 on weekdays only", "Turn off web search").
+  - Posts "Here's my current setup." with kind, notify, web, tools, folders, description, instructions and the "Each run" task, plus example requests.
+  - You type a change in plain words ("Keep answers under 5 bullets", "Rename yourself to Week Planner", "Run at 7:00 on weekdays only", "Turn off web search or my MCP tools").
   - The agent CLI applies it and posts "Here's my updated setup. Save it?". Changed fields are marked "changed" and a new name is shown.
   - **Save** applies it and posts "Setup updated". **Exit setup** posts "Setup closed. Nothing changed." and marks any open change "Not saved".
   - A newer request replaces the change under review. Nothing is saved until you press Save.
@@ -28,7 +28,7 @@
 4. `ChatView` sees `bot.editing`, so it shows "Exit setup". Typed text now goes to `setup::answer_text` → `advance` → `apply(Step::Edit, Text)`, which returns `Next::Generate(Generate::Edit { request, draft, name })`. The old open review is discarded first.
 5. `run_generate` (Edit branch):
    - Calls `agent::ask_json` with `EDIT_PROMPT`, `describe_edit(name, draft, request)` (the current setup as JSON plus the request) and `edit_schema()`.
-   - `apply_edit` builds the new config. It keeps anything missing or invalid, clamps `everyMinutes`, expands `~`, and drops folders that do not exist (with a note). `edit_name` checks the proposed name with `Bot::clean_name`.
+   - `apply_edit` builds the new config, including `webAccess` and `extendedTools`. It keeps anything missing or invalid, clamps `everyMinutes`, expands `~`, and drops folders that do not exist (with a note). `edit_name` checks the proposed name with `Bot::clean_name`.
    - A date in the past is reverted by `scheduler::check_date`.
    - It posts the CLI's `note` as an `Agent` message, then a `SetupReview { previous: Some(old config), name }`. If nothing changed it says "That's how I'm set up already."
 6. **Save** on the review card → `answer_setup` → `apply(Step::Edit, Card(Review))`, which copies the draft and applies the edited instructions and task. Then `advance` (`Next::Done`) calls `Store::set_name` if a new name was proposed, and `finish(updated = true)`: `SetupState::Done`, step cleared, `forget_sessions`, "Setup updated · …".
