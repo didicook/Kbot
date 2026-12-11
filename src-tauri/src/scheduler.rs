@@ -28,6 +28,8 @@ pub fn start(app: AppHandle) {
         loop {
             tick.tick().await;
             run_due(&app, started_at, &mut armed);
+            // Idle chats fold into memory (TASK-005 T2).
+            crate::memory::idle_tick(&app);
         }
     });
 }

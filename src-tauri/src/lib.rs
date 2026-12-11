@@ -32,6 +32,8 @@ pub struct AppState {
     /// The bot or team whose chat is on screen in the focused window, if any; its
     /// job results aren't marked unread.
     pub viewing: Mutex<Option<String>>,
+    /// Memory compactions in flight and failures in a row (TASK-005).
+    pub memory: memory::Compactions,
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
@@ -65,6 +67,7 @@ pub fn run() {
                 codex: codex::Codex::default(),
                 antigravity: antigravity::Antigravity::default(),
                 viewing: Mutex::new(None),
+                memory: memory::Compactions::default(),
             });
             // Restores the Dock badge for results left unread last time.
             events::bots_changed(app.handle());
@@ -147,7 +150,16 @@ pub fn run() {
             commands::delete_memory_item,
             commands::set_memory_summary,
             commands::forget_memory,
+            commands::flush_memory,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // A compaction cut short writes nothing; its messages stay pending.
+            if let tauri::RunEvent::Exit = event
+                && let Some(state) = app.try_state::<AppState>()
+            {
+                state.memory.cancel_all();
+            }
+        });
 }

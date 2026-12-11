@@ -363,7 +363,7 @@ fn advance(app: &AppHandle, bot_id: &str, input: Input) -> Result<(), String> {
         Ok(next) => next,
         // A typed message that doesn't fit: answer in the chat instead of failing the send.
         Err(hint) => {
-            post(app, bot_id, MessageBody::Agent { text: hint });
+            post(app, bot_id, MessageBody::agent(hint));
             return Ok(());
         }
     };
@@ -412,6 +412,7 @@ fn enter(app: &AppHandle, bot: &Bot, step: Step) -> Result<(), String> {
                 None => "Describe what I should do.\n\nFor example: \u{201c}Help me write replies to customer emails in a friendly, professional tone.\u{201d}",
             }
             .into(),
+            job: false,
         },
         Step::Schedule => {
             let schedule = config.schedule.clone().unwrap_or_default();
@@ -441,6 +442,7 @@ fn enter(app: &AppHandle, bot: &Bot, step: Step) -> Result<(), String> {
                 } else {
                     question.clone()
                 },
+                job: false,
             }
         }
         Step::Review => {
@@ -585,11 +587,11 @@ async fn run_generate(app: &AppHandle, ticket: &Ticket, what: &Generate) -> Resu
                     }
                     let mut follow_up: Vec<MessageBody> = Vec::new();
                     if !note.is_empty() {
-                        follow_up.push(MessageBody::Agent { text: note });
+                        follow_up.push(MessageBody::agent(note));
                     }
                     if config == bot.config && name.is_none() {
                         if follow_up.is_empty() {
-                            follow_up.push(MessageBody::Agent { text: "That's how I'm set up already.".into() });
+                            follow_up.push(MessageBody::agent("That's how I'm set up already."));
                         }
                     } else {
                         follow_up.push(MessageBody::SetupReview {

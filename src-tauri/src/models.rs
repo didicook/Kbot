@@ -741,7 +741,13 @@ pub enum Control {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MessageBody {
     User { text: String },
-    Agent { text: String },
+    /// A bot's reply; `job` = the result of a scheduled job or Run now
+    /// (TASK-005 folds a run of them into the latest one). Not stored when false.
+    Agent {
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        job: bool,
+    },
     System { text: String },
     Computer { prompt: String, control: Control },
     /// Onboarding question answered with one of a few buttons.
@@ -863,6 +869,13 @@ pub struct Message {
     pub created_at: i64,
     #[serde(flatten)]
     pub body: MessageBody,
+}
+
+impl MessageBody {
+    /// A bot's reply in a chat (not a job result).
+    pub fn agent(text: impl Into<String>) -> Self {
+        MessageBody::Agent { text: text.into(), job: false }
+    }
 }
 
 impl Message {
@@ -1023,6 +1036,11 @@ pub struct Memory {
     pub items: Vec<MemoryItem>,
     /// Length of `memory::block` in chars, for the token meter.
     pub block_chars: usize,
+    /// `Couldn't update memory: {reason}` while automatic updates are stopped
+    /// after 3 failures in a row (TASK-005); kept in memory only, so always
+    /// `None` from `Store` and cleared by a restart.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// `update_memory_item`: only the fields given change.
@@ -1176,9 +1194,9 @@ mod tests {
             created_at: 1,
             updated_at: 2,
         };
-        let memory = Memory { summary: "s".into(), version: 3, watermark_at: Some(5), updated_at: None, items: vec![item], block_chars: 9 };
+        let memory = Memory { summary: "s".into(), version: 3, watermark_at: Some(5), updated_at: None, items: vec![item], block_chars: 9, error: None };
         let json = serde_json::to_value(&memory).unwrap();
-        for key in ["summary", "version", "watermarkAt", "updatedAt", "items", "blockChars"] {
+        for key in ["summary", "version", "watermarkAt", "updatedAt", "items", "blockChars", "error"] {
             assert!(json.get(key).is_some(), "{key}");
         }
         assert_eq!(json["items"][0]["kind"], "preference");
@@ -1259,5 +1277,15 @@ mod tests {
         assert_eq!(json["type"], "plan");
         assert_eq!(json["state"], "running");
         assert!(matches!(serde_json::from_value::<MessageBody>(json).unwrap(), MessageBody::Plan(_)));
+    }
+
+    #[test]
+    fn agent_job_flag_serde() {
+        let old: Message = serde_json::from_str(r#"{"id":"m","createdAt":1,"type":"agent","text":"hi"}"#).unwrap();
+        assert!(matches!(old.body, MessageBody::Agent { job: false, .. }), "old rows load as non-job");
+        let job: MessageBody = serde_json::from_str(r#"{"type":"agent","text":"r","job":true}"#).unwrap();
+        assert!(matches!(&job, MessageBody::Agent { job: true, text } if text == "r"));
+        assert_eq!(serde_json::to_string(&job).unwrap(), r#"{"type":"agent","text":"r","job":true}"#);
+        assert_eq!(serde_json::to_string(&MessageBody::agent("hi")).unwrap(), r#"{"type":"agent","text":"hi"}"#);
     }
 }

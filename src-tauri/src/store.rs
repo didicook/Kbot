@@ -401,7 +401,7 @@ impl Store {
     pub fn push_message(&mut self, bot_id: &str, message: Message) -> Result<Message, String> {
         let tx = self.conn.transaction().map_err(err)?;
         let preview = match &message.body {
-            MessageBody::User { text } | MessageBody::Agent { text } => Some(text.clone()),
+            MessageBody::User { text } | MessageBody::Agent { text, .. } => Some(text.clone()),
             MessageBody::Member { name, text, .. } => Some(format!("{name}: {text}")),
             MessageBody::Brief { from, text, .. } => Some(format!("{from}: {text}")),
             MessageBody::Permission { questions, .. } if !questions.is_empty() => Some(questions[0].question.clone()),
@@ -454,7 +454,7 @@ impl Store {
         )
         .map_err(err)?;
         // A streamed agent reply grows after it was pushed; keep the preview in step.
-        if let MessageBody::Agent { text } = &message.body {
+        if let MessageBody::Agent { text, .. } = &message.body {
             tx.execute("UPDATE bots SET preview = ?2 WHERE id = ?1", params![bot_id, text]).map_err(err)?;
             tx.execute("UPDATE teams SET preview = ?2 WHERE id = ?1", params![bot_id, text]).map_err(err)?;
         }
@@ -852,7 +852,7 @@ impl Store {
     pub fn memory(&self, bot_id: &str) -> Result<Memory, String> {
         self.memory_bot(bot_id)?;
         let (summary, version, watermark_at, updated_at) = memory_row(&self.conn, bot_id)?;
-        let mut memory = Memory { summary, version, watermark_at, updated_at, items: memory_items(&self.conn, bot_id)?, block_chars: 0 };
+        let mut memory = Memory { summary, version, watermark_at, updated_at, items: memory_items(&self.conn, bot_id)?, block_chars: 0, error: None };
         memory.block_chars = memory::block(&memory).chars().count();
         Ok(memory)
     }
@@ -985,15 +985,22 @@ impl Store {
         self.memory(bot_id)
     }
 
-    /// R13: empties summary and facts (archived ones too), keeps one `clear`
-    /// snapshot for undo (`memory::FORGET_KEEPS_UNDO`) and moves the watermark
+    /// R13: empties summary and facts (archived ones too) and, with
+    /// `memory::FORGET_KEEPS_UNDO` off (the owner's choice), every undo
+    /// snapshot, so nothing can be restored; with it on, keeps one `clear`
+    /// snapshot instead. Moves the watermark
     /// to the newest user/agent message so the chat on screen isn't learned again.
     pub fn forget_memory(&mut self, bot_id: &str) -> Result<(), String> {
+        self.forget_memory_with(bot_id, memory::FORGET_KEEPS_UNDO)
+    }
+
+    /// `forget_memory` with or without the undo snapshot (both are tested).
+    fn forget_memory_with(&mut self, bot_id: &str, keep_undo: bool) -> Result<(), String> {
         self.memory_bot(bot_id)?;
         let now = now_ms();
         let tx = self.conn.transaction().map_err(err)?;
         ensure_memory_row(&tx, bot_id, now)?;
-        if memory::FORGET_KEEPS_UNDO {
+        if keep_undo {
             memory_snapshot(&tx, bot_id, RevisionReason::Clear, now)?;
         } else {
             tx.execute("DELETE FROM bot_memory_revisions WHERE bot_id = ?1", [bot_id]).map_err(err)?;
@@ -1017,7 +1024,6 @@ impl Store {
     /// undo snapshot of the state before. Stale `expected_version` →
     /// `MEMORY_CHANGED`, nothing written. The caller emits `kbot://memory`
     /// when the returned version differs.
-    #[allow(dead_code)] // Used by TASK-005.
     pub fn apply_memory_ops(
         &mut self,
         bot_id: &str,
@@ -1305,7 +1311,6 @@ impl Store {
 
     /// User/agent messages not folded into memory yet, oldest first: newer
     /// than `watermark_at`, or the last `BACKFILL_MESSAGES` when it's unset.
-    #[allow(dead_code)] // Used by TASK-005.
     pub fn pending_messages(&self, bot_id: &str) -> Result<Vec<Message>, String> {
         self.memory_bot(bot_id)?;
         const KINDS: &str = "json_extract(body, '$.type') IN ('user', 'agent')";
@@ -1338,6 +1343,42 @@ impl Store {
                 Ok(last)
             }
         }
+    }
+
+    /// When the newest message of a bot's chat (any kind) was posted.
+    pub fn last_message_at(&self, bot_id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row("SELECT MAX(created_at) FROM messages WHERE bot_id = ?1", [bot_id], |r| r.get(0))
+            .map_err(err)
+    }
+
+    /// Idle flush candidates (TASK-005 T2): set-up bots (not teams, not in a
+    /// `/setup` change) with memory on, whose newest message is at or before
+    /// `before_ms` and with at least 2 user/agent messages after the
+    /// watermark (all of them when it is unset; `memory::pending` checks the
+    /// exact count). Quietest chat first.
+    pub fn idle_memory_bots(&self, before_ms: i64) -> Result<Vec<String>, String> {
+        self.conn
+            .prepare_cached(
+                "SELECT b.id FROM (
+                     SELECT bots.id, (SELECT MAX(created_at) FROM messages WHERE bot_id = bots.id) AS newest,
+                            (SELECT watermark_at FROM bot_memory WHERE bot_id = bots.id) AS watermark
+                     FROM bots
+                     WHERE setup_state != 'pending'
+                       AND NOT (setup_state = 'done' AND setup_step IS NOT NULL)
+                       AND COALESCE(json_extract(config, '$.memory'), 1) = 1
+                 ) AS b
+                 WHERE b.newest <= ?1
+                   AND (SELECT COUNT(*) FROM messages
+                        WHERE bot_id = b.id AND json_extract(body, '$.type') IN ('user', 'agent')
+                          AND created_at > COALESCE(b.watermark, -1)) >= 2
+                 ORDER BY b.newest, b.id",
+            )
+            .map_err(err)?
+            .query_map([before_ms], |r| r.get(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
     }
 }
 
@@ -2143,27 +2184,59 @@ mod tests {
         add(&mut store, "Fact");
         store.set_memory_summary("a", "Summary", None).unwrap();
         let user = store.push_message("a", Message { created_at: 100, ..Message::new(MessageBody::User { text: "hi".into() }) }).unwrap();
-        store.push_message("a", Message { created_at: 200, ..Message::new(MessageBody::Agent { text: "hello".into() }) }).unwrap();
+        store.push_message("a", Message { created_at: 200, ..Message::new(MessageBody::agent("hello")) }).unwrap();
         store.push_message("a", Message { created_at: 300, ..Message::new(MessageBody::System { text: "note".into() }) }).unwrap();
         let v = store.memory("a").unwrap().version;
+        assert!(!store.memory_revisions("a").unwrap().is_empty(), "edits before Forget left snapshots");
         store.forget_memory("a").unwrap();
         let m = store.memory("a").unwrap();
         assert_eq!((m.summary.as_str(), m.items.len(), m.version, m.watermark_at, m.block_chars), ("", 0, v + 1, Some(200), 0));
         assert_eq!(count(&store, "bot_memory_items", "a"), 0);
-        let revs = store.memory_revisions("a").unwrap();
-        assert_eq!((revs[0].reason, revs[0].version), (RevisionReason::Clear, v));
-        // Forget can be undone.
-        let back = store.restore_memory_revision("a", revs[0].id).unwrap();
-        assert_eq!((back.summary.as_str(), back.items.len()), ("Summary", 1));
+        // Owner decision (TASK-005): Forget is for good, every snapshot goes too.
+        const { assert!(!memory::FORGET_KEEPS_UNDO) };
+        assert!(store.memory_revisions("a").unwrap().is_empty());
+        assert_eq!(count(&store, "bot_memory_revisions", "a"), 0);
         assert!(store.pending_messages("a").unwrap().is_empty());
         assert_eq!(user.created_at, 100);
+    }
+
+    #[test]
+    fn forget_without_undo_deletes_every_revision_and_spares_other_bots() {
+        let mut store = memory_store();
+        add(&mut store, "A fact");
+        store.set_memory_summary("a", "Summary", None).unwrap();
+        store.add_memory_item("b", MemoryKind::Fact, "B fact", false).unwrap();
+        store.set_memory_summary("b", "B summary", None).unwrap();
+        let b_revisions = count(&store, "bot_memory_revisions", "b");
+        assert!(count(&store, "bot_memory_revisions", "a") > 0 && b_revisions > 0);
+        store.forget_memory_with("a", false).unwrap();
+        assert_eq!(count(&store, "bot_memory_revisions", "a"), 0, "nothing left to restore");
+        assert_eq!(count(&store, "bot_memory_items", "a"), 0, "archived facts go too");
+        assert_eq!(count(&store, "bot_memory_revisions", "b"), b_revisions);
+        assert_eq!(store.memory("b").unwrap().summary, "B summary");
+        // The next change starts a fresh history.
+        add(&mut store, "After");
+        assert_eq!(store.memory_revisions("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forget_with_undo_keeps_one_clear_snapshot() {
+        let mut store = memory_store();
+        add(&mut store, "Fact");
+        store.set_memory_summary("a", "Summary", None).unwrap();
+        let v = store.memory("a").unwrap().version;
+        store.forget_memory_with("a", true).unwrap();
+        let revs = store.memory_revisions("a").unwrap();
+        assert_eq!((revs[0].reason, revs[0].version), (RevisionReason::Clear, v));
+        let back = store.restore_memory_revision("a", revs[0].id).unwrap();
+        assert_eq!((back.summary.as_str(), back.items.len()), ("Summary", 1));
     }
 
     #[test]
     fn pending_messages_after_watermark() {
         let mut store = memory_store();
         for n in 0..45 {
-            let body = if n % 2 == 0 { MessageBody::User { text: format!("u{n}") } } else { MessageBody::Agent { text: format!("a{n}") } };
+            let body = if n % 2 == 0 { MessageBody::User { text: format!("u{n}") } } else { MessageBody::agent(format!("a{n}")) };
             store.push_message("a", Message { created_at: 1000 + n * 10, ..Message::new(body) }).unwrap();
             store.push_message("a", Message { created_at: 1001 + n * 10, ..Message::new(MessageBody::System { text: "s".into() }) }).unwrap();
         }
@@ -2177,6 +2250,46 @@ mod tests {
         let pending = store.pending_messages("a").unwrap();
         assert_eq!(pending.iter().map(|m| m.created_at).collect::<Vec<_>>(), [1410, 1420, 1430, 1440]);
         assert!(store.pending_messages("b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_memory_bots_filters() {
+        let mut store = Store::open_in_memory().unwrap();
+        let say = |store: &mut Store, id: &str, at: i64, n: i64| {
+            for k in 0..n {
+                let body = if k % 2 == 0 { MessageBody::User { text: "u".into() } } else { MessageBody::agent("a") };
+                store.push_message(id, Message { created_at: at + k, ..Message::new(body) }).unwrap();
+            }
+        };
+        for (id, state) in [("ok", SetupState::Done), ("old", SetupState::Skipped), ("off", SetupState::Done), ("setup", SetupState::Pending),
+            ("editing", SetupState::Done), ("one", SetupState::Done), ("recent", SetupState::Done), ("folded", SetupState::Done)]
+        {
+            store.insert_bot(bot(id, 1)).unwrap();
+            store.set_setup(id, state, None).unwrap();
+        }
+        store.set_config("off", &AgentConfig { memory: false, ..AgentConfig::default() }).unwrap();
+        store.set_setup("editing", SetupState::Done, Some(&Step::Description)).unwrap();
+        say(&mut store, "ok", 2000, 2);
+        say(&mut store, "old", 1000, 3);
+        say(&mut store, "off", 1000, 4);
+        say(&mut store, "setup", 1000, 4);
+        say(&mut store, "editing", 1000, 4);
+        say(&mut store, "one", 1000, 1);
+        store.push_message("one", Message { created_at: 1001, ..Message::new(MessageBody::System { text: "s".into() }) }).unwrap();
+        say(&mut store, "recent", 9000, 4);
+        say(&mut store, "folded", 1000, 3);
+        let v = store.memory("folded").unwrap().version;
+        store.apply_memory_ops("folded", v, &MemoryOps { watermark_at: Some(1001), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
+        // A team chat is never listed.
+        store.insert_team(&team("t1", "ok")).unwrap();
+        store.push_message("t1", Message { created_at: 10, ..Message::new(MessageBody::User { text: "u".into() }) }).unwrap();
+        store.push_message("t1", Message { created_at: 11, ..Message::new(MessageBody::agent("a")) }).unwrap();
+        // Quietest first; not recent, not 1 pending, not past the watermark.
+        assert_eq!(store.idle_memory_bots(5000).unwrap(), ["old", "ok"]);
+        assert_eq!(store.idle_memory_bots(1500).unwrap(), ["old"]);
+        assert!(store.idle_memory_bots(500).unwrap().is_empty());
+        assert_eq!(store.last_message_at("one").unwrap(), Some(1001), "any kind of message");
+        assert_eq!(store.last_message_at("nope").unwrap(), None);
     }
 
     #[test]
@@ -2446,13 +2559,15 @@ mod tests {
             add(&mut store, &format!("More {n}"));
         }
         assert!(update(&store, Provider::Claude).unwrap().contains("Added:\n"));
-        // Forget after recording → Form 3; Forget then a new fact → Form 1.
+        // Forget after recording → Form 3. Forget then a new fact: Forget
+        // deleted the snapshot the session saw (FORGET_KEEPS_UNDO off) → Form 2.
         see(&store, Provider::Claude);
         store.forget_memory("a").unwrap();
         assert_eq!(update(&store, Provider::Claude), Some(cleared.clone()));
         add(&mut store, "Fresh");
         let text = update(&store, Provider::Claude).unwrap();
-        assert!(text.contains("Added:\n- (fact) Fresh\nRemoved:\n- (fact) More 9\n"), "{text}");
+        assert_eq!(text, all(&store));
+        assert!(text.contains("- (fact) Fresh\n") && !text.contains("More 9"), "{text}");
         // Lost snapshot and empty memory now → Form 3.
         see(&store, Provider::Claude);
         for n in 0..11 {
@@ -2766,7 +2881,7 @@ mod tests {
         let mut store = memory_store();
         let mut m = Vec::new();
         for n in 1..=50i64 {
-            let body = if n % 2 == 1 { MessageBody::User { text: format!("M{n}") } } else { MessageBody::Agent { text: format!("M{n}") } };
+            let body = if n % 2 == 1 { MessageBody::User { text: format!("M{n}") } } else { MessageBody::agent(format!("M{n}")) };
             m.push(store.push_message("a", Message { created_at: 1000 + n * 10, ..Message::new(body) }).unwrap());
             store.push_message("a", Message { created_at: 1005 + n * 10, ..Message::new(MessageBody::System { text: "note".into() }) }).unwrap();
         }

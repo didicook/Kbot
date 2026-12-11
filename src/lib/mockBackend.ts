@@ -11,6 +11,8 @@
 // Memory (TASK-003) lives in `memories`; there's no UI for it yet — use
 // `backend.botMemory` / `addMemoryItem` / … / `onMemory` from DevTools
 // (`const { backend } = await import('/src/lib/api.ts')`). No undo snapshots.
+// The mock never compacts chats into memory (TASK-005): `flushMemory`
+// resolves without changing anything and `botMemory().error` is always null.
 
 import type { Backend } from "./api";
 import { blockChars, cleanFact, cleanSummary, PIN_LIMIT, sortItems, tooMany, unknownItem } from "./memory";
@@ -189,7 +191,15 @@ function memoryOf(botId: string): MockMemory {
 function memoryView(botId: string): Memory {
   const { summary, version, watermarkAt, updatedAt, items } = memoryOf(botId);
   const active = sortItems(items.filter((i) => !i.archived).map(({ archived: _, ...i }) => i));
-  return structuredClone({ summary, version, watermarkAt, updatedAt, items: active, blockChars: blockChars({ summary, items: active }) });
+  return structuredClone({
+    summary,
+    version,
+    watermarkAt,
+    updatedAt,
+    items: active,
+    blockChars: blockChars({ summary, items: active }),
+    error: null,
+  });
 }
 
 function activeItem(botId: string, itemId: string) {
@@ -348,8 +358,8 @@ function askPermission(botId: string, question: boolean) {
   });
 }
 
-/** Streams `text` into one agent bubble, like `agent::Reply`. */
-function reply(botId: string, text: string, then?: () => void) {
+/** Streams `text` into one agent bubble, like `agent::Reply`; a job's result is marked `job`. */
+function reply(botId: string, text: string, then?: () => void, job = false) {
   let timer = 0;
   const stop = () => {
     clearTimeout(timer);
@@ -364,7 +374,7 @@ function reply(botId: string, text: string, then?: () => void) {
   let message: Message | undefined;
   const tick = () => {
     shown += 2;
-    const body = { type: "agent" as const, text: words.slice(0, shown).join(" ") };
+    const body = { type: "agent" as const, text: words.slice(0, shown).join(" "), ...(job ? { job: true } : {}) };
     if (!message) message = push(botId, body);
     else {
       Object.assign(message, body);
@@ -1408,11 +1418,16 @@ export const mockBackend: Backend = {
     const s = b.config.schedule;
     const job = s.everyMinutes !== null ? `Every ${describeEvery(s.everyMinutes)}` : s.date !== null ? "Scheduled task" : "Daily job";
     push(botId, { type: "system", text: `${job} · Run now` });
-    reply(botId, `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`, () => {
-      if (viewing === botId) return;
-      b.unread = true;
-      emitBots();
-    });
+    reply(
+      botId,
+      `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`,
+      () => {
+        if (viewing === botId) return;
+        b.unread = true;
+        emitBots();
+      },
+      true,
+    );
   },
   listTags: async () => sortedTags(),
   createTag: async (name, botId) => {
@@ -1793,6 +1808,9 @@ export const mockBackend: Backend = {
     const said = (conversations.get(botId) ?? []).filter((msg) => msg.type === "user" || msg.type === "agent");
     if (said.length) m.watermarkAt = Math.max(...said.map((msg) => msg.createdAt));
     memoryChanged(botId);
+  },
+  flushMemory: async (botId) => {
+    memoryOf(botId); // `unknown bot` like the other memory calls
   },
   onMemory: (cb) => {
     memoryListeners.add(cb);

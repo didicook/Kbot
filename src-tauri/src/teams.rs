@@ -217,7 +217,7 @@ fn history(messages: &[Message], lead: &str) -> String {
     for message in messages.iter().rev() {
         let line = match &message.body {
             MessageBody::User { text } => format!("User: {}", truncate(text, 1500)),
-            MessageBody::Agent { text } => format!("{lead}: {}", truncate(text, 1500)),
+            MessageBody::Agent { text, .. } => format!("{lead}: {}", truncate(text, 1500)),
             MessageBody::Member { name, text, .. } => format!("{name} (asked directly): {}", truncate(text, 1500)),
             _ => continue,
         };
@@ -537,7 +537,7 @@ impl Run {
             result => result?,
         };
         if !reply.is_empty() {
-            post(&self.app, &team_id, MessageBody::Agent { text: reply });
+            post(&self.app, &team_id, MessageBody::agent(reply));
         }
         if self.card.tasks.is_empty() {
             mark_unread(&self.app, &team_id);
@@ -1124,7 +1124,7 @@ impl Run {
                     "" => format!("{lead}: the team is done."),
                     reply => reply.to_string(),
                 };
-                post(&self.app, &self.team.id, MessageBody::Agent { text });
+                post(&self.app, &self.team.id, MessageBody::agent(text));
                 Finish::Done
             }
             Err(err) if err == STOPPED => Finish::Stopped,
@@ -1288,7 +1288,7 @@ mod tests {
     fn history_skips_the_request_and_cards() {
         let messages = vec![
             Message::new(MessageBody::User { text: "first".into() }),
-            Message::new(MessageBody::Agent { text: "answer".into() }),
+            Message::new(MessageBody::agent("answer")),
             Message::new(MessageBody::System { text: "note".into() }),
             Message::new(MessageBody::User { text: "now".into() }),
         ];

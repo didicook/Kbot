@@ -20,6 +20,9 @@ pub struct Runs {
 struct Active {
     cancel: Arc<Notify>,
     input: UnboundedSender<String>,
+    /// When the run claimed the bot (ms). Messages from then on may still be
+    /// streaming, so memory compaction leaves them for later (TASK-005).
+    started_at: i64,
 }
 
 /// Held for the duration of a run; dropping it marks the bot idle again.
@@ -42,7 +45,8 @@ impl Runs {
             if active.contains_key(bot_id) {
                 return None;
             }
-            active.insert(bot_id.to_string(), Active { cancel: cancel.clone(), input });
+            let started_at = chrono::Utc::now().timestamp_millis();
+            active.insert(bot_id.to_string(), Active { cancel: cancel.clone(), input, started_at });
         }
         events::run(app, bot_id, true);
         Some(Ticket {
@@ -68,6 +72,11 @@ impl Runs {
     /// permission request). `false` if the bot isn't running.
     pub fn send(&self, bot_id: &str, line: String) -> bool {
         self.active.lock().unwrap().get(bot_id).is_some_and(|active| active.input.send(line).is_ok())
+    }
+
+    /// When the bot's current run started (ms), or `None` when it is idle.
+    pub fn started_at(&self, bot_id: &str) -> Option<i64> {
+        self.active.lock().unwrap().get(bot_id).map(|active| active.started_at)
     }
 
     pub fn running(&self) -> Vec<String> {

@@ -14,7 +14,9 @@ use crate::antigravity::{self, AntigravityStatus};
 use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::events;
-use crate::models::{AgentConfig, AppSettings, Bot, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday};
+use crate::models::{
+    AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
+};
 use crate::runs::Ticket;
 use crate::store::TurnMemory;
 use crate::AppState;
@@ -112,6 +114,13 @@ async fn bot_binary(app: &AppHandle, settings: &AppSettings, config: &AgentConfi
     })
 }
 
+/// Overrides for a structured call. `None` = the bot's own model / effort.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsonOptions {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
 /// One-off structured call with no tools on the bot's provider and model,
 /// for onboarding helpers.
 pub async fn ask_json(
@@ -122,7 +131,21 @@ pub async fn ask_json(
     schema: Value,
     cancel: std::sync::Arc<tokio::sync::Notify>,
 ) -> Result<Value, String> {
-    structured(app, bot, system_prompt, prompt, schema, cancel, false).await
+    structured(app, bot, system_prompt, prompt, schema, cancel, false, JsonOptions::default()).await
+}
+
+/// `ask_json` with another model and/or effort (the memory summarizer,
+/// TASK-005). Still ephemeral, with no tools and no memory.
+pub async fn ask_json_with(
+    app: &AppHandle,
+    bot: &Bot,
+    system_prompt: String,
+    prompt: String,
+    schema: Value,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
+    opts: JsonOptions,
+) -> Result<Value, String> {
+    structured(app, bot, system_prompt, prompt, schema, cancel, false, opts).await
 }
 
 /// `ask_json` for a bot answering in its own role (a team lead planning or
@@ -136,9 +159,10 @@ pub async fn ask_json_as_bot(
     schema: Value,
     cancel: std::sync::Arc<tokio::sync::Notify>,
 ) -> Result<Value, String> {
-    structured(app, bot, system_prompt, prompt, schema, cancel, true).await
+    structured(app, bot, system_prompt, prompt, schema, cancel, true, JsonOptions::default()).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn structured(
     app: &AppHandle,
     bot: &Bot,
@@ -147,11 +171,12 @@ async fn structured(
     schema: Value,
     cancel: std::sync::Arc<tokio::sync::Notify>,
     as_bot: bool,
+    opts: JsonOptions,
 ) -> Result<Value, String> {
     let settings = app_settings(app);
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
-    let spec = json_spec(bot, &settings, system_prompt, prompt, schema, as_bot, workdir(app, &bot.id));
+    let spec = json_spec(bot, &settings, system_prompt, prompt, schema, as_bot, workdir(app, &bot.id), opts);
     match provider {
         Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
         Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
@@ -161,7 +186,9 @@ async fn structured(
 
 /// The run of a structured call. The caller's system prompt and prompt go
 /// through as they are: these calls never get the bot's `# Memory` or a
-/// `<memory_update>` (TASK-004, TC-004-18).
+/// `<memory_update>` (TASK-004, TC-004-18). `opts` replaces the bot's model
+/// and/or effort.
+#[allow(clippy::too_many_arguments)]
 fn json_spec(
     bot: &Bot,
     settings: &AppSettings,
@@ -170,6 +197,7 @@ fn json_spec(
     schema: Value,
     as_bot: bool,
     cwd: PathBuf,
+    opts: JsonOptions,
 ) -> RunSpec {
     let extended = as_bot && bot.config.extended_tools;
     RunSpec {
@@ -178,21 +206,29 @@ fn json_spec(
         session: Session::Ephemeral,
         tools: json_tools(extended),
         add_dirs: if extended { bot.config.workspace_folders.clone() } else { Vec::new() },
-        model: settings.model_for(&bot.config),
-        effort: Some(settings.effort_for(&bot.config)),
+        model: opts.model.or_else(|| settings.model_for(&bot.config)),
+        effort: Some(opts.effort.unwrap_or_else(|| settings.effort_for(&bot.config))),
         json_schema: Some(schema),
         cwd,
         extended_tools: extended,
     }
 }
 
-/// Starts a run for `ticket.bot_id` in the background.
+/// Starts a run for `ticket.bot_id` in the background. A turn that finished
+/// (not stopped, not failed) may then fold the chat into memory, in the
+/// background and after the bot is free again (TASK-005 T1).
 pub fn spawn(app: AppHandle, ticket: Ticket, trigger: Trigger) {
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run(&app, &ticket, trigger).await {
+        let result = run(&app, &ticket, trigger).await;
+        let finished = matches!(&result, Ok(outcome) if !outcome.stopped && !outcome.failed);
+        if let Err(err) = result {
             post(&app, &ticket.bot_id, MessageBody::System { text: err });
         }
+        let bot_id = ticket.bot_id.clone();
         drop(ticket);
+        if finished {
+            crate::memory::after_turn(&app, &bot_id);
+        }
     });
 }
 
@@ -485,7 +521,7 @@ impl<'a> Reply<'a> {
             Event::TextStart => self.close(),
             Event::TextDelta(delta) => match &mut self.current {
                 Some(message) => {
-                    if let MessageBody::Agent { text } = &mut message.body {
+                    if let MessageBody::Agent { text, .. } = &mut message.body {
                         text.push_str(&delta);
                     }
                     self.dirty = true;
@@ -494,7 +530,7 @@ impl<'a> Reply<'a> {
                         self.last_emit = Instant::now();
                     }
                 }
-                None => self.current = post(self.app, self.bot_id, MessageBody::Agent { text: delta }),
+                None => self.current = post(self.app, self.bot_id, agent_body(delta, self.job)),
             },
             Event::Text(text) => {
                 self.set_current_text(text.clone());
@@ -547,12 +583,13 @@ impl<'a> Reply<'a> {
 
     /// Saves `text` into the streaming bubble, or posts it if there is none.
     fn set_current_text(&mut self, text: String) {
+        let job = self.job;
         match self.current.take() {
             Some(message) => {
                 let result = self.app.state::<AppState>().store.lock().unwrap().update_message(
                     self.bot_id,
                     &message.id,
-                    |m| m.body = MessageBody::Agent { text },
+                    |m| m.body = agent_body(text, job),
                 );
                 match result {
                     Ok(message) => events::message(self.app, self.bot_id, message),
@@ -560,7 +597,7 @@ impl<'a> Reply<'a> {
                 }
             }
             None => {
-                post(self.app, self.bot_id, MessageBody::Agent { text });
+                post(self.app, self.bot_id, agent_body(text, self.job));
             }
         }
         self.dirty = false;
@@ -586,13 +623,18 @@ impl<'a> Reply<'a> {
     /// Ends the current bubble, saving any streamed text that wasn't saved yet.
     fn close(&mut self) {
         if self.dirty
-            && let Some(MessageBody::Agent { text }) = self.current.as_ref().map(|m| m.body.clone())
+            && let Some(MessageBody::Agent { text, .. }) = self.current.as_ref().map(|m| m.body.clone())
         {
             self.set_current_text(text);
         }
         self.current = None;
         self.dirty = false;
     }
+}
+
+/// A reply bubble; a scheduled job's (or Run now's) is marked `job` (TASK-005).
+fn agent_body(text: String, job: bool) -> MessageBody {
+    MessageBody::Agent { text, job }
 }
 
 /// The chat card for a tool Claude Code asks about (see `MessageBody::Permission`).
@@ -1037,7 +1079,16 @@ mod tests {
         let schema = serde_json::json!({"type": "object"});
         // `as_bot` false = `ask_json`, true = `ask_json_as_bot`.
         for as_bot in [false, true] {
-            let spec = json_spec(&with_memory, &settings, system.clone(), prompt.clone(), schema.clone(), as_bot, "/tmp/b".into());
+            let spec = json_spec(
+                &with_memory,
+                &settings,
+                system.clone(),
+                prompt.clone(),
+                schema.clone(),
+                as_bot,
+                "/tmp/b".into(),
+                JsonOptions::default(),
+            );
             assert_eq!(spec.system_prompt, system, "as_bot={as_bot}");
             assert_eq!(spec.prompt, prompt, "as_bot={as_bot}");
             assert!(!spec.system_prompt.contains("# Memory") && !spec.system_prompt.contains(crate::memory::BLOCK_HEADER));
@@ -1049,6 +1100,52 @@ mod tests {
             let args = spec.args().join("\n");
             assert!(!args.contains("# Memory") && !args.contains("What you remember from earlier conversations"), "{args}");
         }
+    }
+
+    #[test]
+    fn json_options_override_model_and_effort() {
+        let mut settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        settings.effort = Effort::High;
+        let schema = serde_json::json!({"type": "object"});
+        let spec = |bot: &Bot, opts: JsonOptions| {
+            json_spec(bot, &settings, "sys".into(), "p".into(), schema.clone(), false, "/tmp/b".into(), opts)
+        };
+        let claude = bot(AgentConfig { model: Some("claude-opus-5-5".into()), ..AgentConfig::default() });
+        // Default options: the bot's model and effort (onboarding, /setup, team planning).
+        let plain = spec(&claude, JsonOptions::default());
+        assert_eq!((plain.model.as_deref(), plain.effort), (Some("claude-opus-5-5"), Some(Effort::High)));
+        // The summarizer on Claude: Haiku, low.
+        let haiku = JsonOptions { model: Some(crate::memory::SUMMARIZER_MODEL.into()), effort: Some(Effort::Low) };
+        let s = spec(&claude, haiku);
+        assert_eq!((s.model.as_deref(), s.effort), (Some("claude-haiku-5-5"), Some(Effort::Low)));
+        let args = s.args();
+        let at = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(at("--model").as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(at("--effort").as_deref(), Some("low"));
+        assert!(at("--json-schema").is_some() && !args.contains(&"--resume".to_string()));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert_eq!((s.session, s.tools, s.add_dirs.len()), (Session::Ephemeral, Tools::None, 0));
+        // Codex / Antigravity: no model override, so the bot's model; effort low.
+        for provider in [Provider::Codex, Provider::Antigravity] {
+            let other = bot(AgentConfig {
+                provider: Some(provider),
+                codex_model: Some("gpt-x".into()),
+                antigravity_model: Some("gem-y".into()),
+                ..AgentConfig::default()
+            });
+            let s = spec(&other, JsonOptions { model: None, effort: Some(Effort::Low) });
+            let want = if provider == Provider::Codex { "gpt-x" } else { "gem-y" };
+            assert_eq!((s.model.as_deref(), s.effort), (Some(want), Some(Effort::Low)));
+        }
+    }
+
+    #[test]
+    fn job_replies_are_marked() {
+        assert!(matches!(agent_body("r".into(), true), MessageBody::Agent { job: true, .. }));
+        let chat = serde_json::to_value(agent_body("r".into(), false)).unwrap();
+        assert_eq!(chat, serde_json::json!({"type": "agent", "text": "r"}), "no job key on a chat reply");
+        let job = serde_json::to_value(agent_body("r".into(), true)).unwrap();
+        assert_eq!(job, serde_json::json!({"type": "agent", "text": "r", "job": true}));
     }
 
     #[test]

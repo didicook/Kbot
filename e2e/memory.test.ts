@@ -82,7 +82,7 @@ test("a new bot has memory on and empty; facts and the summary round-trip within
     const bot = await invoke<{ id: string; config: { memory: boolean } }>(browser, "create_bot", { name: "Scout", image: "bot01" });
     assert.equal(bot.config.memory, true);
     const empty = await invoke<Memory>(browser, "bot_memory", { botId: bot.id });
-    assert.deepEqual(empty, { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], blockChars: 0 });
+    assert.deepEqual(empty, { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], blockChars: 0, error: null });
 
     const fact = await invoke<Item>(browser, "add_memory_item", { botId: bot.id, kind: "preference", text: "Answer in Vietnamese", pinned: null });
     assert.equal(fact.source, "user");
@@ -127,7 +127,8 @@ test("a new bot has memory on and empty; facts and the summary round-trip within
     memory = await invoke<Memory>(browser, "bot_memory", { botId: bot.id });
     assert.deepEqual([memory.summary, memory.items.length, memory.version, memory.blockChars], ["", 0, 6, 0]);
     assert.equal(rows("bot_memory_items", bot.id), 0);
-    assert.equal(query("SELECT reason FROM bot_memory_revisions WHERE bot_id = ? ORDER BY id DESC LIMIT 1", bot.id)[0].reason, "clear");
+    // Forget is for good (owner decision, TASK-005): no snapshot is left to restore.
+    assert.equal(rows("bot_memory_revisions", bot.id), 0);
 
     await assert.rejects(invoke(browser, "bot_memory", { botId: "nope" }), { message: "unknown bot nope" });
   } finally {
