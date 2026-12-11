@@ -332,7 +332,9 @@ async fn tc_005_11_flush_timeout_cancels_the_call_and_the_late_reply_never_lands
     assert!(!c.any_running());
 }
 
-#[tokio::test]
+// Paused clock: if the flush got stuck it would reach its 60 s timeout
+// (the clock jumps ahead while every task waits) and return TIMEOUT.
+#[tokio::test(start_paused = true)]
 async fn tc_005_12_flush_waits_for_the_running_compaction_then_folds_the_rest() {
     let store = store_of(&["a"]);
     push(&store, "a", exchanges(1_000, 10)); // m1 … r5
@@ -379,7 +381,58 @@ async fn tc_005_12_flush_waits_for_the_running_compaction_then_folds_the_rest() 
     assert_eq!(msgsec(&prompts[1]), "User: m6\n\nBot: r6", "the flush's input is RENDER(m6, r6)");
     let m = memory(&store, "a");
     assert_eq!((m.watermark_at, m.version, m.summary.as_str()), (Some(2_001), 2, "After flush."));
-    assert!(started.elapsed() < FLUSH_TIMEOUT);
+    assert!(started.elapsed() < FLUSH_TIMEOUT, "{:?}", started.elapsed());
+}
+
+/// Code review r1: a flush that times out while still waiting for another
+/// compaction of the bot made no call, so it isn't a failure. A flush that
+/// times out in its own call still is (TC-005-11).
+#[tokio::test(start_paused = true)]
+async fn flush_timeout_while_waiting_for_another_compaction_is_not_a_failure() {
+    let store = store_of(&["a"]);
+    push(&store, "a", exchanges(100, 2));
+    let c = Compactions::default();
+    crate::store::take_memory_log();
+    // Another compaction holds the bot for the whole 60 s.
+    let held = c.try_begin("a").unwrap();
+    let calls = AtomicUsize::new(0);
+    let ask = |_cancel: Arc<Notify>| {
+        |_b: Bot, _s: String, _p: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok::<Value, String>(canned()))
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let r = flush_with(&store, &c, "a", Why::Flush, || None, "t", FLUSH_TIMEOUT, ask).await;
+    assert_eq!(r, Err("Couldn't update memory: it took longer than 60 seconds.".into()));
+    assert_eq!(started.elapsed(), FLUSH_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no call was made");
+    assert_eq!(c.failure_count("a"), 0, "not a failure");
+    assert_eq!(c.stopped("a"), None);
+    let log = crate::store::take_memory_log();
+    assert!(log.contains(&"memory a: flush timed out waiting for the running compaction".to_string()), "{log:#?}");
+    drop(held);
+
+    // The other compaction ends at 30 s; the flush's own call then runs past
+    // the 60 s mark: that counts as 1 failure.
+    let c = Compactions::default();
+    let held = c.try_begin("a").unwrap();
+    let slow = |_cancel: Arc<Notify>| {
+        |_b: Bot, _s: String, _p: String| async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            Ok::<Value, String>(canned())
+        }
+    };
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(held);
+    };
+    let started = tokio::time::Instant::now();
+    let (r, ()) = tokio::join!(flush_with(&store, &c, "a", Why::Flush, || None, "t", FLUSH_TIMEOUT, slow), release);
+    assert_eq!(r, Err("Couldn't update memory: it took longer than 60 seconds.".into()));
+    assert_eq!(started.elapsed(), FLUSH_TIMEOUT);
+    assert_eq!(c.failure_count("a"), 1, "its own call timed out");
+    assert_eq!(memory(&store, "a").version, 0, "nothing written");
 }
 
 // TC-005-13 / 14: what is rendered.
@@ -890,9 +943,15 @@ fn fail_reply(_: usize) -> Result<Value, String> {
     Err("Fake summarizer failed".into())
 }
 
-fn assert_clean_log() {
-    for line in crate::store::take_memory_log() {
+/// No captured memory log line carries message or fact text, and every
+/// `expected` line was logged (so the capture itself works).
+fn assert_clean_log(expected: &[&str]) {
+    let log = crate::store::take_memory_log();
+    for line in &log {
         assert!(!line.contains(ZQX) && !line.contains(FACT9), "memory text in a log line: {line}");
+    }
+    for want in expected {
+        assert!(log.iter().any(|l| l == want), "missing log line {want:?} in {log:#?}");
     }
 }
 
@@ -921,7 +980,13 @@ async fn tc_005_22_rows_1_2_fail_fail_then_success_or_flush_failure() {
     let r = flush_with(&store, &c, "a", Why::Flush, || None, "t", FLUSH_TIMEOUT, |_| fake(&prompts, fail_reply)).await;
     assert_eq!(r, Err("Couldn't update memory: Fake summarizer failed".into()));
     assert_eq!(c.stopped("a").as_deref(), Some("Couldn't update memory: Fake summarizer failed"), "flush failures count");
-    assert_clean_log();
+    assert_clean_log(&[
+        "memory a: compaction failed (1/3): Fake summarizer failed",
+        "memory a: compaction failed (2/3): Fake summarizer failed",
+        "memory a: dropped add #1 (fact): duplicate",
+        "memory a: compaction failed (3/3): Fake summarizer failed",
+        "memory a: auto compaction stopped until restart",
+    ]);
 }
 
 #[tokio::test]
@@ -955,7 +1020,7 @@ async fn tc_005_22_rows_3_4_recovery_by_flush_or_restart() {
     let restarted = Compactions::default();
     assert_eq!(restarted.stopped("a"), None, "not stopped, no error");
     assert_eq!(after_turn_a(&store, &restarted, ok_reply).await.map(|o| o.calls), Some(1));
-    assert_clean_log();
+    assert_clean_log(&["memory a: compaction failed (3/3): Fake summarizer failed", "memory a: auto compaction stopped until restart"]);
 }
 
 #[tokio::test]
@@ -994,7 +1059,11 @@ async fn tc_005_22_rows_5_6_cancel_and_conflict_dont_count() {
     settle(&c, "a", Why::AfterTurn, &out);
     after_turn_a(&store, &c, fail_reply).await.unwrap();
     assert_eq!((c.failure_count("a"), c.stopped("a")), (2, None));
-    assert_clean_log();
+    assert_clean_log(&[
+        "memory a: compaction cancelled",
+        "memory a: memory changed during the call, reading it again",
+        "memory a: memory changed during the call again, trying at the next trigger",
+    ]);
 }
 
 #[tokio::test]
@@ -1021,7 +1090,7 @@ async fn tc_005_22_rows_7_8_the_reason_text() {
     assert!(reason.chars().count() <= 200, "{}", reason.chars().count());
     assert!(reason.starts_with(&e[..199]));
     assert!(reason == format!("{}…", &e[..199]) || reason == &e[..199]);
-    assert_clean_log();
+    assert_clean_log(&["memory a: compaction failed (3/3): usage limit reached", "memory a: auto compaction stopped until restart"]);
 }
 
 // TC-005-23: one compaction per bot; delete, memory off and quit write nothing.
@@ -1041,18 +1110,37 @@ async fn tc_005_23_rows_1_2_one_compaction_per_bot() {
     drop(y);
 }
 
+#[tokio::test]
+async fn tc_005_23_row_3_compaction_takes_no_runs_ticket() {
+    // A real `Runs` (what `running_bots` lists and the typing indicator
+    // follows) with Y busy, so the check below can fail. X's compaction is
+    // held mid-call: X is never listed as running and has no run start
+    // (so a flush has no cutoff). Desktop TC-005-04 checks the UI.
+    let runs = crate::runs::Runs::default();
+    runs.mark_running("y", 5);
+    let store = store_of(&["x"]);
+    push(&store, "x", exchanges(10, 10));
+    let c = Compactions::default();
+    let (guard, snap) = after_turn_start(&store, &c, "x", runs.started_at("x"), true).expect("X starts");
+    let during: Mutex<Option<(Vec<String>, Option<i64>)>> = Mutex::new(None);
+    let ask = |_b: Bot, _s: String, _p: String| {
+        *during.lock().unwrap() = Some((runs.running(), runs.started_at("x")));
+        std::future::ready(Ok::<Value, String>(canned()))
+    };
+    let out = compact_with(&store, snap, Why::AfterTurn, None, "t", &guard.cancelled, ask).await;
+    assert_eq!(out.calls, 1);
+    assert_eq!(during.into_inner().unwrap(), Some((vec!["y".to_string()], None)), "X isn't running during its compaction");
+    drop(guard);
+}
+
+/// Regression guard on the source text (not behaviour): the compaction code
+/// never starts a run.
 #[test]
-fn tc_005_23_row_3_compaction_takes_no_runs_ticket() {
-    // `running_bots` lists `Runs`; compaction claims only `Compactions`, so
-    // a held compaction never makes the bot busy (desktop TC-005-04 checks
-    // the UI). Guard: the compaction code never starts a run.
+fn tc_005_23_row_3_source_guard_memory_never_starts_a_run() {
     let src = include_str!("memory.rs");
     for needle in [["runs", ".start("].concat(), ["Runs", "::start"].concat()] {
         assert!(!src.contains(&needle), "{needle}");
     }
-    let c = Compactions::default();
-    let _held = c.try_begin("x").unwrap();
-    assert_eq!(crate::runs::Runs::default().running(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1142,9 +1230,10 @@ async fn tc_005_26_ineligible_bots_never_call() {
 }
 
 #[test]
-fn tc_005_26_team_member_turns_never_start_an_after_turn_compaction() {
-    // A member's turn as a team task or an @mention runs through
-    // `agent::run_turn`, which has no after-turn hook; only `agent::spawn`
+fn tc_005_26_source_guard_team_member_turns_never_start_an_after_turn_compaction() {
+    // Regression guard on the source text (not behaviour): a member's turn
+    // as a team task or an @mention runs through `agent::run_turn`, which
+    // has no after-turn hook; only `agent::spawn`
     // (a bot's own chat turn) calls it, and only for a finished turn.
     let agent = include_str!("agent.rs");
     let teams = include_str!("teams.rs");

@@ -473,18 +473,23 @@ pub fn summarizer_prompt(bot_name: &str, m: &Memory, chunk: &[Line], consolidate
     (system, prompt)
 }
 
-/// The reply's JSON schema (PRD B.4), strict for Codex: every key required,
-/// no others.
+/// The reply's JSON schema (PRD B.4), the same on every provider and
+/// strict for Codex: every key required, no others, and only keywords that
+/// OpenAI's strict structured outputs take. So no `maxLength`:
+/// `codex exec --output-schema` would refuse the whole schema. The limits
+/// are stated in `SUMMARIZER_RULES` and enforced on the reply: `fit_summary`
+/// cuts the summary at `MAX_SUMMARY_CHARS`, and `clean_fact` drops facts
+/// over `MAX_ITEM_CHARS`.
 pub fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "summary": {"type": "string", "maxLength": MAX_SUMMARY_CHARS},
+            "summary": {"type": "string"},
             "add": {"type": "array", "items": {
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["profile", "preference", "fact", "decision", "task"]},
-                    "text": {"type": "string", "maxLength": MAX_ITEM_CHARS},
+                    "text": {"type": "string"},
                     "importance": {"type": "integer", "enum": [1, 2, 3]}
                 },
                 "required": ["kind", "text", "importance"],
@@ -494,7 +499,7 @@ pub fn schema() -> Value {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
-                    "text": {"type": "string", "maxLength": MAX_ITEM_CHARS}
+                    "text": {"type": "string"}
                 },
                 "required": ["id", "text"],
                 "additionalProperties": false
@@ -531,11 +536,13 @@ struct ReplyUpdate {
 }
 
 /// The summarizer's reply as ops, or `INVALID_REPLY` unless it has exactly
-/// the four keys of the right types (`MemoryOps` alone would take `{}`).
+/// the four keys of the right types (`MemoryOps` alone would take `{}`). An
+/// empty (or blank) summary leaves the current one as it is: the summary
+/// replaces the old one whole, so "" would wipe it (code review r1).
 pub fn parse_reply(value: Value) -> Result<MemoryOps, String> {
     let reply: Reply = serde_json::from_value(value).map_err(|_| INVALID_REPLY.to_string())?;
     Ok(MemoryOps {
-        summary: Some(fit_summary(&reply.summary)),
+        summary: Some(fit_summary(&reply.summary)).filter(|s| !s.is_empty()),
         add: reply
             .add
             .into_iter()
@@ -1115,7 +1122,9 @@ pub fn quit(compactions: &Compactions) {
 /// The flush core, without Tauri (plan B.4): waits for a running compaction
 /// of the bot, then folds everything pending, run after run, within
 /// `timeout`. Ignores the thresholds and the 3-failure stop; its failures
-/// count. On timeout the call is cancelled and `FLUSH_TIMED_OUT` returned.
+/// count. On timeout the call is cancelled and `FLUSH_TIMED_OUT` returned;
+/// the timeout counts as a failure only once the flush had claimed the bot,
+/// not while it was still waiting for another compaction.
 #[allow(clippy::too_many_arguments)]
 pub async fn flush_with<F, Fut>(
     store: &Mutex<Store>,
@@ -1153,11 +1162,17 @@ where
     match tokio::time::timeout(timeout, work).await {
         Ok(result) => result.map_err(|e| update_failed(&failure_reason(&e))),
         Err(_) => {
-            if let Some(cancel) = cancel.lock().unwrap().take() {
-                cancel.notify_one();
+            match cancel.lock().unwrap().take() {
+                // The flush's own compaction ran out of time: a failure.
+                Some(cancel) => {
+                    cancel.notify_one();
+                    let count = compactions.record_failure(bot_id, FLUSH_TIMED_OUT, now_ms());
+                    log(format!("memory {bot_id}: compaction failed ({count}/{MAX_FAILURES}): {FLUSH_TIMED_OUT}"));
+                }
+                // Still waiting for another compaction of the bot: no call of
+                // the flush failed, so nothing counts (code review r1).
+                None => log(format!("memory {bot_id}: flush timed out waiting for the running compaction")),
             }
-            let count = compactions.record_failure(bot_id, FLUSH_TIMED_OUT, now_ms());
-            log(format!("memory {bot_id}: compaction failed ({count}/{MAX_FAILURES}): {FLUSH_TIMED_OUT}"));
             Err(update_failed(FLUSH_TIMED_OUT))
         }
     }
@@ -1706,10 +1721,65 @@ mod compaction_tests {
             keys.sort();
             assert_eq!(keys, required, "every key required");
         }
-        assert_eq!(s["properties"]["summary"]["maxLength"], 2400);
-        assert_eq!(s["properties"]["add"]["items"]["properties"]["text"]["maxLength"], 300);
         assert_eq!(s["properties"]["add"]["items"]["properties"]["importance"]["enum"], json!([1, 2, 3]));
         assert_eq!(s["properties"]["add"]["items"]["properties"]["kind"]["enum"].as_array().unwrap().len(), 5);
+    }
+
+    /// Every schema keyword, at every level (property names aren't
+    /// keywords).
+    fn keywords(node: &Value, out: &mut Vec<String>) {
+        let Some(o) = node.as_object() else { return };
+        for (k, v) in o {
+            out.push(k.clone());
+            match k.as_str() {
+                "properties" => v.as_object().unwrap().values().for_each(|p| keywords(p, out)),
+                "items" => keywords(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// Code review r1 (Major): `codex exec --output-schema` sends the schema
+    /// to OpenAI's strict structured outputs, which refuse the whole schema
+    /// on a keyword they don't take (`maxLength`, `minLength`, `minimum`…).
+    /// The summarizer sends one schema on every provider, so it must hold
+    /// only keywords from that list, and the reply limits are enforced after
+    /// the call instead.
+    #[test]
+    fn schema_uses_only_keywords_codex_strict_mode_takes() {
+        const STRICT: [&str; 6] = ["type", "properties", "required", "additionalProperties", "items", "enum"];
+        let mut all = Vec::new();
+        keywords(&schema(), &mut all);
+        assert!(all.len() > 20, "walked the whole schema: {all:?}");
+        let refused: Vec<_> = all.iter().filter(|k| !STRICT.contains(&k.as_str())).collect();
+        assert!(refused.is_empty(), "keywords OpenAI strict mode refuses: {refused:?}");
+        // What the schema no longer caps is still capped on the reply.
+        let long = json!({"summary": "word ".repeat(600), "add": [{"kind": "fact", "text": "x".repeat(MAX_ITEM_CHARS + 1), "importance": 2}],
+            "update": [], "remove": []});
+        let ops = parse_reply(long).unwrap();
+        assert!(ops.summary.unwrap().chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(clean_fact(&ops.add[0].text).is_err(), "a fact over {MAX_ITEM_CHARS} chars is dropped");
+    }
+
+    /// Code review r1: an empty summary in the reply is "no change", not a
+    /// wipe; the facts in the same reply still apply.
+    #[test]
+    fn an_empty_summary_keeps_the_current_one() {
+        for empty in ["", "  \n "] {
+            let ops = parse_reply(json!({"summary": empty, "add": [{"kind": "fact", "text": "Kept fact", "importance": 2}],
+                "update": [], "remove": []}))
+            .unwrap();
+            assert_eq!(ops.summary, None, "{empty:?}");
+            let mut store = Store::open_in_memory().unwrap();
+            store.insert_bot(test_bot("a")).unwrap();
+            let v = store.memory("a").unwrap().version;
+            let old = MemoryOps { summary: Some("Old summary.".into()), ..MemoryOps::default() };
+            store.apply_memory_ops("a", v, &old, RevisionReason::Auto).unwrap();
+            let m = store.memory("a").unwrap();
+            let m = store.apply_memory_ops("a", m.version, &ops, RevisionReason::Auto).unwrap();
+            assert_eq!(m.summary, "Old summary.");
+            assert!(m.items.iter().any(|i| i.text == "Kept fact"));
+        }
     }
 
     #[test]

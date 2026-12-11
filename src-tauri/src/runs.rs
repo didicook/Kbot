@@ -82,6 +82,13 @@ impl Runs {
     pub fn running(&self) -> Vec<String> {
         self.active.lock().unwrap().keys().cloned().collect()
     }
+
+    /// Marks `bot_id` busy without an app or a ticket (tests only).
+    #[cfg(test)]
+    pub fn mark_running(&self, bot_id: &str, started_at: i64) {
+        let (input, _) = mpsc::unbounded_channel();
+        self.active.lock().unwrap().insert(bot_id.to_string(), Active { cancel: Arc::new(Notify::new()), input, started_at });
+    }
 }
 
 impl Drop for Ticket {

@@ -2,7 +2,7 @@
 // memory in the background (after a turn, when the chat is idle, and on
 // `flush_memory`). Other suites launch with KBOT_MEMORY_AUTO=0 (see
 // `launch`); these turn it on. The summarizer is fake-claude's memory branch,
-// driven by the FAKE_CLAUDE_MEMORY file ({mode, delayMs, ops}); every call is
+// driven by the FAKE_CLAUDE_MEMORY file ({mode, delayMs, holdFile, ops}); every call is
 // logged to FAKE_CLAUDE_PROMPTS. Memory has no UI yet (TASK-006), so the
 // tests read it through the commands.
 //
@@ -168,7 +168,19 @@ async function listenForMemoryEvents(browser: Browser) {
       handler: w.__TAURI_INTERNALS__.transformCallback((e) => w.__e2eMemoryEvents.push(e.payload)),
     });
   });
-  return async () => (await browser.execute(() => (window as unknown as { __e2eMemoryEvents: unknown[] }).__e2eMemoryEvents.length)) as number;
+  const count = async () =>
+    (await browser.execute(() => (window as unknown as { __e2eMemoryEvents: unknown[] }).__e2eMemoryEvents.length)) as number;
+  /**
+   * How many arrived, polled up to 2 s for `want` (the event is emitted
+   * after the write, so it can come after the new version is readable),
+   * then rechecked 300 ms later so an extra one shows.
+   */
+  return async (want: number) => {
+    const deadline = Date.now() + 2_000;
+    while ((await count()) < want && Date.now() < deadline) await sleep(100);
+    await sleep(300);
+    return count();
+  };
 }
 
 async function clearChat(browser: Browser, name: string) {
@@ -199,7 +211,7 @@ test("after the 5th reply memory updates in the background with one Haiku call; 
     assert.equal(m.watermarkAt, reply5.createdAt);
     assert.equal(m.error, null);
     assert.deepEqual(query("SELECT reason FROM bot_memory_revisions WHERE bot_id = ?", app.botId).map((r) => r.reason), ["auto"]);
-    assert.equal(await events(), 1, "one kbot://memory");
+    assert.equal(await events(1), 1, "one kbot://memory");
 
     const calls = app.summarizer();
     assert.equal(calls.length, 1);
@@ -236,12 +248,18 @@ test("the user keeps chatting while memory updates; the turn still running isn't
   const name = "Busy Bot";
   const app = await start(name);
   try {
-    app.fake({ mode: "ok", delayMs: 4000 });
+    // The summarizer answers only once `release` exists, so turn 6 surely
+    // runs while it is still busy, however slow the machine.
+    const release = join(dataDir, "release-summarizer");
+    app.fake({ mode: "ok", holdFile: release });
     for (let n = 1; n <= 5; n++) await app.turn(`msg ${n}`);
     // AC-2: no "Wait for the current reply" while the summarizer runs.
     await app.turn("msg 6");
+    for (const deadline = Date.now() + 10_000; app.summarizer().length === 0 && Date.now() < deadline; ) await sleep(100);
+    assert.equal(app.summarizer().length, 1, "the summarizer was called and is held");
     assert.equal((await app.memory()).version, 0, "reply 6 came before the summarizer finished");
     assert.deepEqual(await invoke<string[]>(app.browser, "running_bots"), [], "compaction holds no run ticket");
+    writeFileSync(release, "");
     const m = await app.waitForMemory((m) => m.version === 1, "version 1");
     const agents = (await app.messages()).filter((x) => x.type === "agent");
     assert.equal(m.watermarkAt, agents.at(-2)!.createdAt, "watermark = reply 5");

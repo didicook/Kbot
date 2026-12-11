@@ -1167,6 +1167,7 @@ mod tests {
         let bot = new_bot("Mem", BotImage::Bot01).unwrap();
         store.insert_bot(bot.clone()).unwrap();
         let id = bot.id.as_str();
+        store.set_setup(id, SetupState::Done, None).unwrap();
         let say = |store: &mut Store, at: i64, text: &str| {
             store.push_message(id, Message { created_at: at, ..Message::new(MessageBody::User { text: text.into() }) }).unwrap();
             store.push_message(id, Message { created_at: at + 1, ..Message::new(MessageBody::agent("ok")) }).unwrap();

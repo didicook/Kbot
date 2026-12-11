@@ -428,8 +428,11 @@ impl Store {
         if updated == 0 {
             return Err(format!("unknown bot {bot_id}"));
         }
+        // A message posted while its bot is being set up is onboarding, never
+        // folded into memory (TASK-005; migration 0010).
         tx.execute(
-            "INSERT INTO messages (id, bot_id, created_at, body) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO messages (id, bot_id, created_at, body, onboarding)
+             VALUES (?1, ?2, ?3, ?4, COALESCE((SELECT setup_state = 'pending' FROM bots WHERE id = ?2), 0))",
             params![message.id, bot_id, message.created_at, serde_json::to_string(&message.body).map_err(err)?],
         )
         .map_err(err)?;
@@ -523,27 +526,11 @@ impl Store {
     }
 
     /// Moves onboarding to `step` (`None` = not onboarding) and sets the setup state.
-    /// Finishing or skipping onboarding (pending → done/skipped) also sets
-    /// `memory_from` to the newest message, so the onboarding conversation is
-    /// never folded into memory (TASK-005 F-1; `watermark_at` is untouched).
+    /// Messages posted while the state is `pending` are onboarding and never
+    /// folded into memory (`push_message`; TASK-005 F-1).
     pub fn set_setup(&self, bot_id: &str, state: SetupState, step: Option<&Step>) -> Result<(), String> {
         let step = step.map(serde_json::to_string).transpose().map_err(err)?;
-        let was: Option<String> = self
-            .conn
-            .query_row("SELECT setup_state FROM bots WHERE id = ?1", [bot_id], |r| r.get(0))
-            .optional()
-            .map_err(err)?;
-        let tx = self.conn.unchecked_transaction().map_err(err)?;
-        self.update_bot(bot_id, "setup_state = ?2, setup_step = ?3", &[&to_text(&state), &step])?;
-        if was.as_deref() == Some(to_text(&SetupState::Pending).as_str()) && state != SetupState::Pending && step.is_none() {
-            tx.execute(
-                "UPDATE bots SET memory_from = COALESCE((SELECT MAX(created_at) FROM messages WHERE bot_id = ?1), memory_from)
-                 WHERE id = ?1",
-                [bot_id],
-            )
-            .map_err(err)?;
-        }
-        tx.commit().map_err(err)
+        self.update_bot(bot_id, "setup_state = ?2, setup_step = ?3", &[&to_text(&state), &step])
     }
 
     pub fn session_id(&self, bot_id: &str, provider: Provider) -> Result<Option<String>, String> {
@@ -1338,9 +1325,8 @@ impl Store {
     pub fn pending_messages(&self, bot_id: &str) -> Result<Vec<Message>, String> {
         self.memory_bot(bot_id)?;
         const KINDS: &str = "json_extract(body, '$.type') IN ('user', 'agent')";
-        // Onboarding (at or before `bots.memory_from`) is never pending.
-        const AFTER_SETUP: &str =
-            "created_at > COALESCE((SELECT memory_from FROM bots WHERE id = messages.bot_id), -9223372036854775808)";
+        // Onboarding is never pending.
+        const AFTER_SETUP: &str = "onboarding = 0";
         let collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<Message>, String> {
             self.conn
                 .prepare_cached(sql)
@@ -1390,8 +1376,7 @@ impl Store {
             .prepare_cached(
                 "SELECT b.id FROM (
                      SELECT bots.id, (SELECT MAX(created_at) FROM messages WHERE bot_id = bots.id) AS newest,
-                            (SELECT watermark_at FROM bot_memory WHERE bot_id = bots.id) AS watermark,
-                            bots.memory_from
+                            (SELECT watermark_at FROM bot_memory WHERE bot_id = bots.id) AS watermark
                      FROM bots
                      WHERE setup_state != 'pending'
                        AND NOT (setup_state = 'done' AND setup_step IS NOT NULL)
@@ -1400,8 +1385,8 @@ impl Store {
                  WHERE b.newest <= ?1
                    AND (SELECT COUNT(*) FROM messages
                         WHERE bot_id = b.id AND json_extract(body, '$.type') IN ('user', 'agent')
-                          AND created_at > COALESCE(b.watermark, -1)
-                          AND created_at > COALESCE(b.memory_from, -1)) >= 2
+                          AND created_at > COALESCE(b.watermark, -9223372036854775808)
+                          AND onboarding = 0) >= 2
                  ORDER BY b.newest, b.id",
             )
             .map_err(err)?
@@ -1813,10 +1798,12 @@ mod tests {
     use crate::memory::{ITEM_LENGTH, MEMORY_CHANGED, PIN_LIMIT, SUMMARY_LENGTH};
     use crate::models::{FactUpdate, NewFact};
 
+    /// Set-up bots "a" (Scout) and "b": chat in a bot still being set up is
+    /// onboarding and never pending for memory.
     fn memory_store() -> Store {
         let mut store = Store::open_in_memory().unwrap();
-        store.insert_bot(Bot { name: "Scout".into(), ..bot("a", 1) }).unwrap();
-        store.insert_bot(bot("b", 2)).unwrap();
+        store.insert_bot(Bot { name: "Scout".into(), setup_state: SetupState::Done, ..bot("a", 1) }).unwrap();
+        store.insert_bot(Bot { setup_state: SetupState::Done, ..bot("b", 2) }).unwrap();
         store
     }
 
@@ -2374,6 +2361,77 @@ mod tests {
         store.set_setup("c", SetupState::Skipped, None).unwrap();
         at(&mut store, "c", 1, MessageBody::User { text: "first".into() });
         assert_eq!(store.pending_messages("c").unwrap().len(), 1);
+    }
+
+    /// Code review r1: "Redo setup" leaves out only the new onboarding. Chat
+    /// from before the redo that memory hadn't folded in yet stays pending
+    /// (and counts for idle); so does the first onboarding.
+    #[test]
+    fn redo_setup_keeps_unfolded_chat_and_leaves_out_only_onboarding() {
+        let at = |store: &mut Store, at: i64, body: MessageBody| {
+            store.push_message("a", Message { created_at: at, ..Message::new(body) }).unwrap();
+        };
+        for first in [SetupState::Skipped, SetupState::Done] {
+            let mut store = Store::open_in_memory().unwrap();
+            store.insert_bot(bot("a", 1)).unwrap();
+            at(&mut store, 10, MessageBody::agent("Describe what I should do."));
+            at(&mut store, 11, MessageBody::User { text: "first onboarding answer".into() });
+            store.set_setup("a", first, None).unwrap();
+            // Chat, still under the after-turn thresholds (not folded in).
+            at(&mut store, 20, MessageBody::User { text: "m1".into() });
+            at(&mut store, 21, MessageBody::agent("r1"));
+            at(&mut store, 22, MessageBody::User { text: "m2".into() });
+            // Redo setup (`setup::restart`), onboarding again, then done.
+            store.set_setup("a", SetupState::Pending, None).unwrap();
+            assert!(store.idle_memory_bots(100).unwrap().is_empty(), "{first:?}: no idle compaction during setup");
+            at(&mut store, 30, MessageBody::agent("Describe what I should do."));
+            at(&mut store, 31, MessageBody::User { text: "second onboarding answer".into() });
+            store.set_setup("a", SetupState::Done, None).unwrap();
+            at(&mut store, 32, MessageBody::System { text: "Setup complete".into() });
+            at(&mut store, 40, MessageBody::User { text: "m3".into() });
+            let pending: Vec<_> = store.pending_messages("a").unwrap().iter().map(|m| m.created_at).collect();
+            assert_eq!(pending, [20, 21, 22, 40], "{first:?}: the chat before the redo is kept, onboarding left out");
+            assert_eq!(store.idle_memory_bots(100).unwrap(), ["a"], "{first:?}: it counts for idle");
+            // After a compaction up to 21, the rest is still pending.
+            let v = store.memory("a").unwrap().version;
+            store.apply_memory_ops("a", v, &MemoryOps { watermark_at: Some(21), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
+            let pending: Vec<_> = store.pending_messages("a").unwrap().iter().map(|m| m.created_at).collect();
+            assert_eq!(pending, [22, 40]);
+        }
+    }
+
+    /// Migration 0010 on a database from 0009: what `bots.memory_from` left
+    /// out (and the chat of a bot being set up) is onboarding; the rest isn't.
+    #[test]
+    fn migration_0010_marks_what_memory_from_left_out() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for m in migrate::MIGRATIONS.iter().filter(|m| m.version <= 9) {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, ?2, 0)", params![m.version, m.name]).unwrap();
+        }
+        for (id, state, from) in [("set", "done", Some(11)), ("old", "done", None), ("new", "pending", None)] {
+            conn.execute(
+                "INSERT INTO bots (id, name, kind, icon, color, created_at, updated_at, preview, setup_state, config, memory_from)
+                 VALUES (?1, ?1, 'icon', 'happy', '#000', 1, 1, '', ?2, '{}', ?3)",
+                params![id, state, from],
+            )
+            .unwrap();
+            for (k, at) in [10, 11, 12].into_iter().enumerate() {
+                let body = serde_json::to_string(&MessageBody::User { text: format!("{id} {k}") }).unwrap();
+                conn.execute("INSERT INTO messages (id, bot_id, created_at, body) VALUES (?1, ?2, ?3, ?4)", params![format!("{id}{k}"), id, at, body])
+                    .unwrap();
+            }
+        }
+        let store = Store::init(conn).unwrap();
+        let pending = |id: &str| store.pending_messages(id).unwrap().iter().map(|m| m.created_at).collect::<Vec<_>>();
+        assert_eq!(pending("set"), [12], "at or before memory_from: onboarding");
+        assert_eq!(pending("old"), [10, 11, 12], "no memory_from: nothing left out");
+        assert_eq!(pending("new"), Vec::<i64>::new(), "being set up: onboarding");
     }
 
     /// TC-005-26 rows 4–5: a team chat never compacts (after-turn, idle tick,
