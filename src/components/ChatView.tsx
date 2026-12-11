@@ -2,9 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
 import { useMessages, useTags } from "../lib/hooks";
 import type { Bot, Message, Team } from "../lib/types";
+import { AiChip } from "./AiChip";
 import { BotAvatar } from "./avatars/BotAvatar";
 import { Composer, type CommandName } from "./Composer";
 import { ClearHistoryDialog, DeleteBotDialog } from "./ConfirmDialog";
+import { EditBotDialog } from "./EditBotDialog";
 import { secondaryButton } from "./fields";
 import { ComputerCard } from "./messages/ComputerCard";
 import { PermissionCard } from "./messages/PermissionCard";
@@ -40,6 +42,8 @@ export function ChatView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [dialog, setDialog] = useState<"clear-history" | "delete">();
+  // "More settings…" in the AI chip's popover: Edit on its AI Provider tab.
+  const [editAi, setEditAi] = useState(false);
   const onboarding = bot.setupState === "pending";
   const inSetup = onboarding || bot.editing;
   // The run is paused on a question or approval card, not working.
@@ -60,6 +64,7 @@ export function ChatView({
     setSettingsOpen(false);
     setError(undefined);
     setDialog(undefined);
+    setEditAi(false);
   }, [bot.id]);
 
   useLayoutEffect(() => {
@@ -168,10 +173,14 @@ export function ChatView({
           onSend={send}
           onStop={() => void backend.cancelRun(bot.id)}
           onCommand={runCommand}
+          toolbar={({ focusInput }) => (
+            <AiChip bot={bot} running={running} focusInput={focusInput} onMoreSettings={() => setEditAi(true)} />
+          )}
         />
       </main>
       {dialog === "clear-history" && <ClearHistoryDialog bot={bot} onClose={() => setDialog(undefined)} />}
       {dialog === "delete" && <DeleteBotDialog bot={bot} onClose={() => setDialog(undefined)} />}
+      {editAi && <EditBotDialog bot={bot} initialTab="ai" onClose={() => setEditAi(false)} />}
       {settingsOpen && <SettingsPanel bot={bot} running={running} onClose={() => setSettingsOpen(false)} />}
     </div>
   );

@@ -33,7 +33,8 @@ const infoOf = ({ description, instructions, workspaceFolders, webAccess, extend
 
 const draftOf = (config: AgentConfig): Draft => ({ ...infoOf(config), ...aiOf(config) });
 
-type Tab = "info" | "ai" | "tags";
+export type EditBotTab = "info" | "ai" | "tags";
+type Tab = EditBotTab;
 type RowMode = "menu" | "rename" | "delete";
 
 const cancelButton =
@@ -53,8 +54,17 @@ const usageText = (n: number) => (n === 0 ? "Unused" : n === 1 ? "1 bot" : `${n}
  * instructions, folders, web search and MCP servers & tools, and "AI Provider"
  * its own AI agent, model and effort, kept until Save; "Tags" saves as you go.
  */
-export function EditBotDialog({ bot, onClose }: { bot: Bot; onClose: () => void }) {
-  const [tab, setTab] = useState<Tab>("info");
+export function EditBotDialog({
+  bot,
+  initialTab = "info",
+  onClose,
+}: {
+  bot: Bot;
+  /** The tab it opens on ("More settings…" in the chat box's AI popover opens "ai"). */
+  initialTab?: EditBotTab;
+  onClose: () => void;
+}) {
+  const [tab, setTab] = useState<Tab>(initialTab);
   const app = useAppSettings();
   const [name, setName] = useState(bot.name);
   const [draft, setDraft] = useState<Draft>(() => draftOf(bot.config));

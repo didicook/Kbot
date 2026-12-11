@@ -4,6 +4,10 @@
 // the Connect Claude screen, `?codex=loggedOut` (or notInstalled) the Connect
 // Codex one once Codex is picked in Settings, `?antigravity=loggedOut` (or
 // notInstalled) the Connect Antigravity one once Antigravity is picked.
+// `?saveConfig=fail` makes saving a bot fail when only its AI agent, model or
+// effort change (the chat box's AI chip, Edit > AI Provider); other saves work.
+// `?models=fail` makes the first Codex and the first Antigravity model list
+// load fail ("Couldn't load models"); "Try again" then loads it.
 
 import type { Backend } from "./api";
 import {
@@ -127,6 +131,24 @@ const ANTIGRAVITY_MODELS: AntigravityModels = {
     { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
   ],
 };
+
+const query = new URLSearchParams(location.search);
+const failAiSaves = query.get("saveConfig") === "fail";
+/** `?models=fail`: model lists whose first load is still to fail. */
+const failModels = new Set(query.get("models") === "fail" ? ["codex", "antigravity"] : []);
+const failFirstModels = (provider: string) => {
+  if (failModels.delete(provider)) throw new Error("models unavailable (mock)");
+};
+
+/** A config without its AI agent, model and effort (`commands::update_bot_config`'s `ai`). */
+const withoutAi = (c: AgentConfig): AgentConfig => ({
+  ...c,
+  provider: null,
+  model: null,
+  codexModel: null,
+  antigravityModel: null,
+  effort: null,
+});
 
 const bot = (botId: string) => {
   const b = bots.find((b) => b.id === botId);
@@ -1182,7 +1204,10 @@ export const mockBackend: Backend = {
     if (refresh) codex = codexReady;
     return codex;
   },
-  codexModels: async () => structuredClone(CODEX_MODELS),
+  codexModels: async () => {
+    failFirstModels("codex");
+    return structuredClone(CODEX_MODELS);
+  },
   antigravityStatus: async (refresh) => {
     await new Promise((r) => setTimeout(r, 300));
     if (refresh) antigravity = { state: "ready" };
@@ -1191,6 +1216,7 @@ export const mockBackend: Backend = {
   antigravityModels: async () => {
     // `agy models` asks Google's servers.
     await new Promise((r) => setTimeout(r, 600));
+    failFirstModels("antigravity");
     return structuredClone(ANTIGRAVITY_MODELS);
   },
   runningBots: async () => [...running.keys()],
@@ -1301,6 +1327,10 @@ export const mockBackend: Backend = {
       const s = config.schedule;
       if (!old || old.date !== s.date || old.time !== s.time || old.monthly !== s.monthly) checkDate(s);
     }
+    const onlyAi =
+      JSON.stringify(withoutAi(b.config)) === JSON.stringify(withoutAi(config)) &&
+      JSON.stringify(b.config) !== JSON.stringify(config);
+    if (failAiSaves && onlyAi) throw new Error("The bot's settings couldn't be written (mock)");
     b.config = structuredClone(config);
     emitBots();
     return structuredClone(b);
