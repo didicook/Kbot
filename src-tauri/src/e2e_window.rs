@@ -1,10 +1,12 @@
 //! E2E-001: keeps the app out of the way while the desktop e2e tests run.
 //!
 //! Only an e2e build (`--features e2e`) on macOS does anything here: it runs as an
-//! accessory app (no Dock icon, never made the active app at launch) and puts the
-//! main window to the left of every display. The window stays shown, so WebKit
-//! keeps rendering it and the WebDriver tests drive it as before. Every other
-//! build leaves the app as it was.
+//! accessory app from launch (no Dock icon, never made the active app), and its
+//! main window is fully transparent, lets clicks through, has no shadow, stays
+//! out of Mission Control and window cycling, and sits as far left as macOS
+//! allows. The window stays shown at its normal size, so WebKit keeps rendering
+//! it and the WebDriver tests drive it as before. Every other build leaves the
+//! app as it was.
 
 /// Whether this build keeps the app out of view: e2e builds on macOS only.
 /// Read by the tests, which check that a normal build never does.
@@ -12,7 +14,8 @@
 pub const HIDES_APP: bool = cfg!(all(feature = "e2e", target_os = "macos"));
 
 /// Gap, in logical pixels, between the hidden window's right edge and the
-/// leftmost display.
+/// leftmost display. macOS keeps part of a window on a display, so this only
+/// moves it as far left as allowed; transparency is what hides it.
 #[cfg_attr(not(all(feature = "e2e", target_os = "macos")), allow(dead_code))]
 const GAP: f64 = 1_000.0;
 
@@ -24,6 +27,28 @@ pub fn offscreen_x(display_lefts: &[f64], width: f64) -> f64 {
     leftmost - width - GAP
 }
 
+/// The hidden window's `alphaValue`: fully transparent.
+#[cfg_attr(not(all(feature = "e2e", target_os = "macos")), allow(dead_code))]
+const ALPHA: f64 = 0.0;
+
+// NSWindowCollectionBehavior bits (AppKit, NSWindow.h).
+#[cfg_attr(not(all(feature = "e2e", target_os = "macos")), allow(dead_code))]
+mod bits {
+    pub const MANAGED: usize = 1 << 2;
+    pub const TRANSIENT: usize = 1 << 3;
+    pub const STATIONARY: usize = 1 << 4;
+    pub const PARTICIPATES_IN_CYCLE: usize = 1 << 5;
+    pub const IGNORES_CYCLE: usize = 1 << 6;
+}
+use bits::*;
+
+/// `current` collection behavior turned into one that keeps the window out of
+/// Mission Control / Exposé (transient) and out of ⌘` window cycling.
+#[cfg_attr(not(all(feature = "e2e", target_os = "macos")), allow(dead_code))]
+pub fn hidden_collection_behavior(current: usize) -> usize {
+    (current & !(MANAGED | STATIONARY | PARTICIPATES_IN_CYCLE)) | TRANSIENT | IGNORES_CYCLE
+}
+
 /// Called on the builder before the app starts: an e2e build doesn't make
 /// itself the active app at launch.
 pub fn builder<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
@@ -32,17 +57,42 @@ pub fn builder<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
     builder
 }
 
+/// Called on the built app before `run`. `setup` runs only after macOS has
+/// finished launching the app, by which time it would already have shown as a
+/// regular app (Dock icon) for a moment; set here, the policy is applied as
+/// the launch finishes.
+#[cfg_attr(not(all(feature = "e2e", target_os = "macos")), allow(unused_variables))]
+pub fn before_run(app: &mut tauri::App) {
+    #[cfg(all(feature = "e2e", target_os = "macos"))]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
 /// Called from `setup`, after the config's windows exist.
 #[cfg_attr(not(all(feature = "e2e", target_os = "macos")), allow(unused_variables))]
 pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     #[cfg(all(feature = "e2e", target_os = "macos"))]
     {
+        use objc2::runtime::AnyObject;
+        use objc2::{msg_send, sel};
         use tauri::Manager;
 
+        // Again here in case anything reset it during launch.
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         let Some(window) = app.get_webview_window("main") else {
             return Ok(());
         };
+        // Invisible and click-through, but still shown at its normal size.
+        window.set_ignore_cursor_events(true)?;
+        window.set_shadow(false)?;
+        let ns_window = window.ns_window()? as *const AnyObject;
+        if let Some(ns_window) = unsafe { ns_window.as_ref() } {
+            unsafe {
+                let _: () = msg_send![ns_window, setAlphaValue: ALPHA];
+                let behavior: usize = msg_send![ns_window, collectionBehavior];
+                let _: () =
+                    msg_send![ns_window, setCollectionBehavior: hidden_collection_behavior(behavior)];
+            }
+        }
         let scale = window.scale_factor()?;
         let lefts: Vec<f64> = app
             .available_monitors()?
@@ -53,12 +103,10 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
         let y = window.outer_position()?.to_logical::<f64>(scale).y;
         window.set_position(tauri::LogicalPosition::new(offscreen_x(&lefts, width), y))?;
         // WebKit throttles timers and pauses rendering in windows it thinks
-        // nobody can see; an off-screen window counts. Turn that off so the
-        // tests see the page behave as it does on screen. Private WebKit API,
-        // so only when this WebKit has it.
+        // nobody can see; an off-screen or transparent window counts. Turn
+        // that off so the tests see the page behave as it does on screen.
+        // Private WebKit API, so only when this WebKit has it.
         window.with_webview(|webview| unsafe {
-            use objc2::runtime::AnyObject;
-            use objc2::{msg_send, sel};
             let view = webview.inner() as *const AnyObject;
             let Some(view) = view.as_ref() else { return };
             let sel = sel!(_setWindowOcclusionDetectionEnabled:);
@@ -104,5 +152,26 @@ mod tests {
     fn no_displays_reported_still_moves_the_window_off_the_origin() {
         let x = offscreen_x(&[], 860.0);
         assert!(x + 860.0 < 0.0);
+    }
+
+    #[test]
+    fn hidden_window_is_fully_transparent() {
+        assert_eq!(ALPHA, 0.0);
+    }
+
+    #[test]
+    fn hidden_window_leaves_mission_control_and_window_cycling() {
+        let b = hidden_collection_behavior(0);
+        assert_eq!(b & TRANSIENT, TRANSIENT);
+        assert_eq!(b & IGNORES_CYCLE, IGNORES_CYCLE);
+    }
+
+    #[test]
+    fn hidden_window_drops_conflicting_behaviors_and_keeps_others() {
+        const FULL_SCREEN_PRIMARY: usize = 1 << 7;
+        let b = hidden_collection_behavior(MANAGED | STATIONARY | PARTICIPATES_IN_CYCLE | FULL_SCREEN_PRIMARY);
+        assert_eq!(b & (MANAGED | STATIONARY | PARTICIPATES_IN_CYCLE), 0);
+        assert_eq!(b & FULL_SCREEN_PRIMARY, FULL_SCREEN_PRIMARY);
+        assert_eq!(b, TRANSIENT | IGNORES_CYCLE | FULL_SCREEN_PRIMARY);
     }
 }
