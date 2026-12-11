@@ -42,6 +42,7 @@ const PAUSED_TAIL = "Automatic updates are paused until Kbot restarts. Update no
 const CLEARED = "The user cleared what you remember. Don't rely on the earlier # Memory section any more.";
 const EMPTY_METER = "~0 of 2,000 tokens · 0 of 60 memories";
 const QUESTION = "What should I work on today?";
+const FLUSH_BODY_41 = "User: hello\n\nBot: Fake reply to: hello";
 
 const REPLY1 = {
   summary: "User is testing Kbot memory.",
@@ -785,8 +786,13 @@ test("TC-006-24: saving the switch off → on learns what was said while it was 
       c.endGiven();
       await c.SEND("I moved to team Blue");
       await c.SEND("Second message while off");
+      // Review m4: 2 exchanges stay below the after-turn threshold (10 pending messages,
+      // memory.rs AFTER_TURN_MESSAGES), so no call would run with memory on either.
+      // Three more exchanges make 10 messages while off: an update is due, and only
+      // the switch stops it.
+      for (let i = 1; i <= 3; i++) await c.SEND(`Off filler ${i}`);
       await sleep(3000);
-      assert.equal(c.sumCount(), 0, "SUMCOUNT 0 after 3 s");
+      assert.equal(c.sumCount(), 0, "SUMCOUNT 0 after 3 s, with an after-turn update due");
       await c.openMem();
       await browser.$(memorySwitch).click();
       await c.saveDialog();
@@ -975,7 +981,7 @@ for (const [n, edit] of [
         await c.fill("#memory-add", "Draft add");
       }
       await c.addItem("fact", "Added in background");
-      await c.poll(async () => (await c.snap()).rows.includes("Facts|Added in background|auto|") || (await c.snap()).rows.includes("Facts|Added in background|you|"), "the background fact");
+      await c.poll(async () => (await c.snap()).rows.includes("Facts|Added in background|you|"), "the background fact");
       const s = await c.snap();
       assert.ok(meterN(s.meter, 6), `METER(6): ${s.meter}`);
       assert.equal(s.conflict, "", "no CHANGED");
@@ -1005,7 +1011,6 @@ for (const [n, edit] of [
         const v = (await c.memory()).version;
         await c.setSummary("Background summary");
         await c.waitMem((m) => m.version > v, "the background summary");
-        await sleep(500); // the kbot://memory event reaches the tab
         await c.clickOutside();
         await browser.$(conflict).waitForDisplayed();
         await browser.$(panelButton("Reload")).click();
@@ -1070,6 +1075,7 @@ test('TC-006-35: Clear History with the box unchecked saves memory first ("Savin
     );
     await browser.$(alert).waitForExist({ reverse: true, timeout: 10_000 });
     await c.poll(async () => !(await c.chatText()).includes(QUESTION), "the chat to be cleared", 5_000);
+    assert.equal((await c.messages()).length, 0, "the chat is cleared (no stored messages)");
     await c.openMem();
     const s = await c.snap();
     for (const r of SEED_ROWS) assert.ok(s.rows.includes(r), `kept: ${r} in ${JSON.stringify(s.rows)}`);
@@ -1124,12 +1130,15 @@ for (const [n, mode, action] of [
           [...document.querySelectorAll('[role="alertdialog"] button')].map((b) => (b as HTMLElement).innerText.trim() + (/danger/.test(b.className) ? " (danger)" : "")),
         )) as string[];
         assert.ok(buttons.includes("Clear anyway (danger)") && buttons.includes("Cancel"), JSON.stringify(buttons));
+        assert.ok(((await browser.$(alert).getText()) as string).includes("Couldn't save memory: Fake summarizer failed"), "the exact error text");
         assert.equal(((await browser.$(alert).getText()) as string).includes("Couldn't update memory"), false);
         assert.ok((await c.chatText()).includes(QUESTION), "the chat is kept while the dialog shows");
         await browser.$(alertButton(action)).click();
         await browser.$(alert).waitForExist({ reverse: true });
-        if (n === 1) await c.poll(async () => !(await c.chatText()).includes(QUESTION), "the chat to be cleared", 5_000);
-        else {
+        if (n === 1) {
+          await c.poll(async () => !(await c.chatText()).includes(QUESTION), "the chat to be cleared", 5_000);
+          assert.equal((await c.messages()).length, 0, "the chat is cleared (no stored messages)");
+        } else {
           await sleep(500);
           assert.ok((await c.chatText()).includes(QUESTION) && (await c.messages()).length === count, "nothing cleared");
         }
@@ -1169,6 +1178,9 @@ test("TC-006-41: after a keep-memory Clear History, the next new conversation's 
     await browser.$(alertButton("Clear History")).click();
     await browser.$(alert).waitForExist({ reverse: true, timeout: 15_000 });
     assert.equal(c.sumCount(), 1, "the flush ran before the clear");
+    // The flush got exactly the pending chat (moved here from memory-ui.test.ts, review m8).
+    const body = c.sums()[0].prompt.split("New messages since the last update (oldest first):\n\n")[1];
+    assert.equal(body, FLUSH_BODY_41, "the flush's new messages");
     // The empty chat's placeholder reads "Say hello to Memo": look for the message, not the word.
     await c.poll(async () => !(await c.chatText()).includes("Fake reply to: hello") && !(await c.messages()).some((m) => m.text === "hello"), "the chat to be cleared", 5_000);
     const runs = c.chatRuns().length;
@@ -1182,7 +1194,7 @@ test("TC-006-41: after a keep-memory Clear History, the next new conversation's 
 for (const [n, expect] of [
   [1, 'contains "Office moves to Hall B"'],
   [2, 'contains "Removed:" and "(fact) Old office is Hall A"'],
-  [3, 'contains "Office moves to Hall B"'],
+  [3, 'lists "Office moves to Hall B" under "Removed:"'],
   [4, "is TASK-004's cleared form, without the old fact"],
 ] as const) {
   test(`TC-006-42 row ${n}: the change reaches the live session's next turn as <memory_update> (${expect})`, () =>
@@ -1234,7 +1246,8 @@ for (const [n, expect] of [
       const ok = {
         1: blk.includes("Office moves to Hall B"),
         2: blk.includes("Removed:") && blk.includes("(fact) Old office is Hall A"),
-        3: blk.includes("Office moves to Hall B"),
+        // Review m7: an "Added:" block would also contain the text; the Undo must arrive as a removal.
+        3: blk.includes("Removed:\n- (fact) Office moves to Hall B") && !blk.includes("Added:"),
         4: blk.includes(CLEARED) && !blk.includes("Old office is Hall A"),
       }[n];
       assert.ok(ok, `the block ${expect}: ${JSON.stringify(blk || short(next.prompt))}`);
