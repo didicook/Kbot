@@ -53,12 +53,24 @@ function useBotAiPicker(bot: Bot, app: AppSettings) {
   const chain = useRef<Promise<unknown>>(Promise.resolve());
   // Bumped by a failed save: picks queued before it are dropped.
   const epoch = useRef(0);
+  // Saves queued or in flight; 0 = the chain has drained.
+  const inFlight = useRef(0);
+  // The chain drained but the bot's new config hadn't arrived yet: drop
+  // `pending` on the next one, whatever it holds.
+  const drained = useRef(false);
   const saved = aiOf(bot.config);
   const shown = pending ?? saved;
 
-  // The save landed (`kbot://bots`): show the saved bot again.
+  // A new config (`kbot://bots`): show the saved bot again once it matches the
+  // pick, or once our saves are done (another writer may have changed AI fields
+  // too, so it may never match). Only `bot.config` is a dep on purpose: this
+  // runs per new config, reading `pending` and `saved` as they are then.
   useEffect(() => {
-    if (pending && sameAi(saved, pending)) setPending(undefined);
+    if (!pending) return;
+    if (sameAi(saved, pending) || drained.current) {
+      drained.current = false;
+      setPending(undefined);
+    }
   }, [bot.config]);
 
   const save = (patch: Partial<BotAi>) => {
@@ -66,14 +78,24 @@ function useBotAiPicker(bot: Bot, app: AppSettings) {
     const mine = epoch.current;
     setPending(next);
     setError(undefined);
+    drained.current = false;
+    inFlight.current++;
     chain.current = chain.current.then(async () => {
-      if (mine !== epoch.current) return;
       try {
-        await backend.updateBotConfig(latest.current.id, { ...latest.current.config, ...next });
+        if (mine !== epoch.current) return;
+        const result = await backend.updateBotConfig(latest.current.id, { ...latest.current.config, ...next });
+        if (inFlight.current === 1) {
+          // The last save: if its config is already shown, stop showing the pick;
+          // else stop at the next config to arrive.
+          if (sameAi(aiOf(latest.current.config), aiOf(result.config))) setPending(undefined);
+          else drained.current = true;
+        }
       } catch (e) {
         epoch.current++;
         setPending(undefined);
         setError(errorText(e));
+      } finally {
+        inFlight.current--;
       }
     });
   };
@@ -86,8 +108,11 @@ function useBotAiPicker(bot: Bot, app: AppSettings) {
       const patch = pickPatch(shown, app, p);
       if (patch) save(patch);
     },
+    /** Returns whether it saved (the button that called it then goes away). */
     useKbot: () => {
-      if (isOwn(shown)) save(FOLLOW_APP);
+      if (!isOwn(shown)) return false;
+      save(FOLLOW_APP);
+      return true;
     },
   };
 }
@@ -130,6 +155,8 @@ function LoadedAiChip({
   const full = chipLabel(text);
   const notReady = !!cli.status && cli.status.state !== "ready";
 
+  // No deps on purpose: `clearError` is new each render but only calls the
+  // stable `setError`, so the first one works the same.
   const close = useCallback(() => {
     setOpen(false);
     clearError();
@@ -214,6 +241,10 @@ function LoadedAiChip({
   );
 }
 
+/** Focuses the checked AI agent row in the popover. */
+const focusChecked = (ref: RefObject<HTMLDivElement | null>) =>
+  ref.current?.querySelector<HTMLElement>('[aria-label="AI agent"] [aria-checked="true"]')?.focus();
+
 function AiPopover({
   ref,
   bot,
@@ -244,7 +275,7 @@ function AiPopover({
 
   // Keyboard users land on the checked AI agent.
   useEffect(() => {
-    ref.current?.querySelector<HTMLElement>('[aria-label="AI agent"] [aria-checked="true"]')?.focus();
+    focusChecked(ref);
   }, []);
 
   return (
@@ -321,7 +352,11 @@ function AiPopover({
         {own && (
           <button
             type="button"
-            onClick={picker.useKbot}
+            onClick={() => {
+              // This button goes away; keep keyboard focus in the popover.
+              // After the re-render, when the checked row may have moved.
+              if (picker.useKbot()) requestAnimationFrame(() => focusChecked(ref));
+            }}
             className="rounded-[14px] border border-cancel-line bg-surface px-3 py-[5px] text-[13px] font-medium text-ink"
           >
             Use Kbot Settings

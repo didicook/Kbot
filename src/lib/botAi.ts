@@ -18,6 +18,20 @@ import type { AgentConfig, AntigravityModels, AppSettings, CodexModels, Effort, 
 /** A bot's own AI agent, model and effort; null fields follow Kbot Settings. */
 export type BotAi = Pick<AgentConfig, "provider" | "model" | "codexModel" | "antigravityModel" | "effort">;
 
+/** The five AI fields of `AgentConfig`. */
+export const AI_FIELDS = ["provider", "model", "codexModel", "antigravityModel", "effort"] as const satisfies (keyof BotAi)[];
+
+/**
+ * What the chat settings panel saves: its `draft`, except that AI fields it
+ * didn't change (still equal to `base`, the config the draft started from)
+ * take their latest `saved` value, so a pick made in the AI chip meanwhile is
+ * kept. Non-AI fields always come from the draft.
+ */
+export function mergeUntouchedAi(draft: AgentConfig, base: AgentConfig, saved: AgentConfig): AgentConfig {
+  const ai = Object.fromEntries(AI_FIELDS.map((f) => [f, draft[f] === base[f] ? saved[f] : draft[f]])) as BotAi;
+  return { ...draft, ...ai };
+}
+
 export const FOLLOW_APP: BotAi = { provider: null, model: null, codexModel: null, antigravityModel: null, effort: null };
 
 export const aiOf = ({ provider, model, codexModel, antigravityModel, effort }: BotAi): BotAi => ({

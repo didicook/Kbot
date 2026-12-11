@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { backend } from "../lib/api";
 import type { AnyCliStatus } from "../lib/hooks";
 import type { ModelOption } from "../lib/aiModels";
@@ -38,14 +38,18 @@ function useModelList<T extends { models: unknown[] }>(enabled: boolean, load: (
   const [models, setModels] = useState<T>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  // The attempt that got a list: turning `enabled` off and on again (e.g.
+  // reopening the AI chip's popover) doesn't load it again; Try again does.
+  const loadedAt = useRef<number>(undefined);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || loadedAt.current === attempt) return;
     let alive = true;
     load()
       .then((m) => {
         if (!alive) return;
         setModels(m);
         setFailed(m.models.length === 0);
+        if (m.models.length > 0) loadedAt.current = attempt;
       })
       .catch((e) => {
         console.error(e);

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { antigravityOptions, claudeModelName, codexOptions, withSaved } from "../src/lib/aiModels.ts";
 import {
+  AI_FIELDS,
   aiOf,
   appSummary,
   type BotAi,
@@ -17,10 +18,11 @@ import {
   FOLLOW_APP,
   isOwn,
   markDefault,
+  mergeUntouchedAi,
   pickPatch,
   sameAi,
 } from "../src/lib/botAi.ts";
-import type { AntigravityModels, AppSettings, CodexModels } from "../src/lib/types.ts";
+import type { AgentConfig, AntigravityModels, AppSettings, CodexModels } from "../src/lib/types.ts";
 
 const APP: AppSettings = {
   provider: "claude",
@@ -272,5 +274,72 @@ describe("moved helpers keep their output", () => {
   test("antigravityOptions fallback names", () => {
     assert.equal(antigravityOptions(AGY)[0].name, "Gemini 4 Hydrogen (High)");
     assert.equal(antigravityOptions({ configured: null, models: [] })[0].name, "Antigravity default");
+  });
+});
+
+describe("mergeUntouchedAi (chat settings panel Save vs. AI chip picks)", () => {
+  const BASE: AgentConfig = {
+    description: "Old description",
+    instructions: "Summarize JIRA tickets",
+    schedule: null,
+    workspaceFolders: ["/tmp/a"],
+    webAccess: true,
+    provider: null,
+    model: null,
+    codexModel: null,
+    antigravityModel: null,
+    effort: null,
+    extendedTools: true,
+  };
+  const cfg = (patch: Partial<AgentConfig>): AgentConfig => ({ ...BASE, ...patch });
+
+  test("covers the five AI fields", () => {
+    assert.deepEqual([...AI_FIELDS].sort(), Object.keys(FOLLOW_APP).sort());
+  });
+
+  test("an AI field the panel didn't touch takes the latest saved value (a chip pick)", () => {
+    const draft = cfg({ description: "New description" });
+    const saved = cfg({ model: "claude-opus-5-5", effort: "high" });
+    assert.deepEqual(mergeUntouchedAi(draft, BASE, saved), cfg({ description: "New description", model: "claude-opus-5-5", effort: "high" }));
+  });
+
+  test("an AI field edited in the panel wins over the saved value", () => {
+    const draft = cfg({ model: "my-custom-model" });
+    const saved = cfg({ model: "claude-opus-5-5", provider: "codex" });
+    const merged = mergeUntouchedAi(draft, BASE, saved);
+    assert.equal(merged.model, "my-custom-model");
+    // Untouched in the panel: the chip's provider is kept.
+    assert.equal(merged.provider, "codex");
+  });
+
+  test("an AI field cleared in the panel stays cleared", () => {
+    const base = cfg({ model: "claude-haiku-5-5" });
+    const draft = cfg({ model: null });
+    const saved = cfg({ model: "claude-opus-5-5" });
+    assert.equal(mergeUntouchedAi(draft, base, saved).model, null);
+  });
+
+  test("non-AI fields always come from the draft", () => {
+    const draft = cfg({ description: "Mine", instructions: "Mine too", webAccess: false, workspaceFolders: [] });
+    const saved = cfg({ description: "Theirs", instructions: "Theirs too", webAccess: true, extendedTools: false });
+    const merged = mergeUntouchedAi(draft, BASE, saved);
+    assert.equal(merged.description, "Mine");
+    assert.equal(merged.instructions, "Mine too");
+    assert.equal(merged.webAccess, false);
+    assert.deepEqual(merged.workspaceFolders, []);
+    assert.equal(merged.extendedTools, true);
+  });
+
+  test("with nothing saved meanwhile it is the draft", () => {
+    const draft = cfg({ description: "New", effort: "low" });
+    assert.deepEqual(mergeUntouchedAi(draft, BASE, BASE), draft);
+  });
+
+  test("does not change its inputs", () => {
+    const draft = cfg({ description: "New" });
+    const saved = cfg({ model: "claude-opus-5-5" });
+    mergeUntouchedAi(draft, BASE, saved);
+    assert.equal(draft.model, null);
+    assert.equal(BASE.description, "Old description");
   });
 });

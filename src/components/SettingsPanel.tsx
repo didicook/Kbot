@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
+import { mergeUntouchedAi } from "../lib/botAi";
 import { useAppSettings } from "../lib/hooks";
 import {
   type AgentConfig,
@@ -25,8 +26,6 @@ import {
 import { CloseIcon } from "./Icons";
 
 const KINDS = ["Daily", "Interval", "On a date"] as const;
-
-const AI_FIELDS = ["provider", "model", "codexModel", "antigravityModel", "effort"] as const satisfies (keyof AgentConfig)[];
 
 const kindOf = (s: Schedule): (typeof KINDS)[number] =>
   s.everyMinutes !== null ? "Interval" : s.date !== null ? "On a date" : "Daily";
@@ -63,12 +62,14 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
 
   // The AI chip in the chat box saves AI fields on its own, maybe while this
   // draft has other edits: AI fields not changed here keep their latest saved value.
-  const toSave = (): AgentConfig => {
-    const merged = { ...draft };
-    for (const f of AI_FIELDS) {
-      if (draft[f] === base.current[f]) (merged as Record<string, unknown>)[f] = bot.config[f];
-    }
-    return merged;
+  const save = async () => {
+    const sent = draft;
+    const saved = await backend.updateBotConfig(bot.id, mergeUntouchedAi(sent, base.current, bot.config));
+    // The draft and its base become what was saved (as Rust returned it, e.g.
+    // trimmed), so the panel is clean again even when the saved config differs
+    // from the draft (a chip pick merged in). Edits typed during the save are kept.
+    base.current = saved.config;
+    setDraft((d) => (d === sent ? saved.config : d));
   };
 
   useEffect(() => {
@@ -246,7 +247,7 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
             (schedule?.everyMinutes != null && !validEvery(schedule.everyMinutes)) ||
             schedule?.date === ""
           }
-          onClick={() => void act(() => backend.updateBotConfig(bot.id, toSave()))}
+          onClick={() => void act(save)}
           className={primaryButton}
         >
           Save

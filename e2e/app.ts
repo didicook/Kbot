@@ -82,6 +82,9 @@ export async function contextMenu(browser: Browser, name: string, item: string) 
       break;
     } catch (e) {
       if (attempt === 3) throw e;
+      // A backstop: callers wait for the run to end first (`waitForRunEnd`),
+      // so a retry here is worth noticing.
+      console.warn(`contextMenu: "${item}" menu for ${name} closed before the click; retrying (attempt ${attempt + 1})`);
       await browser.pause(200);
     }
   }
@@ -106,6 +109,16 @@ export const button = (label: string) => `(//button[normalize-space()="${label}"
 export async function send(browser: Browser, botName: string, text: string) {
   await browser.$(`textarea[placeholder="Message ${botName}"]`).setValue(text);
   await browser.$('button[aria-label="Send"]').click();
+}
+
+/**
+ * Waits until the bot is done replying (Send is back, Stop gone). A reply's
+ * text shows before its run ends, and the chat scrolls to its end when the
+ * run ends, which closes an open sidebar context menu.
+ */
+export async function waitForRunEnd(browser: Browser, timeout = 10_000) {
+  await browser.$('button[aria-label="Stop"]').waitForExist({ reverse: true, timeout });
+  await browser.$('button[aria-label="Send"]').waitForExist({ timeout });
 }
 
 /** Waits for an element containing `text` anywhere in the window. */

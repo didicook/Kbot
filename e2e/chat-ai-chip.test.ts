@@ -99,6 +99,14 @@ test("the chat box switches the bot's model and effort and keeps the conversatio
     await chipReads(browser, "Claude · Sonnet 5.5 Medium");
     await waitForText(browser, "Same as Kbot Settings");
     await browser.$('//*[@role="dialog"]//button[normalize-space()="Use Kbot Settings"]').waitForExist({ reverse: true });
+    // The button went away; keyboard focus stays in the popover, on the checked AI agent.
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () => document.activeElement?.closest('[aria-label="AI agent"]') !== null && document.activeElement?.getAttribute("aria-checked") === "true",
+        ),
+      { timeout: 2_000, timeoutMsg: "focus left the popover after Use Kbot Settings" },
+    );
     // A click elsewhere closes it too.
     await browser.$(`textarea[placeholder="Message ${name}"]`).click();
     await popover().waitForExist({ reverse: true });
@@ -288,6 +296,55 @@ test("the chip shrinks to fit the chat box at narrow widths, with and without th
         }
       }
     }
+  } finally {
+    await session.close();
+  }
+});
+
+test("a chip pick made while the settings panel has unsaved edits survives the panel's Save, and the panel is clean after", async () => {
+  const name = "Panel Bot";
+  const session = await launch(dataDir);
+  try {
+    const { browser } = session;
+    await createBot(browser, name);
+    await waitForText(browser, `Hi, I'm ${name}!`);
+    await browser.$(button("Skip setup")).click();
+    await chipReads(browser, "Claude · Sonnet 5.5 Medium");
+
+    const aside = `//aside[@aria-label="${name} settings"]`;
+    const field = (label: string, tag: string) => browser.$(`${aside}//*[normalize-space()="${label}"]/following::${tag}[1]`);
+    const save = browser.$(`${aside}//button[normalize-space()="Save"]`);
+    await browser.$('header button[title="Settings"]').click();
+    await browser.$(aside).waitForDisplayed();
+
+    // An unsaved edit in the panel...
+    await field("Description", "textarea").setValue("Triage bug tickets");
+    assert.equal(await save.isEnabled(), true);
+
+    // ...then a pick in the chip, saved on its own.
+    await browser.$(chip).click();
+    await browser.$(radio("Claude model", "Opus 5.5")).click();
+    await chipReads(browser, "Claude · Opus 5.5 Medium");
+    await browser.keys("Escape");
+    await browser.$(`[role="dialog"][aria-label="AI for ${name}"]`).waitForExist({ reverse: true });
+    assert.equal(readConfig().model, "claude-opus-5-5");
+
+    // The panel's Save keeps both: its own edit and the chip's pick.
+    await save.click();
+    await browser.waitUntil(() => readConfig().description === "Triage bug tickets", {
+      timeout: 5_000,
+      timeoutMsg: "the panel's Description was never saved",
+    });
+    assert.equal(readConfig().model, "claude-opus-5-5", "the chip's pick was overwritten");
+    await chipReads(browser, "Claude · Opus 5.5 Medium");
+
+    // And the panel is clean again, showing what was saved.
+    await browser.waitUntil(async () => !(await save.isEnabled()), {
+      timeout: 5_000,
+      timeoutMsg: "Save still enabled after saving (panel stuck dirty)",
+    });
+    assert.equal(await field("Claude model", "input").getValue(), "claude-opus-5-5");
+    assert.equal(await field("Description", "textarea").getValue(), "Triage bug tickets");
   } finally {
     await session.close();
   }

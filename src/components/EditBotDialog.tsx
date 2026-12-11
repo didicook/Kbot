@@ -34,7 +34,6 @@ const infoOf = ({ description, instructions, workspaceFolders, webAccess, extend
 const draftOf = (config: AgentConfig): Draft => ({ ...infoOf(config), ...aiOf(config) });
 
 export type EditBotTab = "info" | "ai" | "tags";
-type Tab = EditBotTab;
 type RowMode = "menu" | "rename" | "delete";
 
 const cancelButton =
@@ -64,7 +63,7 @@ export function EditBotDialog({
   initialTab?: EditBotTab;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<Tab>(initialTab);
+  const [tab, setTab] = useState<EditBotTab>(initialTab);
   const app = useAppSettings();
   const [name, setName] = useState(bot.name);
   const [draft, setDraft] = useState<Draft>(() => draftOf(bot.config));
