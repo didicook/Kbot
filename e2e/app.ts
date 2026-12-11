@@ -65,6 +65,16 @@ export async function launch(dataDir: string, env: Record<string, string> = {}) 
 
 export type Browser = Awaited<ReturnType<typeof launch>>["browser"];
 
+/**
+ * Tells the app its window has focus, as when the user is looking at it.
+ * The e2e build never becomes the active app (E2E-001), so the page never gets
+ * OS focus: `useWindowFocused` stays false and nothing counts as "viewing".
+ * Tests about what the user sees as it comes in (unread) call this first.
+ */
+export async function focusWindow(browser: Browser) {
+  await browser.execute(() => window.dispatchEvent(new Event("focus")));
+}
+
 export const sidebarRow = (name: string) => `//nav//button[.//p[normalize-space()="${name}"]]`;
 
 /** Right-clicks the bot in the sidebar and picks `item` from its context menu. */
