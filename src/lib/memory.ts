@@ -3,7 +3,8 @@
 // Unicode code points (`[...text].length`), like Rust's `chars().count()` and
 // SQLite's `length()`; `.length` counts UTF-16 units and would disagree on emoji.
 
-import { MEMORY_LIMITS, type Memory, type MemoryItem } from "./types.ts";
+import { formatListTime } from "./format.ts";
+import { MEMORY_KINDS, MEMORY_LIMITS, memoryTokens, type Memory, type MemoryItem, type MemoryKind } from "./types.ts";
 
 export const ITEM_LENGTH = "A memory can be 1–300 characters.";
 export const PIN_LIMIT = "You can pin up to 20 memories.";
@@ -11,6 +12,106 @@ export const SUMMARY_LENGTH = "The summary can be up to 2,400 characters.";
 /** R2: the bot already remembers 60 facts. */
 export const tooMany = (botName: string) => `${botName} remembers 60 things at most. Remove or merge some first.`;
 export const unknownItem = (itemId: string) => `unknown memory ${itemId}`;
+
+// TASK-006: Memory tab, `/remember`, Clear History. Same texts as memory.rs.
+
+/** Undo has no step left. Same text as `memory::NOTHING_TO_UNDO`. */
+export const NOTHING_TO_UNDO = "Nothing to undo.";
+/** `/remember` while the bot's saved config has memory off. Same text as `memory::memory_off`. */
+export const memoryOff = (botName: string) => `${botName} has memory turned off. Turn it on in Edit › Memory.`;
+/** The chat note `/remember` posts. Same text as `memory::remembered`. */
+export const remembered = (text: string) => `Remembered: ${text}`;
+/** `/remember` with nothing after it. */
+export const REMEMBER_HINT = "Type what to remember after /remember";
+/** `/remember` while the bot is being set up (UI-only check). */
+export const FINISH_SETUP = "Finish or skip setup first.";
+/** The prefix of every `flush_memory` / compaction error. */
+export const UPDATE_FAILED_PREFIX = "Couldn't update memory: ";
+
+/**
+ * `/remember <text>` in the composer (plan B.5): `{ text }` when something
+ * follows `/remember` (line breaks included), `{ empty: true }` for a bare
+ * `/remember`, `null` when the text isn't this command.
+ */
+export function parseRemember(input: string): { text: string } | { empty: true } | null {
+  const m = /^\/remember(?:\s+([\s\S]*))?$/.exec(input);
+  if (!m) return null;
+  const text = (m[1] ?? "").trim();
+  return text ? { text } : { empty: true };
+}
+
+/**
+ * A "/" menu pick (Enter or click). A command that takes text (`/remember`)
+ * fills the composer with `/{name} ` and runs with no text, so its hint shows
+ * at once (TC-006-03); the other commands clear the composer and run.
+ */
+export function menuPick(name: string, takesText: boolean): { text: string; arg?: string } {
+  return takesText ? { text: `/${name} `, arg: "" } : { text: "" };
+}
+
+const grouped = new Intl.NumberFormat("en-US");
+
+/** Meter: "~1,240 of 2,000 tokens · 23 of 60 memories". */
+export function meterText(m: Pick<Memory, "blockChars" | "items">): string {
+  const tokens = grouped.format(memoryTokens(m.blockChars));
+  const max = grouped.format(memoryTokens(MEMORY_LIMITS.block));
+  return `~${tokens} of ${max} tokens · ${m.items.length} of ${MEMORY_LIMITS.items} memories`;
+}
+
+/** "Last updated just now / 5 min ago / 3 h ago / {formatListTime}", or "Not updated yet". */
+export function lastUpdatedText(updatedAt: number | null, now: number = Date.now()): string {
+  if (updatedAt == null) return "Not updated yet";
+  const ago = Math.max(0, now - updatedAt);
+  if (ago < 60_000) return "Last updated just now";
+  if (ago < 3_600_000) return `Last updated ${Math.floor(ago / 60_000)} min ago`;
+  if (ago < 86_400_000) return `Last updated ${Math.floor(ago / 3_600_000)} h ago`;
+  return `Last updated ${formatListTime(updatedAt, new Date(now))}`;
+}
+
+/** Group headings in the Memory tab. */
+export const KIND_LABELS: Record<MemoryKind, string> = {
+  profile: "Profile",
+  preference: "Preferences",
+  fact: "Facts",
+  decision: "Decisions",
+  task: "Tasks",
+};
+
+/** One option per kind for a select (singular). */
+export const KIND_NAMES: Record<MemoryKind, string> = {
+  profile: "Profile",
+  preference: "Preference",
+  fact: "Fact",
+  decision: "Decision",
+  task: "Task",
+};
+
+/** Facts grouped by kind in `MEMORY_KINDS` order; empty groups dropped; order inside kept. */
+export function groupByKind<T extends Pick<MemoryItem, "kind">>(items: readonly T[]): { kind: MemoryKind; items: T[] }[] {
+  return MEMORY_KINDS.map((kind) => ({ kind, items: items.filter((i) => i.kind === kind) })).filter((g) => g.items.length);
+}
+
+/**
+ * The facts to list while one is being edited. If a background change (an
+ * automatic update, another window) removed the edited fact, it stays at its
+ * old place, so the edit in progress isn't lost; saving it then shows the
+ * conflict banner (review r1 M1).
+ */
+export function keepEdited<T extends { id: string }>(items: readonly T[], edited?: { item: T; index: number }): T[] {
+  if (!edited || items.some((i) => i.id === edited.item.id)) return [...items];
+  const at = Math.min(Math.max(edited.index, 0), items.length);
+  return [...items.slice(0, at), edited.item, ...items.slice(at)];
+}
+
+/** Clear History's flush failed: "Couldn't save memory: {reason}". */
+export function saveMemoryError(err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err);
+  const reason = text.startsWith(UPDATE_FAILED_PREFIX) ? text.slice(UPDATE_FAILED_PREFIX.length) : text;
+  return `Couldn't save memory: ${reason}`;
+}
+
+/** Clear History with "Also forget": the chat was cleared, then forgetting failed. */
+export const forgetFailed = (reason: string) => `Chat cleared, but couldn't forget memory: ${reason}`;
 
 /** Length in code points. */
 export const chars = (text: string) => [...text].length;

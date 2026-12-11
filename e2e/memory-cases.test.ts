@@ -195,7 +195,7 @@ describe("memory cases (TASK-003 P1, desktop)", () => {
     const bot = await freshBot();
     await takeEvents();
     assert.equal(bot.config.memory, true);
-    assert.deepEqual(await memory(bot.id), { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], blockChars: 0, error: null });
+    assert.deepEqual(await memory(bot.id), { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], blockChars: 0, error: null, canUndo: false });
     assert.deepEqual(await takeEvents(), []);
   });
 

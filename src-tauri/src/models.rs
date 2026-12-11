@@ -985,6 +985,9 @@ pub enum RevisionReason {
     User,
     Clear,
     Rotate,
+    /// The state before an Undo (TASK-006). Never a target of the next
+    /// Undo, so pressing Undo twice goes two steps back.
+    Undo,
 }
 
 impl RevisionReason {
@@ -994,6 +997,7 @@ impl RevisionReason {
             Self::User => "user",
             Self::Clear => "clear",
             Self::Rotate => "rotate",
+            Self::Undo => "undo",
         }
     }
 
@@ -1002,6 +1006,7 @@ impl RevisionReason {
             "auto" => Self::Auto,
             "clear" => Self::Clear,
             "rotate" => Self::Rotate,
+            "undo" => Self::Undo,
             _ => Self::User,
         }
     }
@@ -1041,6 +1046,10 @@ pub struct Memory {
     /// `None` from `Store` and cleared by a restart.
     #[serde(default)]
     pub error: Option<String>,
+    /// Whether Undo has a step to go back to (TASK-006): a revision other
+    /// than an `undo` one is kept.
+    #[serde(default)]
+    pub can_undo: bool,
 }
 
 /// `update_memory_item`: only the fields given change.
@@ -1183,6 +1192,15 @@ mod tests {
     }
 
     #[test]
+    fn revision_reasons_round_trip() {
+        for r in [RevisionReason::Auto, RevisionReason::User, RevisionReason::Clear, RevisionReason::Rotate, RevisionReason::Undo] {
+            assert_eq!(RevisionReason::parse(r.label()), r);
+        }
+        assert_eq!(RevisionReason::Undo.label(), "undo");
+        assert_eq!(RevisionReason::parse("something else"), RevisionReason::User);
+    }
+
+    #[test]
     fn memory_types_serialize_camel_case() {
         let item = MemoryItem {
             id: "i".into(),
@@ -1194,16 +1212,20 @@ mod tests {
             created_at: 1,
             updated_at: 2,
         };
-        let memory = Memory { summary: "s".into(), version: 3, watermark_at: Some(5), updated_at: None, items: vec![item], block_chars: 9, error: None };
+        let memory = Memory { summary: "s".into(), version: 3, watermark_at: Some(5), updated_at: None, items: vec![item], block_chars: 9, error: None, can_undo: true };
         let json = serde_json::to_value(&memory).unwrap();
-        for key in ["summary", "version", "watermarkAt", "updatedAt", "items", "blockChars", "error"] {
+        for key in ["summary", "version", "watermarkAt", "updatedAt", "items", "blockChars", "error", "canUndo"] {
             assert!(json.get(key).is_some(), "{key}");
         }
         assert_eq!(json["items"][0]["kind"], "preference");
         assert_eq!(json["items"][0]["source"], "user");
         assert_eq!(json["items"][0]["createdAt"], 1);
         assert!(json["updatedAt"].is_null());
+        assert_eq!(json["canUndo"], true);
         assert_eq!(serde_json::from_value::<Memory>(json).unwrap(), memory);
+        // Older payloads without `canUndo` read as `false`.
+        let old: Memory = serde_json::from_str(r#"{"summary":"","version":0,"watermarkAt":null,"updatedAt":null,"items":[],"blockChars":0}"#).unwrap();
+        assert!(!old.can_undo);
         assert!(serde_json::from_str::<MemoryKind>(r#""secret""#).is_err());
 
         let ops: MemoryOps = serde_json::from_str(

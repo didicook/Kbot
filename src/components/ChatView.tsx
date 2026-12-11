@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
 import { useMessages, useTags } from "../lib/hooks";
+import { FINISH_SETUP, REMEMBER_HINT } from "../lib/memory";
 import type { Bot, Message, Team } from "../lib/types";
 import { AiChip } from "./AiChip";
 import { BotAvatar } from "./avatars/BotAvatar";
 import { Composer, type CommandName } from "./Composer";
 import { ClearHistoryDialog, DeleteBotDialog } from "./ConfirmDialog";
-import { EditBotDialog } from "./EditBotDialog";
+import { EditBotDialog, type EditBotTab } from "./EditBotDialog";
 import { secondaryButton } from "./fields";
 import { ComputerCard } from "./messages/ComputerCard";
 import { PermissionCard } from "./messages/PermissionCard";
@@ -42,8 +43,9 @@ export function ChatView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [dialog, setDialog] = useState<"clear-history" | "delete">();
-  // "More settings…" in the AI chip's popover: Edit on its AI Provider tab.
-  const [editAi, setEditAi] = useState(false);
+  // Edit on one tab: "More settings…" in the AI chip's popover opens AI
+  // Provider, `/memory` opens Memory.
+  const [editTab, setEditTab] = useState<EditBotTab>();
   const onboarding = bot.setupState === "pending";
   const inSetup = onboarding || bot.editing;
   // The run is paused on a question or approval card, not working.
@@ -64,7 +66,7 @@ export function ChatView({
     setSettingsOpen(false);
     setError(undefined);
     setDialog(undefined);
-    setEditAi(false);
+    setEditTab(undefined);
   }, [bot.id]);
 
   useLayoutEffect(() => {
@@ -83,8 +85,34 @@ export function ChatView({
     }
   };
 
-  // /setup is handled by the backend like any message; the rest ask first, as in the sidebar menu.
-  const runCommand = (name: CommandName) => (name === "setup" ? send("/setup") : setDialog(name));
+  /** `/remember <text>`: a fact the user wants kept (TASK-006). Errors go on the error line; the text is kept. */
+  const remember = async (text: string) => {
+    if (!text) {
+      setError(REMEMBER_HINT);
+      return false;
+    }
+    if (inSetup) {
+      setError(FINISH_SETUP);
+      return false;
+    }
+    try {
+      await backend.remember(bot.id, text);
+      return true;
+    } catch (e) {
+      setError(errorText(e));
+      return false;
+    }
+  };
+
+  // /setup is handled by the backend like any message; /remember and /memory
+  // act at once; the rest ask first, as in the sidebar menu.
+  const runCommand = (name: CommandName, arg?: string) => {
+    setError(undefined);
+    if (name === "setup") return send("/setup");
+    if (name === "remember") return remember(arg ?? "");
+    if (name === "memory") return setEditTab("memory");
+    setDialog(name);
+  };
 
   return (
     <div className="flex min-w-0 flex-1">
@@ -131,7 +159,12 @@ export function ChatView({
             </button>
           </div>
         )}
-        <div ref={scroller} className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 pt-5 pb-4">
+        <div
+          ref={scroller}
+          role="log"
+          aria-label="Messages"
+          className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-y-auto px-6 pt-5 pb-4"
+        >
           {messages.length === 0 && !running ? (
             <EmptyState bot={bot} />
           ) : (
@@ -170,17 +203,18 @@ export function ChatView({
           botName={bot.name}
           placeholder={status === "working" || status === "review" ? `Step in: message ${bot.name} directly` : undefined}
           running={running}
+          unlisted={inSetup ? ["remember"] : undefined}
           onSend={send}
           onStop={() => void backend.cancelRun(bot.id)}
           onCommand={runCommand}
           toolbar={({ focusInput }) => (
-            <AiChip bot={bot} running={running} focusInput={focusInput} onMoreSettings={() => setEditAi(true)} />
+            <AiChip bot={bot} running={running} focusInput={focusInput} onMoreSettings={() => setEditTab("ai")} />
           )}
         />
       </main>
       {dialog === "clear-history" && <ClearHistoryDialog bot={bot} onClose={() => setDialog(undefined)} />}
       {dialog === "delete" && <DeleteBotDialog bot={bot} onClose={() => setDialog(undefined)} />}
-      {editAi && <EditBotDialog bot={bot} initialTab="ai" onClose={() => setEditAi(false)} />}
+      {editTab && <EditBotDialog bot={bot} initialTab={editTab} onClose={() => setEditTab(undefined)} />}
       {settingsOpen && <SettingsPanel bot={bot} running={running} onClose={() => setSettingsOpen(false)} />}
     </div>
   );

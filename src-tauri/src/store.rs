@@ -211,7 +211,7 @@ fn check_version(conn: &Connection, bot_id: &str, expected: Option<i64>) -> Resu
 }
 
 /// Saves the memory as it is now (before a change) as an undo snapshot and
-/// keeps the newest `MAX_REVISIONS`.
+/// keeps the newest `MAX_REVISIONS` undo steps (`purge_revisions`).
 fn memory_snapshot(conn: &Connection, bot_id: &str, reason: RevisionReason, now: i64) -> Result<(), String> {
     let (summary, version, ..) = memory_row(conn, bot_id)?;
     let items = serde_json::to_string(&memory_items(conn, bot_id)?).map_err(err)?;
@@ -221,10 +221,26 @@ fn memory_snapshot(conn: &Connection, bot_id: &str, reason: RevisionReason, now:
         params![bot_id, version, summary, items, reason.label(), now],
     )
     .map_err(err)?;
+    purge_revisions(conn, bot_id)
+}
+
+/// Keeps the newest `MAX_REVISIONS` undo steps (revisions whose reason isn't
+/// `undo`) and the `undo` rows written since the oldest of them (at most
+/// `MAX_REVISIONS` too). `undo` rows don't take a step's place, so mixing
+/// Undo and new edits still leaves 10 steps to go back (review r1 m1).
+fn purge_revisions(conn: &Connection, bot_id: &str) -> Result<(), String> {
+    let max = memory::MAX_REVISIONS as i64;
     conn.execute(
-        "DELETE FROM bot_memory_revisions WHERE bot_id = ?1 AND id NOT IN
-            (SELECT id FROM bot_memory_revisions WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2)",
-        params![bot_id, memory::MAX_REVISIONS as i64],
+        "DELETE FROM bot_memory_revisions WHERE bot_id = ?1 AND reason <> 'undo' AND id NOT IN
+            (SELECT id FROM bot_memory_revisions WHERE bot_id = ?1 AND reason <> 'undo' ORDER BY id DESC LIMIT ?2)",
+        params![bot_id, max],
+    )
+    .map_err(err)?;
+    conn.execute(
+        "DELETE FROM bot_memory_revisions WHERE bot_id = ?1 AND reason = 'undo' AND (
+            id < (SELECT MIN(id) FROM bot_memory_revisions WHERE bot_id = ?1 AND reason <> 'undo')
+            OR id NOT IN (SELECT id FROM bot_memory_revisions WHERE bot_id = ?1 AND reason = 'undo' ORDER BY id DESC LIMIT ?2))",
+        params![bot_id, max],
     )
     .map_err(err)?;
     Ok(())
@@ -256,6 +272,43 @@ fn bump_memory(conn: &Connection, bot_id: &str, expected: Option<i64>, now: i64)
         return Err(memory::MEMORY_CHANGED.into());
     }
     conn.query_row("SELECT version FROM bot_memory WHERE bot_id = ?1", [bot_id], |r| r.get(0)).map_err(err)
+}
+
+/// The revision Undo goes back to: the newest one that isn't itself the
+/// state before an Undo (TASK-006). `(id, summary, items JSON)`.
+fn undo_target(conn: &Connection, bot_id: &str) -> Result<Option<(i64, String, String)>, String> {
+    conn.query_row(
+        "SELECT id, summary, items FROM bot_memory_revisions WHERE bot_id = ?1 AND reason != 'undo'
+         ORDER BY id DESC LIMIT 1",
+        [bot_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Puts a snapshot's summary and facts back exactly (facts not in it are
+/// archived; its facts come back with their kind, source, pin and
+/// importance). No snapshot, bump or purge: the caller does those.
+fn restore_snapshot(conn: &Connection, bot_id: &str, summary: &str, items: &[MemoryItem], now: i64) -> Result<(), String> {
+    conn.execute("UPDATE bot_memory SET summary = ?2 WHERE bot_id = ?1", params![bot_id, summary]).map_err(err)?;
+    for active in memory_items(conn, bot_id)? {
+        if !items.iter().any(|i| i.id == active.id) {
+            archive_item(conn, &active.id, now)?;
+        }
+    }
+    for i in items {
+        conn.execute(
+            "INSERT INTO bot_memory_items (id, bot_id, kind, text, source, pinned, importance, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+             ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, text = excluded.text, source = excluded.source,
+                pinned = excluded.pinned, importance = excluded.importance, archived = 0,
+                created_at = excluded.created_at, updated_at = excluded.updated_at",
+            params![i.id, bot_id, i.kind.label(), i.text, i.source.label(), i.pinned, i.importance, i.created_at, i.updated_at],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
 }
 
 fn archive_item(conn: &Connection, item_id: &str, now: i64) -> Result<(), String> {
@@ -863,7 +916,17 @@ impl Store {
     pub fn memory(&self, bot_id: &str) -> Result<Memory, String> {
         self.memory_bot(bot_id)?;
         let (summary, version, watermark_at, updated_at) = memory_row(&self.conn, bot_id)?;
-        let mut memory = Memory { summary, version, watermark_at, updated_at, items: memory_items(&self.conn, bot_id)?, block_chars: 0, error: None };
+        let can_undo = undo_target(&self.conn, bot_id)?.is_some();
+        let mut memory = Memory {
+            summary,
+            version,
+            watermark_at,
+            updated_at,
+            items: memory_items(&self.conn, bot_id)?,
+            block_chars: 0,
+            error: None,
+            can_undo,
+        };
         memory.block_chars = memory::block(&memory).chars().count();
         Ok(memory)
     }
@@ -1209,25 +1272,34 @@ impl Store {
         let tx = self.conn.transaction().map_err(err)?;
         ensure_memory_row(&tx, bot_id, now)?;
         memory_snapshot(&tx, bot_id, RevisionReason::User, now)?;
-        tx.execute("UPDATE bot_memory SET summary = ?2 WHERE bot_id = ?1", params![bot_id, summary]).map_err(err)?;
-        for active in memory_items(&tx, bot_id)? {
-            if !items.iter().any(|i| i.id == active.id) {
-                archive_item(&tx, &active.id, now)?;
-            }
-        }
-        for i in &items {
-            tx.execute(
-                "INSERT INTO bot_memory_items (id, bot_id, kind, text, source, pinned, importance, archived, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
-                 ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, text = excluded.text, source = excluded.source,
-                    pinned = excluded.pinned, importance = excluded.importance, archived = 0,
-                    created_at = excluded.created_at, updated_at = excluded.updated_at",
-                params![i.id, bot_id, i.kind.label(), i.text, i.source.label(), i.pinned, i.importance, i.created_at, i.updated_at],
-            )
-            .map_err(err)?;
-        }
+        restore_snapshot(&tx, bot_id, &summary, &items, now)?;
         purge_archived(&tx, bot_id)?;
         bump_memory(&tx, bot_id, None, now)?;
+        tx.commit().map_err(err)?;
+        self.memory(bot_id)
+    }
+
+    /// Undo (TASK-006, plan B.3.1): puts memory back to how it was before
+    /// the latest change that isn't itself an Undo, whatever made it (user,
+    /// summarizer, `/remember`). Each call goes one step further back. The
+    /// state before it is saved as an `undo` revision (so a live session can
+    /// be told, TASK-004) and the revision it went back to is deleted. The
+    /// watermark doesn't move. Errors: `unknown bot`, `MEMORY_CHANGED` (stale
+    /// `expected_version`), `NOTHING_TO_UNDO`.
+    pub fn undo_memory(&mut self, bot_id: &str, expected_version: Option<i64>) -> Result<Memory, String> {
+        self.memory_bot(bot_id)?;
+        check_version(&self.conn, bot_id, expected_version)?;
+        let (target, summary, items) = undo_target(&self.conn, bot_id)?.ok_or_else(|| memory::NOTHING_TO_UNDO.to_string())?;
+        let items: Vec<MemoryItem> = serde_json::from_str(&items).map_err(err)?;
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(err)?;
+        ensure_memory_row(&tx, bot_id, now)?;
+        // Delete first, so the cap never drops an older step to make room.
+        tx.execute("DELETE FROM bot_memory_revisions WHERE id = ?1", [target]).map_err(err)?;
+        memory_snapshot(&tx, bot_id, RevisionReason::Undo, now)?;
+        restore_snapshot(&tx, bot_id, &summary, &items, now)?;
+        purge_archived(&tx, bot_id)?;
+        bump_memory(&tx, bot_id, expected_version, now)?;
         tx.commit().map_err(err)?;
         self.memory(bot_id)
     }
@@ -1306,7 +1378,7 @@ impl Store {
             return Ok(memory::update_block(memory::UpdateBase::Lost, memory));
         }
         let by_user = revs.iter().any(|(_, reason, ..)| {
-            matches!(RevisionReason::parse(reason), RevisionReason::User | RevisionReason::Clear)
+            matches!(RevisionReason::parse(reason), RevisionReason::User | RevisionReason::Clear | RevisionReason::Undo)
         });
         if !by_user {
             return Ok(None);
@@ -1886,6 +1958,8 @@ mod tests {
             assert_eq!(store.apply_memory_ops(id, 0, &MemoryOps::default(), RevisionReason::Auto).unwrap_err(), want);
             assert_eq!(store.memory_revisions(id).unwrap_err(), want);
             assert_eq!(store.restore_memory_revision(id, 1).unwrap_err(), want);
+            assert_eq!(store.undo_memory(id, None).unwrap_err(), want);
+            assert_eq!(memory::remember_with(&mut store, id, "x").unwrap_err(), want);
             assert_eq!(store.pending_messages(id).unwrap_err(), want);
         }
     }
@@ -3090,5 +3164,200 @@ mod tests {
         // A system note after M50 doesn't make it non-empty.
         store.push_message("a", Message { created_at: 9000, ..Message::new(MessageBody::System { text: "late note".into() }) }).unwrap();
         assert!(store.pending_messages("a").unwrap().is_empty());
+    }
+
+    // TASK-006: Undo (plan B.3.1).
+
+    /// Fact texts, sorted: facts written in the same millisecond have no fixed order.
+    fn texts_of(m: &Memory) -> Vec<&str> {
+        let mut texts: Vec<&str> = m.items.iter().map(|i| i.text.as_str()).collect();
+        texts.sort();
+        texts
+    }
+
+    fn reasons(store: &Store, bot_id: &str) -> Vec<RevisionReason> {
+        store.memory_revisions(bot_id).unwrap().into_iter().map(|r| r.reason).collect()
+    }
+
+    #[test]
+    fn undo_walks_back_one_step_per_call() {
+        let mut store = memory_store();
+        assert!(!store.memory("a").unwrap().can_undo, "nothing written yet");
+        assert_eq!(store.undo_memory("a", None).unwrap_err(), memory::NOTHING_TO_UNDO);
+        add(&mut store, "A");
+        add(&mut store, "B");
+        let s2 = store.memory("a").unwrap();
+        assert_eq!((s2.version, s2.can_undo, texts_of(&s2)), (2, true, vec!["A", "B"]));
+        let s3 = store.undo_memory("a", Some(2)).unwrap();
+        assert_eq!((s3.version, s3.can_undo, texts_of(&s3)), (3, true, vec!["A"]), "B removed");
+        assert_eq!(reasons(&store, "a"), [RevisionReason::Undo, RevisionReason::User], "u1 added, r2 deleted");
+        let s4 = store.undo_memory("a", Some(3)).unwrap();
+        assert_eq!((s4.version, s4.can_undo, texts_of(&s4)), (4, false, vec![]), "A removed: back to s0");
+        assert_eq!(s4.summary, "");
+        assert_eq!(store.undo_memory("a", Some(4)).unwrap_err(), memory::NOTHING_TO_UNDO);
+        assert_eq!(store.undo_memory("a", None).unwrap_err(), memory::NOTHING_TO_UNDO);
+        assert_eq!(reasons(&store, "a"), [RevisionReason::Undo, RevisionReason::Undo], "only undo rows left");
+        assert_eq!(store.memory("a").unwrap().version, 4, "a refused undo changes nothing");
+        // The other bot is untouched.
+        assert!(!store.memory("b").unwrap().can_undo);
+    }
+
+    #[test]
+    fn undo_reaches_all_ten_kept_steps() {
+        let mut store = memory_store();
+        for k in 0..12 {
+            add(&mut store, &format!("F{k}"));
+        }
+        assert_eq!(store.memory_revisions("a").unwrap().len(), memory::MAX_REVISIONS);
+        let mut steps = 0;
+        while store.undo_memory("a", None).is_ok() {
+            steps += 1;
+        }
+        assert_eq!(steps, memory::MAX_REVISIONS, "every kept step");
+        assert_eq!(texts_of(&store.memory("a").unwrap()), vec!["F0", "F1"], "back to before the oldest kept step");
+        assert!(store.memory_revisions("a").unwrap().len() <= memory::MAX_REVISIONS);
+    }
+
+    #[test]
+    fn undo_rows_dont_use_up_the_ten_steps() {
+        // Review r1 m1: 10 edits, Undo ×3, 3 new edits → still 10 steps back.
+        let mut store = memory_store();
+        for k in 0..10 {
+            add(&mut store, &format!("F{k}"));
+        }
+        for _ in 0..3 {
+            store.undo_memory("a", None).unwrap();
+        }
+        assert_eq!(texts_of(&store.memory("a").unwrap()).len(), 7);
+        for k in 0..3 {
+            add(&mut store, &format!("N{k}"));
+        }
+        let reasons: Vec<String> = store.memory_revisions("a").unwrap().iter().map(|r| r.reason.label().to_string()).collect();
+        assert_eq!(reasons.iter().filter(|r| *r != "undo").count(), memory::MAX_REVISIONS, "{reasons:?}");
+        assert_eq!(reasons.iter().filter(|r| *r == "undo").count(), 3, "the undo rows since the oldest kept step stay");
+        let mut steps = 0;
+        while store.undo_memory("a", None).is_ok() {
+            steps += 1;
+        }
+        assert_eq!(steps, memory::MAX_REVISIONS, "every kept step");
+        // N2, N1, N0, then F6 … F0: back to before the first add.
+        assert!(texts_of(&store.memory("a").unwrap()).is_empty());
+        assert!(store.memory_revisions("a").unwrap().iter().all(|r| r.reason == RevisionReason::Undo));
+        assert!(store.memory_revisions("a").unwrap().len() <= memory::MAX_REVISIONS, "undo rows are capped too");
+    }
+
+    #[test]
+    fn undo_restores_an_auto_compaction_and_keeps_the_watermark() {
+        let mut store = memory_store();
+        let u = add(&mut store, "Typed");
+        let x = add_auto(&mut store, "Auto X", 3);
+        let before = store.memory("a").unwrap();
+        let ops = MemoryOps {
+            summary: Some("New summary".into()),
+            add: vec![NewFact { kind: MemoryKind::Task, text: "Auto Y".into(), importance: 1, source_message_id: None }],
+            remove: vec![x.id.clone()],
+            watermark_at: Some(500),
+            ..MemoryOps::default()
+        };
+        let after = store.apply_memory_ops("a", before.version, &ops, RevisionReason::Auto).unwrap();
+        assert_eq!((after.summary.as_str(), after.watermark_at), ("New summary", Some(500)));
+        assert_eq!(texts_of(&after), vec!["Auto Y", "Typed"]);
+        let undone = store.undo_memory("a", Some(after.version)).unwrap();
+        assert_eq!(undone.summary, before.summary);
+        assert_eq!(undone.items, before.items, "X back as it was, Y gone");
+        assert_eq!(undone.watermark_at, Some(500), "the watermark doesn't move back");
+        assert_eq!(undone.version, after.version + 1);
+        let y_archived: bool = store
+            .conn
+            .query_row("SELECT archived FROM bot_memory_items WHERE bot_id = 'a' AND text = 'Auto Y'", [], |r| r.get(0))
+            .unwrap();
+        assert!(y_archived);
+        assert!(undone.items.iter().any(|i| i.id == u.id && i.source == MemorySource::User));
+    }
+
+    #[test]
+    fn undo_checks_the_version() {
+        let mut store = memory_store();
+        add(&mut store, "A");
+        let m = store.memory("a").unwrap();
+        let revs = store.memory_revisions("a").unwrap();
+        assert_eq!(store.undo_memory("a", Some(m.version - 1)).unwrap_err(), memory::MEMORY_CHANGED);
+        assert_eq!(store.memory("a").unwrap(), m, "nothing changed");
+        assert_eq!(store.memory_revisions("a").unwrap(), revs);
+        assert_eq!(texts_of(&store.undo_memory("a", Some(m.version)).unwrap()), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn undo_after_forget_has_nothing_to_undo() {
+        let mut store = memory_store();
+        add(&mut store, "A");
+        store.set_memory_summary("a", "Sum", None).unwrap();
+        store.forget_memory("a").unwrap();
+        assert!(!store.memory("a").unwrap().can_undo);
+        assert_eq!(store.undo_memory("a", None).unwrap_err(), memory::NOTHING_TO_UNDO);
+        add(&mut store, "B");
+        assert!(store.memory("a").unwrap().can_undo, "a later edit makes Undo available again");
+        let m = store.undo_memory("a", None).unwrap();
+        assert_eq!((m.summary.as_str(), m.items.len(), m.can_undo), ("", 0, false), "only back to the empty memory");
+        assert_eq!(store.undo_memory("a", None).unwrap_err(), memory::NOTHING_TO_UNDO);
+    }
+
+    #[test]
+    fn undo_keeps_user_and_pinned_flags() {
+        let mut store = memory_store();
+        let p = store.add_memory_item("a", MemoryKind::Preference, "Short answers", true).unwrap();
+        let x = add_auto(&mut store, "Auto fact", 3);
+        store.update_memory_item("a", &p.id, &patch(Some("Long answers"), Some(MemoryKind::Decision), Some(false)), None).unwrap();
+        store.update_memory_item("a", &x.id, &patch(Some("Edited fact"), None, None), None).unwrap();
+        let edited = store.memory("a").unwrap();
+        assert!(edited.items.iter().all(|i| i.source == MemorySource::User), "edited text makes both `you`");
+        store.undo_memory("a", None).unwrap();
+        let m = store.undo_memory("a", None).unwrap();
+        let back = |id: &str| m.items.iter().find(|i| i.id == id).unwrap().clone();
+        let (p2, x2) = (back(&p.id), back(&x.id));
+        assert_eq!((p2.text.as_str(), p2.kind, p2.pinned, p2.source, p2.importance), ("Short answers", MemoryKind::Preference, true, MemorySource::User, 2));
+        assert_eq!((x2.text.as_str(), x2.kind, x2.pinned, x2.source, x2.importance), ("Auto fact", MemoryKind::Fact, false, MemorySource::Auto, 3));
+    }
+
+    #[test]
+    fn memory_for_turn_sends_an_undo_as_a_user_change() {
+        let mut store = memory_store();
+        add(&mut store, "F1");
+        see(&store, Provider::Codex); // Codex saw v1 (F1 only).
+        add(&mut store, "F2");
+        see(&store, Provider::Claude); // Claude saw v2 (F1, F2).
+        store.undo_memory("a", None).unwrap();
+        assert_eq!(
+            update(&store, Provider::Claude),
+            Some(format!("<memory_update>\n{}\nRemoved:\n- (fact) F2\n</memory_update>", memory::UPDATE_CHANGED)),
+            "Form 1 with the restored change"
+        );
+        // Codex saw the version whose revision Undo deleted: it gets all of memory.
+        let codex = update(&store, Provider::Codex).unwrap();
+        assert!(codex.starts_with(&format!("<memory_update>\n{}", memory::UPDATE_ALL)), "{codex}");
+        assert!(codex.contains("- (fact) F1"));
+        // An undo even with only auto revisions before it is still a user change.
+        let mut store = memory_store();
+        add_auto(&mut store, "Auto 1", 2);
+        add_auto(&mut store, "Auto 2", 2);
+        see(&store, Provider::Claude);
+        store.undo_memory("a", None).unwrap();
+        assert_eq!(
+            update(&store, Provider::Claude),
+            Some(format!("<memory_update>\n{}\nRemoved:\n- (fact) Auto 2\n</memory_update>", memory::UPDATE_CHANGED))
+        );
+    }
+
+    #[test]
+    fn remembered_note_is_never_pending() {
+        let mut store = memory_store();
+        store.push_message("a", Message { created_at: 10, ..Message::new(MessageBody::User { text: "hi".into() }) }).unwrap();
+        let item = memory::remember_with(&mut store, "a", "My manager is Lan").unwrap();
+        store
+            .push_message("a", Message { created_at: 11, ..Message::new(MessageBody::System { text: memory::remembered(&item.text) }) })
+            .unwrap();
+        let pending = store.pending_messages("a").unwrap();
+        assert_eq!(pending.len(), 1, "only the user message");
+        assert!(matches!(pending[0].body, MessageBody::User { .. }));
     }
 }

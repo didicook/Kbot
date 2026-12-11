@@ -8,14 +8,35 @@
 // effort change (the chat box's AI chip, Edit > AI Provider); other saves work.
 // `?models=fail` makes the first Codex and the first Antigravity model list
 // load fail ("Couldn't load models"); "Try again" then loads it.
-// Memory (TASK-003) lives in `memories`; there's no UI for it yet — use
-// `backend.botMemory` / `addMemoryItem` / … / `onMemory` from DevTools
-// (`const { backend } = await import('/src/lib/api.ts')`). No undo snapshots.
-// The mock never compacts chats into memory (TASK-005): `flushMemory`
-// resolves without changing anything and `botMemory().error` is always null.
+// Memory (TASK-003) lives in `memories`, with undo snapshots (cap 10, cleared
+// by Forget everything) like `store.rs`. The UI is Edit › Memory, `/remember`
+// and `/memory` (TASK-006). A background change can be simulated from DevTools
+// (`const { backend } = await import('/src/lib/api.ts')`, then e.g.
+// `backend.setMemorySummary(id, "…")`), which emits `kbot://memory`.
+// `?seed=memory` starts with one ready bot "Memo" holding a summary and 5
+// facts (without it the mock starts empty). The mock never compacts chats
+// into memory (TASK-005): `flushMemory` resolves without changing anything,
+// except `?flush=fail` (rejects "Couldn't update memory: Fake summarizer
+// failed"; after 3 in a row `botMemory().error` is set until a success),
+// `?flush=timeout` (rejects with the 60-second reason at once) and
+// `?flush=slow` (resolves after 3 s). `?forget=fail` makes `forgetMemory`
+// reject "Fake forget failed" (Clear History's "Chat cleared, but couldn't
+// forget memory" path).
 
 import type { Backend } from "./api";
-import { blockChars, cleanFact, cleanSummary, PIN_LIMIT, sortItems, tooMany, unknownItem } from "./memory";
+import {
+  blockChars,
+  cleanFact,
+  cleanSummary,
+  memoryOff,
+  NOTHING_TO_UNDO,
+  PIN_LIMIT,
+  remembered,
+  sortItems,
+  tooMany,
+  unknownItem,
+  UPDATE_FAILED_PREFIX,
+} from "./memory";
 import {
   type AgentConfig,
   type AgentFile,
@@ -24,6 +45,7 @@ import {
   type AppSettings,
   type Bot,
   type BotImage,
+  BOT_IMAGES,
   type ClaudeStatus,
   type CodexModels,
   type CodexStatus,
@@ -171,26 +193,50 @@ const bot = (botId: string) => {
 const emitBots = () => botListeners.forEach((cb) => cb(structuredClone(bots)));
 
 // Memory (TASK-003), like the memory section of `store.rs`.
+/** An undo snapshot: the memory as it was before a change (`bot_memory_revisions`). */
+interface MockRevision {
+  id: number;
+  version: number;
+  summary: string;
+  items: MemoryItem[];
+  /** `undo` = the state before an Undo; never a target of the next Undo. */
+  reason: "user" | "undo";
+}
 interface MockMemory {
   summary: string;
   version: number;
   watermarkAt: number | null;
   updatedAt: number | null;
   items: (MemoryItem & { archived: boolean })[];
+  revisions: MockRevision[];
 }
 const memories = new Map<string, MockMemory>();
 const memoryListeners = new Set<(e: MemoryEvent) => void>();
+let revisionSeq = 0;
+/** `?flush=fail|timeout|slow` (plan A.8). */
+const flushMode = query.get("flush");
+/** Failed flushes in a row, per bot (`Compactions` failure count). */
+const flushFailures = new Map<string, number>();
+const FLUSH_ERROR_AFTER = 3;
 
 function memoryOf(botId: string): MockMemory {
   bot(botId);
   let m = memories.get(botId);
-  if (!m) memories.set(botId, (m = { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [] }));
+  if (!m) memories.set(botId, (m = { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], revisions: [] }));
   return m;
 }
 
+const activeItems = (m: MockMemory): MemoryItem[] =>
+  sortItems(m.items.filter((i) => !i.archived).map(({ archived: _, ...i }) => i));
+
+/** The revision Undo goes back to: the newest one that isn't an `undo` one. */
+const undoTarget = (m: MockMemory) => [...m.revisions].reverse().find((r) => r.reason !== "undo");
+
 function memoryView(botId: string): Memory {
-  const { summary, version, watermarkAt, updatedAt, items } = memoryOf(botId);
-  const active = sortItems(items.filter((i) => !i.archived).map(({ archived: _, ...i }) => i));
+  const m = memoryOf(botId);
+  const { summary, version, watermarkAt, updatedAt } = m;
+  const active = activeItems(m);
+  const failures = flushFailures.get(botId) ?? 0;
   return structuredClone({
     summary,
     version,
@@ -198,9 +244,22 @@ function memoryView(botId: string): Memory {
     updatedAt,
     items: active,
     blockChars: blockChars({ summary, items: active }),
-    error: null,
+    error: failures >= FLUSH_ERROR_AFTER ? `${UPDATE_FAILED_PREFIX}Fake summarizer failed` : null,
+    canUndo: !!undoTarget(m),
   });
 }
+
+/** `memory_snapshot`: saves the memory as it is now (before a change); keeps the newest 10. */
+function snapshotMemory(m: MockMemory, reason: MockRevision["reason"] = "user") {
+  m.revisions.push({ id: ++revisionSeq, version: m.version, summary: m.summary, items: structuredClone(activeItems(m)), reason });
+  // Like `store::purge_revisions`: the newest 10 steps (reason not "undo"),
+  // plus the "undo" rows since the oldest of them, at most 10.
+  const steps = m.revisions.filter((r) => r.reason !== "undo").slice(-MEMORY_REVISIONS);
+  const oldest = steps[0]?.id ?? -Infinity;
+  const undos = m.revisions.filter((r) => r.reason === "undo" && r.id > oldest).slice(-MEMORY_REVISIONS);
+  m.revisions = m.revisions.filter((r) => steps.includes(r) || undos.includes(r));
+}
+const MEMORY_REVISIONS = 10;
 
 function activeItem(botId: string, itemId: string) {
   const item = memoryOf(botId).items.find((i) => i.id === itemId && !i.archived);
@@ -1759,6 +1818,7 @@ export const mockBackend: Backend = {
       createdAt: now,
       updatedAt: now,
     };
+    snapshotMemory(m);
     m.items.push({ ...item, archived: false });
     memoryChanged(botId);
     return structuredClone(item);
@@ -1776,6 +1836,7 @@ export const mockBackend: Backend = {
     if (pinned && !item.pinned && m.items.filter((i) => !i.archived && i.pinned).length >= MEMORY_LIMITS.pinned) {
       throw new Error(PIN_LIMIT);
     }
+    snapshotMemory(m);
     if (text !== item.text) item.source = "user";
     Object.assign(item, { text, kind, pinned, updatedAt: Date.now() });
     memoryChanged(botId);
@@ -1786,6 +1847,7 @@ export const mockBackend: Backend = {
     const item = activeItem(botId, itemId);
     // Archived ones move to the end, so the oldest archived are purged first.
     const m = memoryOf(botId);
+    snapshotMemory(m);
     m.items.splice(m.items.indexOf(item), 1);
     m.items.push(Object.assign(item, { archived: true, updatedAt: Date.now() }));
     purgeArchived(m);
@@ -1796,6 +1858,7 @@ export const mockBackend: Backend = {
     checkVersion(m, expectedVersion);
     const clean = cleanSummary(summary);
     if (clean !== m.summary) {
+      snapshotMemory(m);
       m.summary = clean;
       memoryChanged(botId);
     }
@@ -1803,14 +1866,56 @@ export const mockBackend: Backend = {
   },
   forgetMemory: async (botId) => {
     const m = memoryOf(botId);
+    if (query.get("forget") === "fail") throw new Error("Fake forget failed");
     m.summary = "";
     m.items = [];
+    m.revisions = []; // Forget is for good: nothing to undo.
     const said = (conversations.get(botId) ?? []).filter((msg) => msg.type === "user" || msg.type === "agent");
     if (said.length) m.watermarkAt = Math.max(...said.map((msg) => msg.createdAt));
     memoryChanged(botId);
   },
   flushMemory: async (botId) => {
     memoryOf(botId); // `unknown bot` like the other memory calls
+    const fail = (reason: string) => {
+      const failures = (flushFailures.get(botId) ?? 0) + 1;
+      flushFailures.set(botId, failures);
+      // Like `kbot://memory` when automatic updates stop: the tab shows the error line.
+      if (failures === FLUSH_ERROR_AFTER) memoryListeners.forEach((cb) => cb({ botId }));
+      throw new Error(`${UPDATE_FAILED_PREFIX}${reason}`);
+    };
+    if (flushMode === "fail") fail("Fake summarizer failed");
+    if (flushMode === "timeout") fail("it took longer than 60 seconds.");
+    if (flushMode === "slow") await new Promise((r) => setTimeout(r, 3000));
+    if (flushFailures.delete(botId)) memoryListeners.forEach((cb) => cb({ botId }));
+  },
+  undoMemory: async (botId, expectedVersion) => {
+    const m = memoryOf(botId);
+    checkVersion(m, expectedVersion);
+    const target = undoTarget(m);
+    if (!target) throw new Error(NOTHING_TO_UNDO);
+    m.revisions.splice(m.revisions.indexOf(target), 1);
+    snapshotMemory(m, "undo");
+    const now = Date.now();
+    m.summary = target.summary;
+    for (const item of m.items) {
+      if (!item.archived && !target.items.some((i) => i.id === item.id)) Object.assign(item, { archived: true, updatedAt: now });
+    }
+    for (const saved of target.items) {
+      const at = m.items.findIndex((i) => i.id === saved.id);
+      const back = { ...structuredClone(saved), archived: false };
+      if (at >= 0) m.items[at] = back;
+      else m.items.push(back);
+    }
+    purgeArchived(m);
+    memoryChanged(botId);
+    return memoryView(botId);
+  },
+  remember: async (botId, text) => {
+    const b = bot(botId);
+    if (!b.config.memory) throw new Error(memoryOff(b.name));
+    const item = await mockBackend.addMemoryItem(botId, "fact", text);
+    push(botId, { type: "system", text: remembered(item.text) });
+    return item;
   },
   onMemory: (cb) => {
     memoryListeners.add(cb);
@@ -1818,3 +1923,60 @@ export const mockBackend: Backend = {
   },
   onOpenSettings: () => () => {},
 };
+
+/**
+ * `?seed=memory` (TASK-006, plan A.8): one ready chat bot "Memo" with memory
+ * on, two messages and a summary plus 5 facts (version 5, updated 5 min ago,
+ * nothing to undo).
+ */
+function seedMemory() {
+  const now = Date.now();
+  const at = now - 5 * 60_000;
+  const memo: Bot = {
+    id: crypto.randomUUID(),
+    name: "Memo",
+    avatar: { kind: "image", image: BOT_IMAGES[0] },
+    pinned: false,
+    updatedAt: at,
+    preview: "",
+    setupState: "done",
+    config: { ...newBotConfig(), description: "Helps with the Q1 delivery plan." },
+    lastRunAt: null,
+    editing: false,
+    unread: false,
+    tags: [],
+    teamId: null,
+    teamRole: "",
+  };
+  addBot(memo);
+  push(memo.id, { type: "user", text: "What should I work on today?" });
+  push(memo.id, { type: "agent", text: "Start with the Q1 budget figures: they're due Friday." });
+  const fact = (kind: MemoryKind, text: string, source: "user" | "auto", pinned: boolean, importance: 1 | 2 | 3, k: number) => ({
+    id: crypto.randomUUID(),
+    kind,
+    text,
+    source,
+    pinned,
+    importance,
+    createdAt: at - k * 1000,
+    updatedAt: at - k * 1000,
+    archived: false,
+  });
+  memories.set(memo.id, {
+    summary: "User is preparing the Q1 delivery plan for project X. Last session: agreed on 3 milestones, waiting on budget figures.",
+    version: 5,
+    watermarkAt: at,
+    updatedAt: at,
+    items: [
+      fact("preference", "Answer in Vietnamese, keep it short.", "user", true, 2, 1),
+      fact("profile", "Works on project X with a team of 5.", "user", false, 2, 2),
+      fact("fact", "Team lead is An.", "auto", false, 2, 3),
+      fact("decision", "Use Postgres for the reporting DB.", "auto", false, 2, 4),
+      fact("task", "Send the Q1 budget figures by Friday.", "auto", false, 3, 5),
+    ],
+    revisions: [],
+  });
+  emitBots();
+}
+
+if (query.get("seed") === "memory") seedMemory();

@@ -155,6 +155,8 @@ pub fn run() {
             commands::set_memory_summary,
             commands::forget_memory,
             commands::flush_memory,
+            commands::undo_memory,
+            commands::remember,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

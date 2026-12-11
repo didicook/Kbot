@@ -82,7 +82,7 @@ test("a new bot has memory on and empty; facts and the summary round-trip within
     const bot = await invoke<{ id: string; config: { memory: boolean } }>(browser, "create_bot", { name: "Scout", image: "bot01" });
     assert.equal(bot.config.memory, true);
     const empty = await invoke<Memory>(browser, "bot_memory", { botId: bot.id });
-    assert.deepEqual(empty, { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], blockChars: 0, error: null });
+    assert.deepEqual(empty, { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], blockChars: 0, error: null, canUndo: false });
 
     const fact = await invoke<Item>(browser, "add_memory_item", { botId: bot.id, kind: "preference", text: "Answer in Vietnamese", pinned: null });
     assert.equal(fact.source, "user");

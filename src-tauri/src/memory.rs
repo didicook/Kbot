@@ -62,6 +62,31 @@ pub const SUMMARY_LENGTH: &str = "The summary can be up to 2,400 characters.";
 /// An `expected_version` that is no longer current. Same text in TS.
 pub const MEMORY_CHANGED: &str = "Memory changed while you were editing. Your edit was not saved.";
 
+/// Undo has no step left (TASK-006). Same text in TS.
+pub const NOTHING_TO_UNDO: &str = "Nothing to undo.";
+
+/// `/remember` while the bot's saved config has memory off (TASK-006).
+pub fn memory_off(bot_name: &str) -> String {
+    format!("{bot_name} has memory turned off. Turn it on in Edit › Memory.")
+}
+
+/// The chat note `/remember` posts, with the text as stored (TASK-006).
+pub fn remembered(text: &str) -> String {
+    format!("Remembered: {text}")
+}
+
+/// `/remember <text>` (TASK-006) without Tauri: a `user` fact of kind
+/// `fact`, not pinned. `unknown bot` for a team id; `memory_off` when the
+/// bot's saved config has memory off; then `add_memory_item`'s rules
+/// (cleaning, 300 chars, 60 facts). Doesn't take the run ticket.
+pub fn remember_with(store: &mut Store, bot_id: &str, text: &str) -> Result<MemoryItem, String> {
+    let bot = store.bot(bot_id)?;
+    if !bot.config.memory {
+        return Err(memory_off(&bot.name));
+    }
+    store.add_memory_item(bot_id, MemoryKind::Fact, text, false)
+}
+
 /// R2: the bot already remembers `MAX_ACTIVE` facts.
 pub fn too_many(bot_name: &str) -> String {
     format!("{bot_name} remembers 60 things at most. Remove or merge some first.")
@@ -2285,3 +2310,7 @@ mod compaction_tests {
 #[cfg(test)]
 #[path = "memory_tc005_tests.rs"]
 mod tc005_tests;
+
+#[cfg(test)]
+#[path = "memory_tc006_tests.rs"]
+mod tc006_tests;

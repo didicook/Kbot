@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, sidebarRow, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, noopSummarizer, send, sidebarRow, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -24,13 +24,14 @@ async function clearChat(browser: Browser, name: string) {
   await contextMenu(browser, name, "Clear History");
   await waitForText(browser, `Delete all messages with ${name}?`);
   await browser.$('//*[@role="alertdialog"]//button[normalize-space()="Clear History"]').click();
-  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true });
+  // It saves memory first (TASK-006), then clears and closes.
+  await browser.$('[role="alertdialog"]').waitForExist({ reverse: true, timeout: 15_000 });
 }
 
 test("clearing a chat deletes its messages and starts a new Claude session", async () => {
   const name = "Clear Bot";
   const log = join(dataDir, "claude-calls.jsonl");
-  const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log });
+  const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log, ...noopSummarizer(dataDir) });
   try {
     const { browser } = session;
     await createBot(browser, name);
@@ -77,6 +78,7 @@ test("clearing a chat deletes its messages and starts a new Claude session", asy
     .trim()
     .split("\n")
     .map((l) => JSON.parse(l) as string[])
+    // Not the summarizer (Clear History saves memory first): it has a --json-schema too.
     .filter((a) => a[0] === "-p" && !a.includes("--json-schema"));
   assert.equal(chats.length, 2);
   const sessionOf = (args: string[]) => args[args.indexOf("--session-id") + 1];
