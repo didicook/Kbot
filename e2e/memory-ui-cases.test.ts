@@ -11,6 +11,9 @@
 // `-p` run is logged to FAKE_CLAUDE_PROMPTS. Automatic updates are off
 // (KBOT_MEMORY_AUTO=0) except in TC-006-24.
 //
+// TC-006-44 (code review M1) uses a real compaction: a summarizer reply that
+// removes or rewrites the fact being edited, run through `flush_memory`.
+//
 // Run with `npm run test:e2e`.
 
 import assert from "node:assert/strict";
@@ -1045,6 +1048,65 @@ for (const [n, edit] of [
         assert.equal(s.conflict, "", "no CHANGED");
         if (n === 3) assert.ok(s.rows.some((r) => r.includes("|Typed fact|")) && s.rows.some((r) => r.includes("|Bg fact|")) && meterN(s.meter, 7), JSON.stringify(s));
         else assert.ok(s.rows.includes("Facts|Team lead is An.|auto|pinned"), JSON.stringify(s.rows));
+      }
+      await c.cancelDialog();
+    }));
+}
+
+for (const [n, change] of [
+  [1, "removed"],
+  [2, "merged / changed"],
+] as const) {
+  test(`TC-006-44 row ${n}: an auto fact being edited is ${change} by a background compaction; saving shows CHANGED and writes nothing`, () =>
+    withApp(async (c) => {
+      const { browser } = c;
+      await c.seedD();
+      await c.openMem();
+      const f3 = (await c.memory()).items.find((i) => i.text === "Team lead is An.")!.id;
+      await browser.$(rowButton("Edit", "Team lead is An.")).click();
+      await c.fill(editInput, "Team lead is Binh.");
+      // The real compaction (code review M1): SEED-D's pending exchange makes flush_memory run
+      // the summarizer, whose reply removes F3 or rewrites it. invoke leaves focus in the row.
+      const MERGED = "Team lead is An; deputy is Binh.";
+      c.fake({
+        mode: "ok",
+        ops: n === 1 ? { summary: S0, add: [], update: [], remove: [f3] } : { summary: S0, add: [], update: [{ id: f3, text: MERGED }], remove: [] },
+      });
+      c.endGiven();
+      await invoke(browser, "flush_memory", { botId: c.botId });
+      const m1 = await c.waitMem(
+        (m) => (n === 1 ? !m.items.some((i) => i.id === f3) : m.items.some((i) => i.id === f3 && i.text === MERGED)),
+        "the compaction's change",
+      );
+      assert.equal(c.sumCount(), 1, "one summarizer run");
+      // The rest of the tab refreshes within 2 s (row 1: the meter drops to 4); the row stays in edit mode.
+      if (n === 1) await c.poll(async () => meterN((await c.snap()).meter, 4), "the tab to refresh (METER(4))", 2_000);
+      else await sleep(1000);
+      let s = await c.snap();
+      assert.deepEqual([s.editing?.value, s.editing?.kind], ["Team lead is Binh.", "fact"], "still editing with the typed text and kind Fact");
+      assert.equal(s.focus, "Memory text", "focus is still in the input");
+      assert.equal(s.conflict, "", "CHANGED not yet shown");
+
+      await browser.keys("Enter");
+      const conflict = `${panel}//*[@role="alert"][contains(., ${JSON.stringify(CHANGED)})]`;
+      await browser.$(conflict).waitForDisplayed();
+      assert.ok(await browser.$(panelButton("Reload")).isDisplayed(), "a Reload button");
+      assert.equal((await c.snap()).editing?.value, "Team lead is Binh.", "the edit is not silently dropped");
+      const m2 = await c.memory();
+      assert.equal(m2.version, m1.version, "nothing written: version unchanged");
+      assert.ok(!m2.items.some((i) => i.text === "Team lead is Binh."), "no Binh item");
+
+      await browser.$(panelButton("Reload")).click();
+      await browser.$(conflict).waitForExist({ reverse: true });
+      s = await c.snap();
+      assert.equal(s.editing, null, "the row leaves edit mode");
+      assert.ok(!s.rows.some((r) => r.includes("Team lead is Binh.")), "no Binh listed");
+      if (n === 1) {
+        assert.ok(!s.rows.some((r) => r.includes("Team lead is An.")) && !s.rows.some((r) => r.startsWith("Facts|")), JSON.stringify(s.rows));
+        assert.ok(meterN(s.meter, 4), `METER(4): ${s.meter}`);
+      } else {
+        assert.ok(s.rows.includes(`Facts|${MERGED}|auto|`) && !s.rows.some((r) => r.startsWith("Facts|Team lead is An.|")), JSON.stringify(s.rows));
+        assert.ok(meterN(s.meter, 5), `METER(5): ${s.meter}`);
       }
       await c.cancelDialog();
     }));
