@@ -2033,6 +2033,7 @@ name = "kbot"
 version = "1.0.5"
 dependencies = [
  "chrono",
+ "objc2",
  "regex",
  "rusqlite",
  "serde",
