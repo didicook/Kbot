@@ -454,9 +454,19 @@ pub struct AgentConfig {
     pub effort: Option<Effort>,
     /// Runs the CLI the way the user's own does: their settings, CLAUDE.md,
     /// hooks, plugins and MCP servers, and Claude in Chrome. A team lead
-    /// also gets its tools when planning and reviewing. Off by default:
-    /// bots run isolated.
+    /// also gets its tools when planning and reviewing. Off in `Default`
+    /// (and for configs saved without it); new bots get it on, see
+    /// `for_new_bot`.
     pub extended_tools: bool,
+}
+
+impl AgentConfig {
+    /// A bot made now: New bot, a team's orchestrator or a member made from a team.
+    /// Web search and the user's own CLI setup are on. `Default` stays isolated, so
+    /// configs saved before v1.0.4 (no `extendedTools` key) keep reading `false`.
+    pub fn for_new_bot() -> Self {
+        Self { web_access: true, extended_tools: true, ..Self::default() }
+    }
 }
 
 /// Claude Code `--model` for bots that don't pick their own.
@@ -918,6 +928,24 @@ mod tests {
             after: after.iter().map(|a| a.to_string()).collect(),
             ..FlowNode::default()
         }
+    }
+
+    #[test]
+    fn for_new_bot_turns_on_web_and_tools() {
+        let fresh = AgentConfig::for_new_bot();
+        assert!(fresh.web_access && fresh.extended_tools);
+        assert_eq!(fresh, AgentConfig { web_access: true, extended_tools: true, ..Default::default() });
+        let isolated = AgentConfig::default();
+        assert!(!isolated.web_access && !isolated.extended_tools);
+    }
+
+    #[test]
+    fn old_configs_stay_isolated() {
+        let old: AgentConfig = serde_json::from_str(r#"{"webAccess":true}"#).unwrap();
+        assert!(old.web_access);
+        assert!(!old.extended_tools);
+        let empty: AgentConfig = serde_json::from_str("{}").unwrap();
+        assert!(!empty.web_access && !empty.extended_tools);
     }
 
     #[test]

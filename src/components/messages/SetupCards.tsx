@@ -299,7 +299,8 @@ export function SetupCurrentCard({ config }: { config: AgentConfig }) {
           <li>Rename yourself to Morning Brief</li>
           <li>Run at 7:00 on weekdays only, every 30 minutes, or on the 1st of each month</li>
           <li>Keep answers under 5 bullet points</li>
-          <li>Turn off web search, and also read ~/Documents/reports</li>
+          <li>Turn off web search or my MCP tools</li>
+          <li>Also read ~/Documents/reports</li>
         </ul>
         <p className="text-hint">I'll show you the change before I save it.</p>
       </div>
@@ -312,6 +313,7 @@ function Summary({ config, previous }: { config: AgentConfig; previous?: AgentCo
     ["Kind", c.schedule ? `${jobKind(c.schedule)}, ${describeSchedule(c.schedule)}` : "Chat"],
     ["Notify", c.schedule ? (c.schedule.notify ? "When a run is done" : "Off") : ""],
     ["Web", c.webAccess ? "Can search the web" : "No web access"],
+    ["Tools", c.extendedTools ? "Your MCP servers & tools" : "Isolated"],
     ["Folders", c.workspaceFolders.length ? c.workspaceFolders.join(", ") : "None"],
   ];
   const before = previous ? describe(previous) : null;
@@ -321,10 +323,16 @@ function Summary({ config, previous }: { config: AgentConfig; previous?: AgentCo
         v ? (
           <div key={k} className="flex gap-2 text-[13px] leading-[19px]">
             <p className="w-[60px] shrink-0 text-hint">{k}</p>
-            <p className="selectable min-w-0 flex-1 break-words text-ink">
-              {v}
-              {before && before[i][1] !== v && <Changed />}
-            </p>
+            <div className="min-w-0 flex-1">
+              <p className="selectable break-words text-ink">
+                {v}
+                {before && before[i][1] !== v && <Changed />}
+              </p>
+              {/* Bots run without asking for approval, so MCP tools that write act right away. */}
+              {k === "Tools" && config.extendedTools && (
+                <p className="text-[12px] text-hint">Uses your MCP servers without asking</p>
+              )}
+            </div>
           </div>
         ) : null,
       )}

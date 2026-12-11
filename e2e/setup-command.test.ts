@@ -34,14 +34,12 @@ const readBot = () => {
   }
 };
 
-/** Onboards `name` as a chat bot with web access and no folders. */
+/** Onboards `name` as a chat bot with web and tools on (new bots' default) and no folders. */
 async function onboardChatBot(browser: Browser, name: string) {
   await waitForText(browser, `Hi, I'm ${name}!`);
   await browser.$(button("Chat with me")).click();
   await waitForText(browser, "Describe what I should do.");
   await send(browser, name, "Help me plan my week");
-  await waitForText(browser, "Should I be able to search the web?");
-  await browser.$(button("Yes")).click();
   await waitForText(browser, "Any folders I should look into?");
   await browser.$(button("Skip")).click();
   await waitForText(browser, "Which topics matter most to you?");
@@ -70,6 +68,7 @@ test("/setup shows the current setup and saves a change made in words", async ()
     await waitForText(browser, "Here's my current setup.");
     await waitForText(browser, "You write a short, friendly brief. Work and gym");
     await waitForText(browser, "To change anything, just tell me what you want");
+    await waitForText(browser, "Turn off web search or my MCP tools");
     await browser.$(button("Exit setup")).waitForDisplayed();
 
     // A change in words comes back for review, marked, and is saved.
@@ -90,6 +89,7 @@ test("/setup shows the current setup and saves a change made in words", async ()
     assert.equal(config.instructions, "You write a short, friendly brief. Work and gym Keep answers under 5 bullets");
     assert.equal(config.description, "Help me plan my week");
     assert.equal(config.webAccess, true);
+    assert.equal(config.extendedTools, true);
     assert.equal(config.schedule, null);
 
     // Closing without saving keeps the setup, and chat works again.
@@ -125,6 +125,55 @@ test("/setup shows the current setup and saves a change made in words", async ()
   const last = runs.at(-1)!;
   const sessionId = last[last.indexOf("--session-id") + 1];
   assert.ok(last.includes("--session-id") && sessionId !== savedSession, "new session after the update");
+});
+
+test("/setup turns MCP servers & tools off in words", async () => {
+  const name = "Planner";
+  const log = join(dataDir, "claude-calls.jsonl");
+  const session = await launch(dataDir, { FAKE_CLAUDE_LOG: log });
+  try {
+    const { browser } = session;
+    await createBot(browser, name);
+    await onboardChatBot(browser, name);
+
+    await send(browser, name, "/setup");
+    await waitForText(browser, "Here's my current setup.");
+    await waitForText(browser, "Your MCP servers & tools");
+    await send(browser, name, "Turn off my MCP tools");
+    await waitForText(browser, "Here's my updated setup. Save it?");
+    const row = (label: string) => `(//p[normalize-space()="${label}"]/following-sibling::div)[last()]`;
+    await browser.$(`${row("Tools")}//p[contains(., "Isolated")]`).waitForDisplayed();
+    await browser.$(`${row("Tools")}//span[normalize-space()="changed"]`).waitForDisplayed();
+    assert.equal(await browser.$$(`${row("Web")}//span[normalize-space()="changed"]`).length, 0, "web search unchanged");
+    assert.equal(await browser.$$('//span[normalize-space()="changed"]').length, 1, "only the Tools row changed");
+    assert.equal(JSON.parse(readBot().config!).extendedTools, true, "not saved before Save");
+    await browser.$(button("Save")).click();
+    await waitForText(browser, "Setup updated");
+
+    const config = JSON.parse(readBot().config!);
+    assert.equal(config.extendedTools, false);
+    assert.equal(config.webAccess, true);
+
+    await send(browser, name, "hello there");
+    await waitForText(browser, "Fake reply to: hello there");
+
+    await contextMenu(browser, name, "Edit");
+    await browser.$('//*[@role="dialog"][starts-with(@aria-label, "Edit ")]').waitForDisplayed();
+    const sw = (label: string) => browser.$(`//label[contains(normalize-space(), "${label}")]//button[@role="switch"]`);
+    assert.equal(await (await sw("MCP servers & tools")).getAttribute("aria-checked"), "false");
+    assert.equal(await (await sw("Search the web")).getAttribute("aria-checked"), "true");
+  } finally {
+    await session.close();
+  }
+
+  const runs = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l) as string[])
+    .filter((a) => a[0] === "-p");
+  const chat = runs.at(-1)!;
+  assert.ok(chat.includes("--strict-mcp-config"), "the next chat runs isolated");
+  assert.ok(!chat.includes("--disallowedTools"), "web search still on");
 });
 
 test("/setup renames the bot once the change is saved", async () => {

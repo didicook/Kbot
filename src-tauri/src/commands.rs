@@ -41,26 +41,32 @@ pub fn create_bot(
     name: String,
     image: BotImage,
 ) -> CmdResult<Bot> {
-    let bot = Bot {
+    let bot = new_bot(&name, image)?;
+    state.store.lock().unwrap().insert_bot(bot.clone())?;
+    events::bots_changed(&app);
+    setup::ensure(&app, &bot.id)?;
+    Ok(bot)
+}
+
+/// A bot made with New bot: it starts onboarding, with web search and the
+/// user's own CLI setup on.
+fn new_bot(name: &str, image: BotImage) -> CmdResult<Bot> {
+    Ok(Bot {
         id: uuid::Uuid::new_v4().to_string(),
-        name: Bot::clean_name(&name)?,
+        name: Bot::clean_name(name)?,
         avatar: Avatar::Image { image },
         pinned: false,
         updated_at: chrono::Utc::now().timestamp_millis(),
         preview: String::new(),
         setup_state: SetupState::Pending,
-        config: AgentConfig::default(),
+        config: AgentConfig::for_new_bot(),
         last_run_at: None,
         editing: false,
         unread: false,
         tags: Vec::new(),
         team_id: None,
         team_role: String::new(),
-    };
-    state.store.lock().unwrap().insert_bot(bot.clone())?;
-    events::bots_changed(&app);
-    setup::ensure(&app, &bot.id)?;
-    Ok(bot)
+    })
 }
 
 #[tauri::command]
@@ -515,6 +521,7 @@ pub fn update_app_settings(app: AppHandle, state: State<AppState>, settings: App
 
 /// A bot made for a team: the orchestrator, or a member added from the
 /// team. It skips onboarding; its description is what it does in the team.
+/// Like a new bot, it has web search and the user's own CLI setup on.
 fn team_bot(name: &str, image: BotImage, description: &str, instructions: &str) -> CmdResult<Bot> {
     Ok(Bot {
         id: uuid::Uuid::new_v4().to_string(),
@@ -527,8 +534,7 @@ fn team_bot(name: &str, image: BotImage, description: &str, instructions: &str) 
         config: AgentConfig {
             description: description.trim().to_string(),
             instructions: instructions.trim().to_string(),
-            web_access: true,
-            ..AgentConfig::default()
+            ..AgentConfig::for_new_bot()
         },
         last_run_at: None,
         editing: false,
@@ -957,4 +963,27 @@ pub fn import_kbot(app: AppHandle, state: State<AppState>, file: sharing::KbotFi
         setup::ensure(&app, &imported.id)?;
     }
     Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_bots_get_web_and_tools() {
+        let bot = new_bot(" Brief Bot ", BotImage::Bot01).unwrap();
+        assert_eq!(bot.config, AgentConfig::for_new_bot());
+        assert_eq!(bot.setup_state, SetupState::Pending);
+        assert_eq!(bot.name, "Brief Bot");
+    }
+
+    #[test]
+    fn team_bots_get_web_and_tools() {
+        let bot = team_bot("Lead", BotImage::Bot01, " Plans ", " Be brief ").unwrap();
+        assert_eq!(
+            bot.config,
+            AgentConfig { description: "Plans".into(), instructions: "Be brief".into(), ..AgentConfig::for_new_bot() }
+        );
+        assert_eq!(bot.setup_state, SetupState::Skipped);
+    }
 }

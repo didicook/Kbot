@@ -358,7 +358,9 @@ export interface AgentConfig {
   effort: Effort | null;
   /**
    * "MCP servers & tools": run with the user's own CLI setup (settings,
-   * CLAUDE.md, hooks, plugins, MCP servers, Claude in Chrome).
+   * CLAUDE.md, hooks, plugins, MCP servers, Claude in Chrome). Off in
+   * `EMPTY_CONFIG` and for configs saved without it; new bots get it on
+   * (`AgentConfig::for_new_bot`).
    */
   extendedTools: boolean;
 }
@@ -434,6 +436,7 @@ export function dateSchedule(): Schedule {
   return { ...DEFAULT_SCHEDULE, date: isoDate(tomorrow) };
 }
 
+/** Mirrors Rust `AgentConfig::default()`: isolated, no web. New bots start from `for_new_bot` instead. */
 export const EMPTY_CONFIG: AgentConfig = {
   description: "",
   instructions: "",

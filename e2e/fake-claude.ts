@@ -7,8 +7,9 @@
 // - `purge --yes <path>`: does nothing and succeeds.
 // - `-p ... --json-schema <schema>`: onboarding helpers; one clarifying
 //   question, then instructions built from the prompt. A `/setup` change
-//   "rename yourself to <name>" renames the bot; any other appends the
-//   request to the instructions and takes any "HH:MM" as the time.
+//   "rename yourself to <name>" renames the bot; "turn off/on ... web" and
+//   "turn off/on ... MCP/tools" flip `webAccess` / `extendedTools`; any other
+//   appends the request to the instructions and takes any "HH:MM" as the time.
 // - `-p ...`: a streamed reply quoting the last line of the prompt. A prompt
 //   ending in "ask me" first asks "Coffee or tea?" with AskUserQuestion; one
 //   ending in "needs approval" first asks to run a Bash command. Both wait for
@@ -71,6 +72,17 @@ if (schema) {
         const request = edit[2].trim();
         const name = request.match(/^rename yourself to (.+)$/i)?.[1];
         if (name) return { ...current, name, note: `I'm ${name} now.` };
+        const turn = request.match(/\bturn (off|on)\b/i)?.[1].toLowerCase();
+        const web = !!turn && /\bturn (?:off|on)\b.*\bweb\b/i.test(request);
+        const tools = !!turn && /\bturn (?:off|on)\b.*\b(?:mcp|tools)\b/i.test(request);
+        if (web || tools) {
+          return {
+            ...current,
+            ...(web ? { webAccess: turn === "on" } : {}),
+            ...(tools ? { extendedTools: turn === "on" } : {}),
+            note: "Updated as you asked.",
+          };
+        }
         return {
           ...current,
           instructions: `${current.instructions} ${request}`,
