@@ -11,8 +11,8 @@ use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
 use crate::models::{
-    AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Message, MessageBody, PermissionAnswer, PermissionStatus,
-    PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
+    AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
+    MessageBody, PermissionAnswer, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
 };
 use crate::setup;
 use crate::sharing;
@@ -338,19 +338,7 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
         }
         if old.config != config {
             store.set_config(&bot_id, &config)?;
-            // A resumed session keeps its first system prompt, so the new
-            // config only takes effect in a new session. The provider, model
-            // and effort are passed on every run, so changing only them keeps
-            // the conversation (each provider has its own session).
-            let ai = |c: &AgentConfig| AgentConfig {
-                provider: None,
-                model: None,
-                codex_model: None,
-                antigravity_model: None,
-                effort: None,
-                ..c.clone()
-            };
-            if ai(&old.config) != ai(&config) {
+            if !same_session(&old.config, &config) {
                 store.forget_sessions(&bot_id)?;
             }
         }
@@ -358,6 +346,24 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     };
     events::bots_changed(&app);
     Ok(bot)
+}
+
+/// Whether a bot keeps its CLI sessions after its config changed from `old`
+/// to `new`. A resumed session keeps its first system prompt, so the new
+/// config only takes effect in a new session. The provider, model and effort
+/// are passed on every run, so changing only them keeps the conversation
+/// (each provider has its own session). `memory` is not one of them: turning
+/// it on or off starts a new session with (or without) the memory block.
+fn same_session(old: &AgentConfig, new: &AgentConfig) -> bool {
+    let ai = |c: &AgentConfig| AgentConfig {
+        provider: None,
+        model: None,
+        codex_model: None,
+        antigravity_model: None,
+        effort: None,
+        ..c.clone()
+    };
+    ai(old) == ai(new)
 }
 
 /// "Edit" in a bot's menu.
@@ -965,6 +971,90 @@ pub fn import_kbot(app: AppHandle, state: State<AppState>, file: sharing::KbotFi
     Ok(imported)
 }
 
+// Memory (TASK-003). Editing memory never waits for a reply (it doesn't take
+// the bot's `Runs` ticket). `kbot://memory` is emitted only when the memory
+// version changed, so reads, refused calls and no-ops emit nothing.
+
+/// A bot's memory: summary and active facts.
+#[tauri::command]
+pub fn bot_memory(state: State<AppState>, bot_id: String) -> CmdResult<Memory> {
+    state.store.lock().unwrap().memory(&bot_id)
+}
+
+/// Adds a fact the user typed.
+#[tauri::command]
+pub fn add_memory_item(
+    app: AppHandle,
+    state: State<AppState>,
+    bot_id: String,
+    kind: MemoryKind,
+    text: String,
+    pinned: Option<bool>,
+) -> CmdResult<MemoryItem> {
+    let item = state.store.lock().unwrap().add_memory_item(&bot_id, kind, &text, pinned.unwrap_or(false))?;
+    events::memory_changed(&app, &bot_id);
+    Ok(item)
+}
+
+/// Changes a fact's text, kind and/or pin.
+#[tauri::command]
+pub fn update_memory_item(
+    app: AppHandle,
+    state: State<AppState>,
+    bot_id: String,
+    item_id: String,
+    patch: MemoryItemPatch,
+    expected_version: Option<i64>,
+) -> CmdResult<MemoryItem> {
+    let changed = |store: &Store| store.memory(&bot_id).map(|m| m.version);
+    let (item, before, after) = {
+        let mut store = state.store.lock().unwrap();
+        let before = changed(&store)?;
+        let item = store.update_memory_item(&bot_id, &item_id, &patch, expected_version)?;
+        (item, before, changed(&store)?)
+    };
+    if before != after {
+        events::memory_changed(&app, &bot_id);
+    }
+    Ok(item)
+}
+
+/// Removes a fact from memory (archived for undo).
+#[tauri::command]
+pub fn delete_memory_item(app: AppHandle, state: State<AppState>, bot_id: String, item_id: String) -> CmdResult<()> {
+    state.store.lock().unwrap().delete_memory_item(&bot_id, &item_id)?;
+    events::memory_changed(&app, &bot_id);
+    Ok(())
+}
+
+/// Replaces the summary (`""` clears it).
+#[tauri::command]
+pub fn set_memory_summary(
+    app: AppHandle,
+    state: State<AppState>,
+    bot_id: String,
+    summary: String,
+    expected_version: Option<i64>,
+) -> CmdResult<Memory> {
+    let (memory, before) = {
+        let mut store = state.store.lock().unwrap();
+        let before = store.memory(&bot_id)?.version;
+        (store.set_memory_summary(&bot_id, &summary, expected_version)?, before)
+    };
+    if memory.version != before {
+        events::memory_changed(&app, &bot_id);
+    }
+    Ok(memory)
+}
+
+/// Empties the memory (summary and all facts).
+#[tauri::command]
+pub fn forget_memory(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdResult<()> {
+    state.store.lock().unwrap().forget_memory(&bot_id)?;
+    events::memory_changed(&app, &bot_id);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,5 +1075,22 @@ mod tests {
             AgentConfig { description: "Plans".into(), instructions: "Be brief".into(), ..AgentConfig::for_new_bot() }
         );
         assert_eq!(bot.setup_state, SetupState::Skipped);
+    }
+
+    #[test]
+    fn memory_switch_is_not_an_ai_field() {
+        let old = AgentConfig::for_new_bot();
+        assert!(same_session(&old, &old.clone()));
+        assert!(!same_session(&old, &AgentConfig { memory: false, ..old.clone() }));
+        assert!(same_session(&old, &AgentConfig { model: Some("claude-opus-5-5".into()), ..old.clone() }));
+        assert!(same_session(&old, &AgentConfig { effort: Some(crate::models::Effort::High), ..old.clone() }));
+        assert!(same_session(&old, &AgentConfig { provider: Some(crate::models::Provider::Codex), ..old.clone() }));
+        assert!(!same_session(&old, &AgentConfig { instructions: "New".into(), ..old.clone() }));
+    }
+
+    #[test]
+    fn new_bots_have_memory_on() {
+        assert!(new_bot("A", BotImage::Bot01).unwrap().config.memory);
+        assert!(team_bot("Lead", BotImage::Bot01, "", "").unwrap().config.memory);
     }
 }

@@ -4,6 +4,7 @@ mod claude;
 mod codex;
 mod commands;
 mod events;
+mod memory;
 mod migrate;
 mod models;
 mod runs;
@@ -140,6 +141,12 @@ pub fn run() {
             commands::export_team,
             commands::read_import,
             commands::import_kbot,
+            commands::bot_memory,
+            commands::add_memory_item,
+            commands::update_memory_item,
+            commands::delete_memory_item,
+            commands::set_memory_summary,
+            commands::forget_memory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

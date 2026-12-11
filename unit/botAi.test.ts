@@ -290,6 +290,7 @@ describe("mergeUntouchedAi (chat settings panel Save vs. AI chip picks)", () => 
     antigravityModel: null,
     effort: null,
     extendedTools: true,
+    memory: true,
   };
   const cfg = (patch: Partial<AgentConfig>): AgentConfig => ({ ...BASE, ...patch });
 

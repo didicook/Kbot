@@ -8,8 +8,12 @@
 // effort change (the chat box's AI chip, Edit > AI Provider); other saves work.
 // `?models=fail` makes the first Codex and the first Antigravity model list
 // load fail ("Couldn't load models"); "Try again" then loads it.
+// Memory (TASK-003) lives in `memories`; there's no UI for it yet — use
+// `backend.botMemory` / `addMemoryItem` / … / `onMemory` from DevTools
+// (`const { backend } = await import('/src/lib/api.ts')`). No undo snapshots.
 
 import type { Backend } from "./api";
+import { blockChars, cleanFact, cleanSummary, PIN_LIMIT, sortItems, tooMany, unknownItem } from "./memory";
 import {
   type AgentConfig,
   type AgentFile,
@@ -39,6 +43,13 @@ import {
   type Message,
   type MessageBody,
   type MessageEvent,
+  type Memory,
+  type MemoryEvent,
+  type MemoryItem,
+  type MemoryKind,
+  MEMORY_CHANGED,
+  MEMORY_KINDS,
+  MEMORY_LIMITS,
   type PermissionAnswer,
   type PlanCard,
   type PlanEdit,
@@ -156,6 +167,59 @@ const bot = (botId: string) => {
   return b;
 };
 const emitBots = () => botListeners.forEach((cb) => cb(structuredClone(bots)));
+
+// Memory (TASK-003), like the memory section of `store.rs`.
+interface MockMemory {
+  summary: string;
+  version: number;
+  watermarkAt: number | null;
+  updatedAt: number | null;
+  items: (MemoryItem & { archived: boolean })[];
+}
+const memories = new Map<string, MockMemory>();
+const memoryListeners = new Set<(e: MemoryEvent) => void>();
+
+function memoryOf(botId: string): MockMemory {
+  bot(botId);
+  let m = memories.get(botId);
+  if (!m) memories.set(botId, (m = { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [] }));
+  return m;
+}
+
+function memoryView(botId: string): Memory {
+  const { summary, version, watermarkAt, updatedAt, items } = memoryOf(botId);
+  const active = sortItems(items.filter((i) => !i.archived).map(({ archived: _, ...i }) => i));
+  return structuredClone({ summary, version, watermarkAt, updatedAt, items: active, blockChars: blockChars({ summary, items: active }) });
+}
+
+function activeItem(botId: string, itemId: string) {
+  const item = memoryOf(botId).items.find((i) => i.id === itemId && !i.archived);
+  if (!item) throw new Error(unknownItem(itemId));
+  return item;
+}
+
+function checkMemoryKind(kind: MemoryKind) {
+  if (!MEMORY_KINDS.includes(kind)) throw new Error(`unknown memory kind ${kind}`);
+}
+
+function checkVersion(m: MockMemory, expected: number | undefined | null) {
+  if (expected != null && expected !== m.version) throw new Error(MEMORY_CHANGED);
+}
+
+/** R11: one more version; emits `kbot://memory`. */
+function memoryChanged(botId: string) {
+  const m = memoryOf(botId);
+  m.version++;
+  m.updatedAt = Date.now();
+  memoryListeners.forEach((cb) => cb({ botId }));
+}
+
+/** Keeps the newest 200 archived facts (R6). */
+function purgeArchived(m: MockMemory) {
+  const archived = m.items.filter((i) => i.archived);
+  const drop = new Set(archived.slice(0, Math.max(0, archived.length - 200)));
+  m.items = m.items.filter((i) => !drop.has(i));
+}
 
 const teams: Team[] = [];
 const teamListeners = new Set<(teams: Team[]) => void>();
@@ -438,8 +502,8 @@ function setupCommand(botId: string) {
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
     // Like `setup::restart`, which keeps the saved config: the switches stay as they are.
-    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools };
+    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory } = b.config;
+    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -1309,6 +1373,7 @@ export const mockBackend: Backend = {
     bots.splice(bots.indexOf(bot(botId)), 1);
     conversations.delete(botId);
     steps.delete(botId);
+    memories.delete(botId);
     emitBots();
   },
   renameBot: async (botId, name) => {
@@ -1658,6 +1723,80 @@ export const mockBackend: Backend = {
   onAppSettings: (cb) => {
     settingsListeners.add(cb);
     return () => settingsListeners.delete(cb);
+  },
+  botMemory: async (botId) => memoryView(botId),
+  addMemoryItem: async (botId, kind, text, pinned) => {
+    const b = bot(botId);
+    checkMemoryKind(kind);
+    const clean = cleanFact(text);
+    const m = memoryOf(botId);
+    const active = m.items.filter((i) => !i.archived);
+    if (active.length >= MEMORY_LIMITS.items) throw new Error(tooMany(b.name));
+    if (pinned && active.filter((i) => i.pinned).length >= MEMORY_LIMITS.pinned) throw new Error(PIN_LIMIT);
+    const now = Date.now();
+    const item: MemoryItem = {
+      id: crypto.randomUUID(),
+      kind,
+      text: clean,
+      source: "user",
+      pinned: !!pinned,
+      importance: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+    m.items.push({ ...item, archived: false });
+    memoryChanged(botId);
+    return structuredClone(item);
+  },
+  updateMemoryItem: async (botId, itemId, patch, expectedVersion) => {
+    const m = memoryOf(botId);
+    const item = activeItem(botId, itemId);
+    checkVersion(m, expectedVersion);
+    if (patch.kind !== undefined) checkMemoryKind(patch.kind);
+    const text = patch.text !== undefined ? cleanFact(patch.text) : item.text;
+    const kind = patch.kind ?? item.kind;
+    const pinned = patch.pinned ?? item.pinned;
+    const { archived: _, ...current } = item;
+    if (text === item.text && kind === item.kind && pinned === item.pinned) return structuredClone(current);
+    if (pinned && !item.pinned && m.items.filter((i) => !i.archived && i.pinned).length >= MEMORY_LIMITS.pinned) {
+      throw new Error(PIN_LIMIT);
+    }
+    if (text !== item.text) item.source = "user";
+    Object.assign(item, { text, kind, pinned, updatedAt: Date.now() });
+    memoryChanged(botId);
+    const { archived: __, ...updated } = item;
+    return structuredClone(updated);
+  },
+  deleteMemoryItem: async (botId, itemId) => {
+    const item = activeItem(botId, itemId);
+    // Archived ones move to the end, so the oldest archived are purged first.
+    const m = memoryOf(botId);
+    m.items.splice(m.items.indexOf(item), 1);
+    m.items.push(Object.assign(item, { archived: true, updatedAt: Date.now() }));
+    purgeArchived(m);
+    memoryChanged(botId);
+  },
+  setMemorySummary: async (botId, summary, expectedVersion) => {
+    const m = memoryOf(botId);
+    checkVersion(m, expectedVersion);
+    const clean = cleanSummary(summary);
+    if (clean !== m.summary) {
+      m.summary = clean;
+      memoryChanged(botId);
+    }
+    return memoryView(botId);
+  },
+  forgetMemory: async (botId) => {
+    const m = memoryOf(botId);
+    m.summary = "";
+    m.items = [];
+    const said = (conversations.get(botId) ?? []).filter((msg) => msg.type === "user" || msg.type === "agent");
+    if (said.length) m.watermarkAt = Math.max(...said.map((msg) => msg.createdAt));
+    memoryChanged(botId);
+  },
+  onMemory: (cb) => {
+    memoryListeners.add(cb);
+    return () => memoryListeners.delete(cb);
   },
   onOpenSettings: () => () => {},
 };

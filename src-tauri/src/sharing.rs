@@ -8,6 +8,11 @@
 //! its members as agents, and each member's role. Chats, CLI sessions, ids,
 //! unread dots and run times are not exported; flow nodes name members by a
 //! key that only means something inside the file.
+//!
+//! Memory (the summary and facts in `bot_memory*`, TASK-003) is never
+//! exported: it is about the person who chatted with the bot. Export reads
+//! only `Bot`, which doesn't carry it, so an imported bot starts with empty
+//! memory. Only the on/off switch travels, as `config.memory`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -380,6 +385,7 @@ mod tests {
             antigravity_model: Some("gemini-4-neon".into()),
             effort: Some(Effort::High),
             extended_tools: true,
+            memory: true,
         }
     }
 
@@ -541,5 +547,67 @@ mod tests {
         assert_eq!(import(&mut store, &team, here).unwrap_err(), "Writer's schedule: Pick at least one day");
         assert_eq!(store.bots().len(), before);
         assert!(store.teams().is_empty());
+    }
+
+    #[test]
+    fn exports_never_contain_memory() {
+        let mut store = store();
+        let file = KbotFile::new(Content::Agent { agent: agent("Scout") }, "1.0.5");
+        let scout = import(&mut store, &file, here).unwrap().id;
+        store.add_memory_item(&scout, crate::models::MemoryKind::Fact, "ZEBRA-FACT", true).unwrap();
+        store.set_memory_summary(&scout, "ZEBRA-SUMMARY", None).unwrap();
+
+        let json = export_bot(&store.bot(&scout).unwrap(), &store.tags(), "1.0.5").to_json();
+        assert!(!json.contains("ZEBRA"), "{json}");
+        assert!(!json.contains("\"summary\"") && !json.contains("\"items\""));
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["agent"]["config"]["memory"], true);
+
+        let lead = store.bot(&scout).unwrap();
+        let team = Team {
+            id: "t".into(),
+            name: "Growth".into(),
+            purpose: String::new(),
+            color: "#7C3AED".into(),
+            lead_id: lead.id.clone(),
+            mode: TeamMode::Auto,
+            flow: Flow::default(),
+            collapsed: false,
+            updated_at: 1,
+            preview: String::new(),
+            unread: false,
+            members: Vec::new(),
+            activity: None,
+        };
+        let json = export_team(&team, &[lead], &store.tags(), "1.0.5").unwrap().to_json();
+        assert!(!json.contains("ZEBRA"), "{json}");
+        assert!(!json.contains("\"summary\"") && !json.contains("\"items\""));
+    }
+
+    #[test]
+    fn imported_bots_start_with_empty_memory() {
+        let mut store = store();
+        let file = KbotFile::new(Content::Agent { agent: agent("Scout") }, "1.0.5");
+        let id = import(&mut store, &file, here).unwrap().id;
+        store.add_memory_item(&id, crate::models::MemoryKind::Fact, "ZEBRA-FACT", false).unwrap();
+        let exported = KbotFile::parse(&export_bot(&store.bot(&id).unwrap(), &[], "1.0.5").to_json()).unwrap();
+        let again = import(&mut store, &exported, here).unwrap();
+        let memory = store.memory(&again.id).unwrap();
+        assert_eq!((memory.version, memory.items.len(), memory.summary.as_str()), (0, 0, ""));
+        assert!(store.bot(&again.id).unwrap().config.memory);
+
+        let parse = |config: &str| {
+            KbotFile::parse(&format!(
+                r#"{{"format":"kbot","version":1,"kind":"agent","agent":{{"name":"X","avatar":{{"kind":"image","image":"bot01"}}{config}}}}}"#
+            ))
+            .unwrap()
+        };
+        let off = import(&mut store, &parse(r#","config":{"memory":false}"#), here).unwrap().id;
+        assert!(!store.bot(&off).unwrap().config.memory);
+        let no_key = import(&mut store, &parse(r#","config":{"instructions":"Hi"}"#), here).unwrap().id;
+        assert!(store.bot(&no_key).unwrap().config.memory);
+        let no_config = import(&mut store, &parse(""), here).unwrap().id;
+        assert!(store.bot(&no_config).unwrap().config.memory);
+        assert_eq!(store.memory(&no_config).unwrap().version, 0);
     }
 }
