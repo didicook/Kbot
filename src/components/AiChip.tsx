@@ -174,7 +174,9 @@ function LoadedAiChip({
   }, [open, close, focusInput]);
 
   return (
-    <div className="relative min-w-0 shrink">
+    // Shrinks with the toolbar row (min-w-0 down the chain) so it never runs
+    // under Send or out of the chat box; the text ellipsizes, the tooltip keeps it all.
+    <div className="relative flex min-w-0 shrink">
       <button
         ref={chipRef}
         type="button"
@@ -183,7 +185,7 @@ function LoadedAiChip({
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => (open ? close() : setOpen(true))}
-        className={`flex max-w-[220px] items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] text-ink hover:bg-bubble ${
+        className={`flex min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] text-ink hover:bg-bubble ${
           open ? "bg-bubble" : ""
         }`}
       >

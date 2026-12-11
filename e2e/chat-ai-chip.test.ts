@@ -5,7 +5,7 @@
 // Run with `npm run test:e2e`.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -137,11 +137,114 @@ test("the chat box switches the bot's model and effort and keeps the conversatio
   if (started) assert.equal(resumed[0], started);
 });
 
-test("a bot switched in the chat box to an AI agent that isn't set up says so", async () => {
-  const name = "Unready Bot";
-  const stateFile = join(dataDir, "agy-state");
-  writeFileSync(stateFile, "loggedOut");
-  const session = await launch(dataDir, { FAKE_AGY_STATE_FILE: stateFile });
+/** The message a bot gets when its own AI agent isn't set up (`agent.rs` `bot_binary`). */
+const notSetUp = (cli: string) =>
+  `This bot runs on ${cli}, which isn't set up yet. Choose ${cli} in Kbot Settings to see the setup steps, ` +
+  "or pick another AI provider in the bot's Edit > AI Provider.";
+
+/** Sends `text` and waits for the bot's error reply, which is returned in full. */
+async function replyContaining(browser: Browser, part: string) {
+  const el = browser.$(`//*[contains(text(), ${JSON.stringify(part)})]`);
+  await el.waitForDisplayed({ timeout: 10_000 });
+  return (await el.getText()).replace(/\s+/g, " ").trim();
+}
+
+for (const agent of [
+  {
+    label: "Antigravity",
+    provider: "antigravity",
+    // fake-agy says "Please sign in" for `usage`.
+    env: (dir: string) => {
+      const file = join(dir, "agy-state");
+      writeFileSync(file, "loggedOut");
+      return { FAKE_AGY_STATE_FILE: file };
+    },
+  },
+  {
+    label: "Codex",
+    provider: "codex",
+    // A `codex` that isn't signed in (`codex login status` exits 1), and no
+    // custom provider from the user's own ~/.codex/config.toml.
+    env: (dir: string) => {
+      const bin = join(dir, "codex");
+      writeFileSync(bin, '#!/bin/sh\nif [ "$1" = login ]; then echo "Not logged in"; exit 1; fi\necho "Not logged in" >&2\nexit 1\n');
+      chmodSync(bin, 0o755);
+      return { KBOT_CODEX_BIN: bin, CODEX_HOME: dir };
+    },
+  },
+]) {
+  test(`a bot switched in the chat box to ${agent.label}, which isn't set up, says so`, async () => {
+    const name = "Unready Bot";
+    const session = await launch(dataDir, agent.env(dataDir));
+    try {
+      const { browser } = session;
+      await createBot(browser, name);
+      await waitForText(browser, `Hi, I'm ${name}!`);
+      await browser.$(button("Skip setup")).click();
+      await chipReads(browser, "Claude · Sonnet 5.5 Medium");
+
+      await browser.$(chip).click();
+      const row = browser.$(radio("AI agent", agent.label));
+      await row.waitForDisplayed();
+      // Its CLI isn't signed in: a red dot and "Not set up", but it can still be picked.
+      await browser.waitUntil(async () => (await row.getText()).includes("Not set up"), { timeout: 10_000 });
+      await row.click();
+      await browser.waitUntil(
+        async () => (await browser.$(chip).getAttribute("aria-label"))?.startsWith(`AI: ${agent.label} · `),
+        { timeout: 10_000 },
+      );
+      await browser.$('[data-testid="ai-chip-not-ready"]').waitForDisplayed({ timeout: 10_000 });
+      await browser.keys("Escape");
+
+      await send(browser, name, "hello");
+      assert.equal(await replyContaining(browser, `This bot runs on ${agent.label}, which`), notSetUp(agent.label));
+    } finally {
+      await session.close();
+    }
+    assert.equal(readConfig().provider, agent.provider);
+  });
+}
+
+type Box = { left: number; right: number; top: number; bottom: number; width: number };
+type Layout = { form: Box; add: Box; chip: Box; caret: Box; send: Box; textClipped: boolean; innerWidth: number };
+
+/** Where the chat box's toolbar row puts Add, the chip (and its caret) and Send. */
+const toolbarLayout = (browser: Browser) =>
+  browser.execute(() => {
+    const box = (el: Element | null | undefined) => {
+      if (!el) throw new Error("missing element");
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width };
+    };
+    const chipEl = document.querySelector('button[aria-label^="AI:"]')!;
+    const form = chipEl.closest("form");
+    const text = chipEl.querySelector("span.truncate") as HTMLElement;
+    return {
+      form: box(form),
+      add: box(form?.querySelector('button[aria-label="Add"]')),
+      chip: box(chipEl),
+      caret: box(chipEl.querySelector("svg")),
+      send: box(form?.querySelector('button[aria-label="Send"], button[aria-label="Stop"]')),
+      textClipped: text.scrollWidth > text.clientWidth,
+      innerWidth: window.innerWidth,
+    };
+  }) as Promise<Layout>;
+
+/** The chip stays inside the chat box, between Add and Send, at most 220 px wide. */
+function assertFits(l: Layout, where: string) {
+  const at = `${where} (window ${l.innerWidth}px): ${JSON.stringify(l)}`;
+  assert.ok(l.chip.width <= 220.5, `chip wider than 220px, ${at}`);
+  assert.ok(l.chip.left >= l.add.right, `chip runs under Add, ${at}`);
+  assert.ok(l.chip.right <= l.send.left, `chip runs under Send/Stop, ${at}`);
+  assert.ok(l.caret.right <= l.chip.right && l.caret.width > 0, `caret outside the chip, ${at}`);
+  assert.ok(l.send.right <= l.form.right && l.send.left >= l.form.left, `Send outside the chat box, ${at}`);
+  assert.ok(l.chip.left >= l.form.left && l.chip.right <= l.form.right, `chip outside the chat box, ${at}`);
+}
+
+test("the chip shrinks to fit the chat box at narrow widths, with and without the settings panel", async () => {
+  const name = "Narrow Bot";
+  const longModel = "claude-custom-model-with-a-very-long-identifier-for-truncation";
+  const session = await launch(dataDir);
   try {
     const { browser } = session;
     await createBot(browser, name);
@@ -149,22 +252,43 @@ test("a bot switched in the chat box to an AI agent that isn't set up says so", 
     await browser.$(button("Skip setup")).click();
     await chipReads(browser, "Claude · Sonnet 5.5 Medium");
 
-    await browser.$(chip).click();
-    const agy = browser.$(radio("AI agent", "Antigravity"));
-    await agy.waitForDisplayed();
-    // Its CLI isn't signed in: a red dot and "Not set up", but it can still be picked.
-    await browser.waitUntil(async () => (await agy.getText()).includes("Not set up"), { timeout: 10_000 });
-    await agy.click();
-    await browser.waitUntil(async () => (await browser.$(chip).getAttribute("aria-label"))?.startsWith("AI: Antigravity · "), {
-      timeout: 10_000,
-    });
-    await browser.$('[data-testid="ai-chip-not-ready"]').waitForDisplayed({ timeout: 10_000 });
-    await browser.keys("Escape");
+    const panel = `aside[aria-label="${name} settings"]`;
+    const modelField = `//aside[@aria-label="${name} settings"]//*[normalize-space()="Claude model"]/following::input[1]`;
+    const togglePanel = async (open: boolean) => {
+      if ((await browser.$(panel).isExisting()) === open) return;
+      await browser.$('header button[title="Settings"]').click();
+      await browser.$(panel).waitForExist({ reverse: !open });
+    };
+    const setModel = async (model: string) => {
+      await togglePanel(true);
+      const field = browser.$(modelField);
+      await field.clearValue();
+      if (model) await field.setValue(model);
+      await browser.$(`//aside[@aria-label="${name} settings"]//button[normalize-space()="Save"]`).click();
+    };
 
-    await send(browser, name, "hello");
-    await waitForText(browser, "This bot runs on Antigravity, which isn't set up yet");
+    // 860 is the window's minWidth; 901 is where QA saw the overlap.
+    for (const width of [860, 901, 1198]) {
+      await browser.setWindowSize(width, 900);
+      await browser.waitUntil(async () => Math.abs((await browser.getWindowSize()).width - width) <= 2, {
+        timeout: 5_000,
+        timeoutMsg: `window never became ${width}px wide`,
+      });
+      for (const label of ["Claude · Sonnet 5.5 Medium", `Claude · ${longModel} Medium`]) {
+        await setModel(label.includes(longModel) ? longModel : "");
+        await chipReads(browser, label);
+        for (const open of [true, false]) {
+          await togglePanel(open);
+          await browser.pause(100);
+          const layout = await toolbarLayout(browser);
+          assertFits(layout, `${label}, panel ${open ? "open" : "closed"}`);
+          // The tooltip keeps the whole label; a long one is cut with an ellipsis.
+          assert.equal(await browser.$(chip).getAttribute("title"), label);
+          if (label.includes(longModel)) assert.ok(layout.textClipped, `long label not clipped at ${width}px`);
+        }
+      }
+    }
   } finally {
     await session.close();
   }
-  assert.equal(readConfig().provider, "antigravity");
 });
