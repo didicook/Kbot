@@ -26,6 +26,15 @@
 //   ending in "needs approval" first asks to run a Bash command. Both wait for
 //   the answer on stdin, like `--permission-prompt-tool stdio`.
 //
+// - Chat replies (`-p` without `--json-schema`) report usage from
+//   FAKE_CLAUDE_USAGE_FILE (a JSON file, read on every call; missing or `{}` =
+//   no usage anywhere, TASK-007). `{ "total": x }` emits a first `assistant`
+//   event with usage 1/1/1, then the reply's `assistant` event with
+//   input 1,000 + cache read x − 1,500 + cache creation 500 (sum x), and a
+//   `result.usage` that sums to x + 50,000; Kbot must read only the last
+//   `assistant` usage. `{ "assistants": [usage, ...], "result": usage }` emits
+//   those usages as they are (the last one on the reply's event).
+//
 // The prompt arrives on stdin as a stream-json user message
 // (`--input-format stream-json`).
 //
@@ -186,6 +195,24 @@ if (/ask me$/i.test(last)) {
   const answer = await ask("Bash", { command: "rm -rf build", description: "Delete the build folder" });
   reply = answer.behavior === "allow" ? "Approved, build folder deleted." : "Denied, I left it alone.";
 }
+type Usage = { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+const usageFile = process.env.FAKE_CLAUDE_USAGE_FILE;
+const usageConf: { total?: number; assistants?: Usage[]; result?: Usage } =
+  usageFile && existsSync(usageFile) ? JSON.parse(readFileSync(usageFile, "utf8")) : {};
+const usages: Usage[] =
+  usageConf.total !== undefined
+    ? [
+        { input_tokens: 1, cache_read_input_tokens: 1, cache_creation_input_tokens: 1 },
+        { input_tokens: 1000, cache_read_input_tokens: usageConf.total - 1500, cache_creation_input_tokens: 500 },
+      ]
+    : (usageConf.assistants ?? []);
+const resultUsage: Usage | undefined =
+  usageConf.total !== undefined
+    ? { input_tokens: 1000, cache_read_input_tokens: usageConf.total + 48500, cache_creation_input_tokens: 500 }
+    : usageConf.result;
+// Earlier calls of the turn: usage only, no content.
+for (const usage of usages.slice(0, -1)) out({ type: "assistant", message: { content: [], usage }, session_id: sessionId });
+const lastUsage = usages.at(-1);
 const stream = (event: object) => out({ type: "stream_event", event, session_id: sessionId });
 stream({ type: "message_start", message: { content: [] } });
 stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
@@ -193,7 +220,18 @@ for (const part of reply.match(/.{1,8}/g) ?? []) {
   stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: part } });
   await new Promise((r) => setTimeout(r, 20));
 }
-out({ type: "assistant", message: { content: [{ type: "text", text: reply }] }, session_id: sessionId });
+out({
+  type: "assistant",
+  message: { content: [{ type: "text", text: reply }], ...(lastUsage ? { usage: lastUsage } : {}) },
+  session_id: sessionId,
+});
 stream({ type: "content_block_stop", index: 0 });
 out({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } });
-out({ type: "result", subtype: "success", is_error: false, result: reply, session_id: sessionId });
+out({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: reply,
+  session_id: sessionId,
+  ...(resultUsage ? { usage: resultUsage } : {}),
+});
