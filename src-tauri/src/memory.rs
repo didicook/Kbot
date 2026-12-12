@@ -8,6 +8,10 @@
 //!   idle, on `flush_memory`). Its pure rules are unit-tested; the runtime
 //!   core (`compact_with`, `flush_with`) runs on a `Store` without Tauri. The
 //!   browser mock never compacts.
+//! - Session rotation (TASK-007, after compaction): measuring how big a
+//!   bot's CLI session is, and replacing a long one by a fresh session seeded
+//!   with `# Memory` and the last few messages. Pure rules plus a Tauri-free
+//!   core (`rotation_check`, `rotate_with`); `agent::run` drives it.
 //!
 //! All lengths are Unicode code points (`chars()`), the same as SQLite's
 //! `length()` on text and `[...text].length` in TS.
@@ -614,7 +618,6 @@ pub enum Why {
     Idle,
     Flush,
     /// Session rotation (TASK-007).
-    #[allow(dead_code)]
     Rotate,
 }
 
@@ -1239,6 +1242,186 @@ pub fn after_switch_on(app: &AppHandle, bot_id: &str) {
         // A failure is counted and logged by `flush`.
         let _ = flush(&app, &bot_id, FLUSH_TIMEOUT, Why::Flush).await;
     });
+}
+
+// Session rotation (TASK-007, PRD B.6).
+
+/// The system note a rotated turn posts once (plan A.5 step 4).
+pub fn rotated(bot_name: &str) -> String {
+    format!("Long conversation: started fresh and kept what {bot_name} remembers.")
+}
+
+/// The first line inside `<recent_conversation>`.
+pub const RECENT_HEADER: &str = "The last messages of your conversation with the user before it was refreshed, oldest first. Continue from here; what you remember is in # Memory.";
+/// Messages a rotated session gets verbatim.
+pub const RECENT_MESSAGES: usize = 6;
+/// Budget of the `<recent_conversation>` lines together (joined by `\n`), in chars.
+pub const RECENT_CHARS: usize = 4_000;
+/// The oldest message that doesn't fit whole is cut only if at least this
+/// much of the budget is left; otherwise it is left out.
+pub const RECENT_MIN_CUT: usize = 200;
+
+/// A user or agent message as `User: …`, `Bot: …` or `Bot (scheduled job): …`
+/// (the summarizer's prefixes), uncut; `None` for anything else or an empty one.
+fn said_line(message: &Message) -> Option<String> {
+    let (prefix, text) = match &message.body {
+        MessageBody::User { text } => ("User", text),
+        MessageBody::Agent { text, job: true } => ("Bot (scheduled job)", text),
+        MessageBody::Agent { text, .. } => ("Bot", text),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then(|| format!("{prefix}: {text}"))
+}
+
+/// `text` cut to `max` chars, the last of them "…".
+fn cut_to(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some(_) => format!("{}…", text.chars().take(max.saturating_sub(1)).collect::<String>()),
+        None => text.to_string(),
+    }
+}
+
+/// The `<recent_conversation>` block of a rotated turn (plan A.5 step 6), from
+/// the chat's messages before the turn, oldest first: the newest
+/// `RECENT_MESSAGES` user/agent ones whose lines (joined by `\n`) fit in
+/// `RECENT_CHARS`. Taken newest first; the oldest one that doesn't fit whole
+/// is cut to what is left (its start kept, ending "…") when at least
+/// `RECENT_MIN_CUT` is left, otherwise left out. `None` when there is nothing.
+pub fn recent_conversation(messages: &[Message]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0;
+    for line in messages.iter().rev().filter_map(said_line).take(RECENT_MESSAGES) {
+        let sep = usize::from(!lines.is_empty());
+        let left = RECENT_CHARS.saturating_sub(used + sep);
+        let len = line.chars().count();
+        if len <= left {
+            used += sep + len;
+            lines.push(line);
+            continue;
+        }
+        // The first (newest) line is always kept, cut to the whole budget.
+        if lines.is_empty() || left >= RECENT_MIN_CUT {
+            lines.push(cut_to(&line, left));
+        }
+        break;
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(format!("<recent_conversation>\n{RECENT_HEADER}\n{}\n</recent_conversation>", lines.join("\n")))
+}
+
+/// A rotated turn's prompt: the `<recent_conversation>` block, a blank line,
+/// then the normal prompt; just the prompt without a block.
+pub fn with_recent(recent: Option<&str>, prompt: String) -> String {
+    match recent {
+        Some(recent) => format!("{recent}\n\n{prompt}"),
+        None => prompt,
+    }
+}
+
+/// Tokens for `chars` characters: `ceil(chars / 3)`, the same estimate as
+/// the Memory tab's (`memoryTokens` in `src/lib/memory.ts`).
+pub fn estimate_tokens(chars: usize) -> i64 {
+    chars.div_ceil(3) as i64
+}
+
+/// A session's size after a turn (plan A.3): Claude's reported usage of the
+/// turn's last model call when there is one (absolute, replaces `base`);
+/// otherwise `base` (the size before the turn: 0 for a new session) plus
+/// the estimate of the chars the turn added. Codex and Antigravity never
+/// report a usage Kbot reads; the provider is kept so one can plug in.
+pub fn context_after_turn(provider: Provider, base: i64, usage: Option<u64>, chars: usize) -> i64 {
+    match (provider, usage) {
+        (Provider::Claude, Some(tokens)) => tokens as i64,
+        _ => base + estimate_tokens(chars),
+    }
+}
+
+/// Plan A.4 R2-R6: whether a turn that may rotate (R1, the caller's) does.
+/// `stored` is the measured size and the provider it belongs to; the
+/// threshold check is `>=` (B.9 decision 1).
+pub fn rotation_due(
+    threshold: u32,
+    memory_on: bool,
+    has_session: bool,
+    stored: (i64, Option<Provider>),
+    provider: Provider,
+    paused: bool,
+) -> bool {
+    threshold > 0 && memory_on && has_session && !paused && stored.1 == Some(provider) && stored.0 >= i64::from(threshold)
+}
+
+/// Rotation's decision for `bot` on `provider`, read from the store (lock
+/// held only for the reads): `Some(size)` when it is due (`rotation_due`).
+/// Never true for a bot whose chat isn't compacted (memory off, being set up).
+pub fn rotation_check(
+    store: &Mutex<Store>,
+    compactions: &Compactions,
+    bot: &Bot,
+    provider: Provider,
+    threshold: u32,
+) -> Result<Option<i64>, String> {
+    if !eligible(bot) {
+        return Ok(None);
+    }
+    let (has_session, stored) = {
+        let store = store.lock().unwrap();
+        (store.session_id(&bot.id, provider)?.is_some(), store.context(&bot.id)?)
+    };
+    let paused = compactions.stopped(&bot.id).is_some();
+    Ok(rotation_due(threshold, true, has_session, stored, provider, paused).then_some(stored.0))
+}
+
+/// How a rotation attempt ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rotation {
+    /// Not rotated: the flush failed or timed out (or the session couldn't
+    /// be forgotten). The old session continues; the next turn tries again.
+    Kept,
+    /// The provider's session was forgotten; the turn starts a new one with
+    /// this `<recent_conversation>` (if any) in front of its prompt.
+    Rotated(Option<String>),
+    /// Stop was pressed while memory was being saved: the flush was dropped
+    /// (nothing written, nothing counted) and the old session is kept.
+    Stopped,
+}
+
+/// The rotation core, without Tauri (plan B.3 steps 2-4): saves memory with
+/// `flush` unless `cancel` fires first, then forgets `provider`'s session and
+/// reads the `<recent_conversation>` from messages before `cutoff` (the run's
+/// start). The store lock is never held across the flush. The caller posts
+/// the note.
+pub async fn rotate_with(
+    store: &Mutex<Store>,
+    bot_id: &str,
+    provider: Provider,
+    cutoff: Option<i64>,
+    flush: impl Future<Output = Result<(), String>>,
+    cancel: &Notify,
+) -> Rotation {
+    let flushed = tokio::select! {
+        result = flush => result,
+        () = cancel.notified() => {
+            log(format!("memory {bot_id}: rotation stopped while saving memory"));
+            return Rotation::Stopped;
+        }
+    };
+    if let Err(e) = flushed {
+        log(format!("memory {bot_id}: rotation skipped, flush failed: {}", failure_reason(&e)));
+        return Rotation::Kept;
+    }
+    let store = store.lock().unwrap();
+    if let Err(e) = store.rotate_session(bot_id, provider) {
+        log(format!("memory {bot_id}: rotation skipped, couldn't forget the session: {e}"));
+        return Rotation::Kept;
+    }
+    let recent = store.recent_messages(bot_id, cutoff, RECENT_MESSAGES).unwrap_or_else(|e| {
+        log(format!("memory {bot_id}: couldn't read the recent conversation: {e}"));
+        Vec::new()
+    });
+    Rotation::Rotated(recent_conversation(&recent))
 }
 
 #[cfg(test)]
@@ -2314,3 +2497,7 @@ mod tc005_tests;
 #[cfg(test)]
 #[path = "memory_tc006_tests.rs"]
 mod tc006_tests;
+
+#[cfg(test)]
+#[path = "memory_tc007_tests.rs"]
+mod tc007_tests;

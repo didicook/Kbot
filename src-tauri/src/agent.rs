@@ -14,6 +14,7 @@ use crate::antigravity::{self, AntigravityStatus};
 use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::events;
+use crate::memory::Rotation;
 use crate::models::{
     AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
 };
@@ -224,8 +225,11 @@ pub fn compacts_after(result: &Result<Outcome, String>) -> bool {
 /// (not stopped, not failed) may then fold the chat into memory, in the
 /// background and after the bot is free again (TASK-005 T1).
 pub fn spawn(app: AppHandle, ticket: Ticket, trigger: Trigger) {
+    // A long session is refreshed before a user message or a job, never
+    // mid-task (Computer handback) (TASK-007, plan A.4 R1).
+    let may_rotate = matches!(trigger, Trigger::UserMessage(_) | Trigger::Job { .. });
     tauri::async_runtime::spawn(async move {
-        let result = run(&app, &ticket, trigger).await;
+        let result = run(&app, &ticket, trigger, may_rotate).await;
         let finished = compacts_after(&result);
         if let Err(err) = result {
             post(&app, &ticket.bot_id, MessageBody::System { text: err });
@@ -239,9 +243,10 @@ pub fn spawn(app: AppHandle, ticket: Ticket, trigger: Trigger) {
 }
 
 /// Runs one turn of `ticket.bot_id` and waits for it; errors are posted to
-/// the bot's chat like any reply.
+/// the bot's chat like any reply. Team turns never rotate the bot's session
+/// (TASK-007), though they still measure it.
 pub async fn run_turn(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Outcome {
-    match run(app, ticket, trigger).await {
+    match run(app, ticket, trigger, false).await {
         Ok(outcome) => outcome,
         Err(err) => {
             post(app, &ticket.bot_id, MessageBody::System { text: err });
@@ -250,7 +255,9 @@ pub async fn run_turn(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Out
     }
 }
 
-async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outcome, String> {
+/// `may_rotate`: the turn may replace a long session by a fresh one first
+/// (TASK-007; `spawn` decides which turns may).
+async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: bool) -> Result<Outcome, String> {
     let bot_id = ticket.bot_id.as_str();
     let state = app.state::<AppState>();
     let bot = state.store.lock().unwrap().bot(bot_id)?;
@@ -271,6 +278,19 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
 
+    // After a job's header line, before the session is read (plan B.3).
+    let recent = match may_rotate {
+        true => match rotate_if_due(app, ticket, &bot, &settings, provider).await {
+            Rotation::Stopped => {
+                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
+                return Ok(Outcome { stopped: true, ..Outcome::default() });
+            }
+            Rotation::Rotated(recent) => recent,
+            Rotation::Kept => None,
+        },
+        false => None,
+    };
+
     let new_session = || Session::New(uuid::Uuid::new_v4().to_string());
     let session = match state.store.lock().unwrap().session_id(bot_id, provider)? {
         Some(id) => Session::Resume(id),
@@ -278,7 +298,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
     };
     let resume = matches!(session, Session::Resume(_));
     let memory = turn_memory(app, &bot, provider, resume);
-    let base_prompt = prompt(&trigger, &bot.config, Local::now());
+    let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now()));
     // Recorded as seen once the CLI takes the turn (`Event::Init`).
     let seen = memory.as_ref().map(|m| m.version);
     let mut spec = RunSpec {
@@ -295,6 +315,11 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
     };
     let mut input = ticket.input.lock().await;
     let job = matches!(trigger, Trigger::Job { .. });
+    // The session's measured size before this turn (TASK-007, plan A.3).
+    let mut base = match resume {
+        true => context_base(state.store.lock().unwrap().context(bot_id), provider),
+        false => 0,
+    };
     loop {
         let mut reply = Reply::new(app, &bot, provider, job, seen);
         let cancel = ticket.cancel.clone();
@@ -312,7 +337,17 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
             state.store.lock().unwrap().set_session_id(bot_id, provider, None)?;
             spec.session = new_session();
             spec.prompt = base_prompt.clone();
+            base = 0;
             continue;
+        }
+        // Also for a stopped or failed turn, once the CLI took it (`Event::Init`).
+        if reply.started {
+            let new = matches!(spec.session, Session::New(_));
+            let chars = spec.prompt.chars().count() + if new { spec.system_prompt.chars().count() } else { 0 } + reply.chars;
+            let tokens = crate::memory::context_after_turn(provider, base, reply.usage, chars);
+            if let Err(e) = state.store.lock().unwrap().set_context(bot_id, provider, tokens) {
+                eprintln!("memory {bot_id}: saving the session size failed: {e}");
+            }
         }
         let stopped = matches!(exit, Exit::Stopped);
         if let Some(text) = exit_text(&exit, provider, bot.config.extended_tools, reply.got_result, reply.failed) {
@@ -347,6 +382,41 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         }
         return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
     }
+}
+
+/// The size a resumed session on `provider` had before this turn: the stored
+/// one if it is that provider's, else 0 (plan A.3 rule 2). A read error
+/// counts as 0.
+fn context_base(stored: Result<(i64, Option<Provider>), String>, provider: Provider) -> i64 {
+    match stored {
+        Ok((tokens, Some(p))) if p == provider => tokens,
+        _ => 0,
+    }
+}
+
+/// Session rotation (TASK-007, plan B.3): when the bot's session on
+/// `provider` is at or over "Refresh long conversations" and its memory is
+/// on, saves memory (Stop cancels it), forgets that session and posts the
+/// note. A failed flush keeps the session without a word in the chat.
+async fn rotate_if_due(app: &AppHandle, ticket: &Ticket, bot: &Bot, settings: &AppSettings, provider: Provider) -> Rotation {
+    let state = app.state::<AppState>();
+    let bot_id = bot.id.as_str();
+    let tokens = match crate::memory::rotation_check(&state.store, &state.memory, bot, provider, settings.memory_rotate_tokens) {
+        Ok(Some(tokens)) => tokens,
+        Ok(None) => return Rotation::Kept,
+        Err(e) => {
+            eprintln!("memory {bot_id}: couldn't check the session size, not rotating: {e}");
+            return Rotation::Kept;
+        }
+    };
+    let flush = crate::memory::flush(app, bot_id, crate::memory::FLUSH_TIMEOUT, crate::memory::Why::Rotate);
+    let cutoff = state.runs.started_at(bot_id);
+    let rotation = crate::memory::rotate_with(&state.store, bot_id, provider, cutoff, flush, &ticket.cancel).await;
+    if matches!(rotation, Rotation::Rotated(_)) {
+        post(app, bot_id, MessageBody::System { text: crate::memory::rotated(&bot.name) });
+        crate::store::log_memory(format!("memory {bot_id}: rotated the {} session at {tokens} tokens", provider.name()));
+    }
+    rotation
 }
 
 /// What this turn sends of the bot's memory (TASK-004): `None` when the
@@ -474,6 +544,13 @@ struct Reply<'a> {
     /// The memory version this turn was built from, recorded as seen by
     /// `provider`'s session once the CLI starts it; `None` = memory off/unread.
     seen: Option<i64>,
+    /// The CLI took the turn (`Event::Init`), so its size is measured (TASK-007).
+    started: bool,
+    /// The context size of the turn's last model call, when the CLI reports it.
+    usage: Option<u64>,
+    /// Chars the turn added to the session besides its prompt: reply texts,
+    /// tool inputs and outputs (the estimate, plan A.3).
+    chars: usize,
 }
 
 impl<'a> Reply<'a> {
@@ -496,6 +573,9 @@ impl<'a> Reply<'a> {
             failed: false,
             extended: bot.config.extended_tools,
             seen,
+            started: false,
+            usage: None,
+            chars: 0,
         }
     }
 
@@ -512,6 +592,7 @@ impl<'a> Reply<'a> {
                     self.system(claude::not_subscription_error(&api_key_source));
                     return false;
                 }
+                self.started = true;
                 let state = self.app.state::<AppState>();
                 let store = state.store.lock().unwrap();
                 if let Err(e) = store.set_session_id(self.bot_id, self.provider, Some(&session_id)) {
@@ -539,16 +620,25 @@ impl<'a> Reply<'a> {
                 None => self.current = post(self.app, self.bot_id, agent_body(delta, self.job)),
             },
             Event::Text(text) => {
+                // Each block's final text (its deltas aren't counted).
+                self.chars += text.chars().count();
                 self.set_current_text(text.clone());
                 self.text = text;
                 self.current = None;
             }
             // Its question card follows as a permission request.
-            Event::ToolUse { name, .. } if name == "AskUserQuestion" => self.close(),
+            Event::ToolUse { name, input } if name == "AskUserQuestion" => {
+                self.chars += input.to_string().chars().count();
+                self.close();
+            }
             Event::ToolUse { name, input } => {
+                self.chars += input.to_string().chars().count();
                 self.close();
                 self.system(activity(&name, &input));
             }
+            // The last one of the turn wins (TASK-007).
+            Event::Usage { context_tokens } => self.usage = Some(context_tokens),
+            Event::Output { chars } => self.chars += chars,
             Event::PermissionRequest { request_id, tool, input } => {
                 self.close();
                 if self.job {
@@ -1229,6 +1319,15 @@ mod tests {
             with_memory_update(Some(update), p),
             format!("{update}\n\n[Friday, December 11, 2026, 14:05 (UTC+07:00)]\n\nthe user's message")
         );
+    }
+
+    #[test]
+    fn context_base_is_the_same_providers_stored_size() {
+        // TASK-007, plan A.3 rule 2: another provider's count isn't carried over.
+        assert_eq!(context_base(Ok((90_000, Some(Provider::Claude))), Provider::Claude), 90_000);
+        assert_eq!(context_base(Ok((90_000, Some(Provider::Claude))), Provider::Codex), 0);
+        assert_eq!(context_base(Ok((90_000, None)), Provider::Antigravity), 0);
+        assert_eq!(context_base(Err("db".into()), Provider::Claude), 0, "a read error counts as 0");
     }
 
     #[test]
