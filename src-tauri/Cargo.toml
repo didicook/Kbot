@@ -22,9 +22,14 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.41.0", features = ["bundled"] }
+regex = "1"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-wdio-webdriver = { version = "1.5.1", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# E2E-001: turns off WebKit's hidden-window throttling in e2e builds.
+objc2 = { version = "0.6", optional = true }
 
 # https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
@@ -36,4 +41,9 @@ strip = true
 
 [features]
 # Embedded WebDriver server for `npm run test:e2e`. Never enable in shipping builds.
-e2e = ["dep:tauri-plugin-wdio-webdriver"]
+# On macOS it also keeps the app out of view while tests run (E2E-001).
+e2e = ["dep:tauri-plugin-wdio-webdriver", "dep:objc2"]
+
+[dev-dependencies]
+# Paused clock for the 60 s flush timeout test (TC-005-11).
+tokio = { version = "1", features = ["test-util"] }

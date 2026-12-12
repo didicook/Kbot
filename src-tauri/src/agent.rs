@@ -14,8 +14,12 @@ use crate::antigravity::{self, AntigravityStatus};
 use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::events;
-use crate::models::{AgentConfig, AppSettings, Bot, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday};
+use crate::memory::Rotation;
+use crate::models::{
+    AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
+};
 use crate::runs::Ticket;
+use crate::store::TurnMemory;
 use crate::AppState;
 
 pub enum Trigger {
@@ -111,6 +115,13 @@ async fn bot_binary(app: &AppHandle, settings: &AppSettings, config: &AgentConfi
     })
 }
 
+/// Overrides for a structured call. `None` = the bot's own model / effort.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsonOptions {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
 /// One-off structured call with no tools on the bot's provider and model,
 /// for onboarding helpers.
 pub async fn ask_json(
@@ -121,7 +132,21 @@ pub async fn ask_json(
     schema: Value,
     cancel: std::sync::Arc<tokio::sync::Notify>,
 ) -> Result<Value, String> {
-    structured(app, bot, system_prompt, prompt, schema, cancel, false).await
+    structured(app, bot, system_prompt, prompt, schema, cancel, false, JsonOptions::default()).await
+}
+
+/// `ask_json` with another model and/or effort (the memory summarizer,
+/// TASK-005). Still ephemeral, with no tools and no memory.
+pub async fn ask_json_with(
+    app: &AppHandle,
+    bot: &Bot,
+    system_prompt: String,
+    prompt: String,
+    schema: Value,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
+    opts: JsonOptions,
+) -> Result<Value, String> {
+    structured(app, bot, system_prompt, prompt, schema, cancel, false, opts).await
 }
 
 /// `ask_json` for a bot answering in its own role (a team lead planning or
@@ -135,9 +160,10 @@ pub async fn ask_json_as_bot(
     schema: Value,
     cancel: std::sync::Arc<tokio::sync::Notify>,
 ) -> Result<Value, String> {
-    structured(app, bot, system_prompt, prompt, schema, cancel, true).await
+    structured(app, bot, system_prompt, prompt, schema, cancel, true, JsonOptions::default()).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn structured(
     app: &AppHandle,
     bot: &Bot,
@@ -146,23 +172,12 @@ async fn structured(
     schema: Value,
     cancel: std::sync::Arc<tokio::sync::Notify>,
     as_bot: bool,
+    opts: JsonOptions,
 ) -> Result<Value, String> {
     let settings = app_settings(app);
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
-    let extended = as_bot && bot.config.extended_tools;
-    let spec = RunSpec {
-        prompt,
-        system_prompt,
-        session: Session::Ephemeral,
-        tools: json_tools(extended),
-        add_dirs: if extended { bot.config.workspace_folders.clone() } else { Vec::new() },
-        model: settings.model_for(&bot.config),
-        effort: Some(settings.effort_for(&bot.config)),
-        json_schema: Some(schema),
-        cwd: workdir(app, &bot.id),
-        extended_tools: extended,
-    };
+    let spec = json_spec(bot, &settings, system_prompt, prompt, schema, as_bot, workdir(app, &bot.id), opts);
     match provider {
         Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
         Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
@@ -170,20 +185,68 @@ async fn structured(
     }
 }
 
-/// Starts a run for `ticket.bot_id` in the background.
+/// The run of a structured call. The caller's system prompt and prompt go
+/// through as they are: these calls never get the bot's `# Memory` or a
+/// `<memory_update>` (TASK-004, TC-004-18). `opts` replaces the bot's model
+/// and/or effort.
+#[allow(clippy::too_many_arguments)]
+fn json_spec(
+    bot: &Bot,
+    settings: &AppSettings,
+    system_prompt: String,
+    prompt: String,
+    schema: Value,
+    as_bot: bool,
+    cwd: PathBuf,
+    opts: JsonOptions,
+) -> RunSpec {
+    let extended = as_bot && bot.config.extended_tools;
+    RunSpec {
+        prompt,
+        system_prompt,
+        session: Session::Ephemeral,
+        tools: json_tools(extended),
+        add_dirs: if extended { bot.config.workspace_folders.clone() } else { Vec::new() },
+        model: opts.model.or_else(|| settings.model_for(&bot.config)),
+        effort: Some(opts.effort.unwrap_or_else(|| settings.effort_for(&bot.config))),
+        json_schema: Some(schema),
+        cwd,
+        extended_tools: extended,
+    }
+}
+
+/// Whether a turn's result starts an after-turn compaction (TASK-005 T1):
+/// only a finished turn, not a stopped or failed one.
+pub fn compacts_after(result: &Result<Outcome, String>) -> bool {
+    matches!(result, Ok(outcome) if !outcome.stopped && !outcome.failed)
+}
+
+/// Starts a run for `ticket.bot_id` in the background. A turn that finished
+/// (not stopped, not failed) may then fold the chat into memory, in the
+/// background and after the bot is free again (TASK-005 T1).
 pub fn spawn(app: AppHandle, ticket: Ticket, trigger: Trigger) {
+    // A long session is refreshed before a user message or a job, never
+    // mid-task (Computer handback) (TASK-007, plan A.4 R1).
+    let may_rotate = matches!(trigger, Trigger::UserMessage(_) | Trigger::Job { .. });
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run(&app, &ticket, trigger).await {
+        let result = run(&app, &ticket, trigger, may_rotate).await;
+        let finished = compacts_after(&result);
+        if let Err(err) = result {
             post(&app, &ticket.bot_id, MessageBody::System { text: err });
         }
+        let bot_id = ticket.bot_id.clone();
         drop(ticket);
+        if finished {
+            crate::memory::after_turn(&app, &bot_id);
+        }
     });
 }
 
 /// Runs one turn of `ticket.bot_id` and waits for it; errors are posted to
-/// the bot's chat like any reply.
+/// the bot's chat like any reply. Team turns never rotate the bot's session
+/// (TASK-007), though they still measure it.
 pub async fn run_turn(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Outcome {
-    match run(app, ticket, trigger).await {
+    match run(app, ticket, trigger, false).await {
         Ok(outcome) => outcome,
         Err(err) => {
             post(app, &ticket.bot_id, MessageBody::System { text: err });
@@ -192,7 +255,9 @@ pub async fn run_turn(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Out
     }
 }
 
-async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outcome, String> {
+/// `may_rotate`: the turn may replace a long session by a fresh one first
+/// (TASK-007; `spawn` decides which turns may).
+async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: bool) -> Result<Outcome, String> {
     let bot_id = ticket.bot_id.as_str();
     let state = app.state::<AppState>();
     let bot = state.store.lock().unwrap().bot(bot_id)?;
@@ -213,14 +278,32 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
 
+    // After a job's header line, before the session is read (plan B.3).
+    let recent = match may_rotate {
+        true => match rotate_if_due(app, ticket, &bot, &settings, provider).await {
+            Rotation::Stopped => {
+                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
+                return Ok(Outcome { stopped: true, ..Outcome::default() });
+            }
+            Rotation::Rotated(recent) => recent,
+            Rotation::Kept => None,
+        },
+        false => None,
+    };
+
     let new_session = || Session::New(uuid::Uuid::new_v4().to_string());
     let session = match state.store.lock().unwrap().session_id(bot_id, provider)? {
         Some(id) => Session::Resume(id),
         None => new_session(),
     };
+    let resume = matches!(session, Session::Resume(_));
+    let memory = turn_memory(app, &bot, provider, resume);
+    let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now()));
+    // Recorded as seen once the CLI takes the turn (`Event::Init`).
+    let seen = memory.as_ref().map(|m| m.version);
     let mut spec = RunSpec {
-        prompt: prompt(&trigger, &bot.config, Local::now()),
-        system_prompt: system_prompt(&bot),
+        prompt: with_memory_update(memory.as_ref().and_then(|m| m.update.as_deref()), base_prompt.clone()),
+        system_prompt: system_prompt(&bot, memory.as_ref().map_or("", |m| m.block.as_str())),
         session,
         tools: tools(&bot.config),
         add_dirs: bot.config.workspace_folders.clone(),
@@ -232,8 +315,13 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
     };
     let mut input = ticket.input.lock().await;
     let job = matches!(trigger, Trigger::Job { .. });
+    // The session's measured size before this turn (TASK-007, plan A.3).
+    let mut base = match resume {
+        true => context_base(state.store.lock().unwrap().context(bot_id), provider),
+        false => 0,
+    };
     loop {
-        let mut reply = Reply::new(app, &bot, provider, job);
+        let mut reply = Reply::new(app, &bot, provider, job, seen);
         let cancel = ticket.cancel.clone();
         let exit = match provider {
             Provider::Claude => claude::run(&bin, &spec, cancel, Some(&mut *input), |e| reply.on_event(e)).await,
@@ -243,24 +331,30 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         reply.close();
         reply.expire_unanswered();
         let exit = exit?;
-        // The saved session is gone (e.g. the CLI's history was cleared): start over once.
+        // The saved session is gone (e.g. the CLI's history was cleared): start
+        // over once, with `# Memory` in the system prompt and no `<memory_update>`.
         if reply.session_missing && matches!(spec.session, Session::Resume(_)) {
             state.store.lock().unwrap().set_session_id(bot_id, provider, None)?;
             spec.session = new_session();
+            spec.prompt = base_prompt.clone();
+            base = 0;
             continue;
         }
+        // Also for a stopped or failed turn, once the CLI took it (`Event::Init`).
+        if reply.started {
+            let new = matches!(spec.session, Session::New(_));
+            let chars = spec.prompt.chars().count() + if new { spec.system_prompt.chars().count() } else { 0 } + reply.chars;
+            let tokens = crate::memory::context_after_turn(provider, base, reply.usage, chars);
+            if let Err(e) = state.store.lock().unwrap().set_context(bot_id, provider, tokens) {
+                eprintln!("memory {bot_id}: saving the session size failed: {e}");
+            }
+        }
         let stopped = matches!(exit, Exit::Stopped);
-        match exit {
-            Exit::Stopped if !reply.failed => {
-                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
-            }
-            Exit::Finished { success: false, stderr } if !reply.got_result => {
-                reply.failed = true;
-                let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
-                let text = format!("{} stopped unexpectedly: {detail}", provider.cli());
-                post(app, bot_id, MessageBody::System { text });
-            }
-            _ => {}
+        if let Some(text) = exit_text(&exit, provider, bot.config.extended_tools, reply.got_result, reply.failed) {
+            post(app, bot_id, MessageBody::System { text });
+        }
+        if matches!(exit, Exit::Finished { success: false, .. }) && !reply.got_result {
+            reply.failed = true;
         }
         if reply.failed {
             // Maybe signed out or switched to an API key: re-check so the UI can react.
@@ -288,6 +382,118 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Result<Outco
         }
         return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
     }
+}
+
+/// The size a resumed session on `provider` had before this turn: the stored
+/// one if it is that provider's, else 0 (plan A.3 rule 2). A read error
+/// counts as 0.
+fn context_base(stored: Result<(i64, Option<Provider>), String>, provider: Provider) -> i64 {
+    match stored {
+        Ok((tokens, Some(p))) if p == provider => tokens,
+        _ => 0,
+    }
+}
+
+/// Session rotation (TASK-007, plan B.3): when the bot's session on
+/// `provider` is at or over "Refresh long conversations" and its memory is
+/// on, saves memory (Stop cancels it), forgets that session and posts the
+/// note. A failed flush keeps the session without a word in the chat.
+async fn rotate_if_due(app: &AppHandle, ticket: &Ticket, bot: &Bot, settings: &AppSettings, provider: Provider) -> Rotation {
+    let state = app.state::<AppState>();
+    let bot_id = bot.id.as_str();
+    let tokens = match crate::memory::rotation_check(&state.store, &state.memory, bot, provider, settings.memory_rotate_tokens) {
+        Ok(Some(tokens)) => tokens,
+        Ok(None) => return Rotation::Kept,
+        Err(e) => {
+            eprintln!("memory {bot_id}: couldn't check the session size, not rotating: {e}");
+            return Rotation::Kept;
+        }
+    };
+    let flush = crate::memory::flush(app, bot_id, crate::memory::FLUSH_TIMEOUT, crate::memory::Why::Rotate);
+    let cutoff = state.runs.started_at(bot_id);
+    let rotation = crate::memory::rotate_with(&state.store, bot_id, provider, cutoff, flush, &ticket.cancel).await;
+    if matches!(rotation, Rotation::Rotated(_)) {
+        post(app, bot_id, MessageBody::System { text: crate::memory::rotated(&bot.name) });
+        crate::store::log_memory(format!("memory {bot_id}: rotated the {} session at {tokens} tokens", provider.name()));
+    }
+    rotation
+}
+
+/// What this turn sends of the bot's memory (TASK-004): `None` when the
+/// memory switch is off, or when memory can't be read (logged; the turn runs
+/// without memory and nothing is recorded, so the next turn tries again).
+fn turn_memory(app: &AppHandle, bot: &Bot, provider: Provider, resume: bool) -> Option<TurnMemory> {
+    let state = app.state::<AppState>();
+    memory_or_none(bot.config.memory, || state.store.lock().unwrap().memory_for_turn(&bot.id, provider, resume), &bot.id)
+}
+
+/// `turn_memory`'s decision: `read` runs only when memory is on, and an error
+/// counts as no memory.
+fn memory_or_none(
+    enabled: bool,
+    read: impl FnOnce() -> Result<TurnMemory, String>,
+    bot_id: &str,
+) -> Option<TurnMemory> {
+    if !enabled {
+        return None;
+    }
+    read().inspect_err(|e| eprintln!("memory {bot_id}: couldn't read it, running without memory: {e}")).ok()
+}
+
+/// A turn's prompt with the `<memory_update>` (if any) in front of it,
+/// followed by one blank line.
+pub fn with_memory_update(update: Option<&str>, prompt: String) -> String {
+    match update {
+        Some(update) => format!("{update}\n\n{prompt}"),
+        None => prompt,
+    }
+}
+
+/// The system line for how a run ended, if any: "Stopped" (unless an error
+/// was already shown), or the CLI's error when it exited without a result.
+/// Only the error gets the isolation hint (`failure_text`).
+fn exit_text(exit: &Exit, provider: Provider, extended: bool, got_result: bool, failed: bool) -> Option<String> {
+    match exit {
+        Exit::Stopped if !failed => Some("Stopped".into()),
+        Exit::Finished { success: false, stderr } if !got_result => {
+            let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
+            let text = format!("{} stopped unexpectedly: {detail}", provider.cli());
+            Some(failure_text(text, provider, extended))
+        }
+        _ => None,
+    }
+}
+
+/// The system line for a usage limit; never gets the isolation hint.
+fn usage_limit_text(resets_at: Option<i64>) -> String {
+    let when = resets_at
+        .and_then(|s| Local.timestamp_opt(s, 0).single())
+        .map(|t| format!(" It resets at {}.", t.format("%H:%M")))
+        .unwrap_or_default();
+    format!("Claude usage limit reached.{when}")
+}
+
+/// The system line for a run whose result is an error, if any. A usage limit
+/// was already announced (`usage_limit_text`), and a lost session starts over,
+/// so neither posts one. Others get the isolation hint (`failure_text`).
+fn result_error_text(provider: Provider, extended: bool, rate_limited: bool, session_missing: bool, detail: &str) -> Option<String> {
+    if rate_limited || session_missing {
+        return None;
+    }
+    Some(failure_text(format!("{} couldn't finish: {detail}", provider.name()), provider, extended))
+}
+
+/// The error line of a failed run; a bot on the user's own setup says how to run isolated.
+fn failure_text(text: String, provider: Provider, extended: bool) -> String {
+    if !extended {
+        return text;
+    }
+    let text = text.trim_end();
+    let text = text.strip_suffix('.').unwrap_or(text);
+    format!(
+        "{text}. This bot uses your own {} setup. Turn off MCP servers & tools in Edit \u{203a} Agent Info to run it isolated.",
+        provider.cli()
+    )
 }
 
 fn notify(app: &AppHandle, title: &str, body: String) {
@@ -333,17 +539,29 @@ struct Reply<'a> {
     session_missing: bool,
     rate_limited: bool,
     failed: bool,
+    /// The bot uses the user's own CLI setup: errors say how to run isolated.
+    extended: bool,
+    /// The memory version this turn was built from, recorded as seen by
+    /// `provider`'s session once the CLI starts it; `None` = memory off/unread.
+    seen: Option<i64>,
+    /// The CLI took the turn (`Event::Init`), so its size is measured (TASK-007).
+    started: bool,
+    /// The context size of the turn's last model call, when the CLI reports it.
+    usage: Option<u64>,
+    /// Chars the turn added to the session besides its prompt: reply texts,
+    /// tool inputs and outputs (the estimate, plan A.3).
+    chars: usize,
 }
 
 impl<'a> Reply<'a> {
-    fn new(app: &'a AppHandle, bot: &'a Bot, provider: Provider, job: bool) -> Self {
+    fn new(app: &'a AppHandle, bot: &'a Bot, provider: Provider, job: bool, seen: Option<i64>) -> Self {
         Self {
             app,
             bot_id: &bot.id,
             bot_name: &bot.name,
             provider,
             job,
-            notify: job &&bot.config.schedule.as_ref().is_some_and(|s| s.notify),
+            notify: job && bot.config.schedule.as_ref().is_some_and(|s| s.notify),
             asked: Vec::new(),
             current: None,
             dirty: false,
@@ -353,6 +571,11 @@ impl<'a> Reply<'a> {
             session_missing: false,
             rate_limited: false,
             failed: false,
+            extended: bot.config.extended_tools,
+            seen,
+            started: false,
+            usage: None,
+            chars: 0,
         }
     }
 
@@ -369,15 +592,23 @@ impl<'a> Reply<'a> {
                     self.system(claude::not_subscription_error(&api_key_source));
                     return false;
                 }
-                let store = self.app.state::<AppState>();
-                if let Err(e) = store.store.lock().unwrap().set_session_id(self.bot_id, self.provider, Some(&session_id)) {
+                self.started = true;
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().unwrap();
+                if let Err(e) = store.set_session_id(self.bot_id, self.provider, Some(&session_id)) {
                     eprintln!("saving session failed: {e}");
+                }
+                // The CLI took this turn: its session has now seen this memory.
+                if let Some(version) = self.seen
+                    && let Err(e) = store.set_memory_injected(self.bot_id, self.provider, version)
+                {
+                    eprintln!("memory {}: recording what the session saw failed: {e}", self.bot_id);
                 }
             }
             Event::TextStart => self.close(),
             Event::TextDelta(delta) => match &mut self.current {
                 Some(message) => {
-                    if let MessageBody::Agent { text } = &mut message.body {
+                    if let MessageBody::Agent { text, .. } = &mut message.body {
                         text.push_str(&delta);
                     }
                     self.dirty = true;
@@ -386,19 +617,28 @@ impl<'a> Reply<'a> {
                         self.last_emit = Instant::now();
                     }
                 }
-                None => self.current = post(self.app, self.bot_id, MessageBody::Agent { text: delta }),
+                None => self.current = post(self.app, self.bot_id, agent_body(delta, self.job)),
             },
             Event::Text(text) => {
+                // Each block's final text (its deltas aren't counted).
+                self.chars += text.chars().count();
                 self.set_current_text(text.clone());
                 self.text = text;
                 self.current = None;
             }
             // Its question card follows as a permission request.
-            Event::ToolUse { name, .. } if name == "AskUserQuestion" => self.close(),
+            Event::ToolUse { name, input } if name == "AskUserQuestion" => {
+                self.chars += input.to_string().chars().count();
+                self.close();
+            }
             Event::ToolUse { name, input } => {
+                self.chars += input.to_string().chars().count();
                 self.close();
                 self.system(activity(&name, &input));
             }
+            // The last one of the turn wins (TASK-007).
+            Event::Usage { context_tokens } => self.usage = Some(context_tokens),
+            Event::Output { chars } => self.chars += chars,
             Event::PermissionRequest { request_id, tool, input } => {
                 self.close();
                 if self.job {
@@ -417,11 +657,7 @@ impl<'a> Reply<'a> {
             }
             Event::RateLimited { resets_at } => {
                 self.rate_limited = true;
-                let when = resets_at
-                    .and_then(|s| Local.timestamp_opt(s, 0).single())
-                    .map(|t| format!(" It resets at {}.", t.format("%H:%M")))
-                    .unwrap_or_default();
-                self.system(format!("Claude usage limit reached.{when}"));
+                self.system(usage_limit_text(resets_at));
             }
             Event::Result { is_error, text, errors, .. } => {
                 self.got_result = true;
@@ -429,9 +665,11 @@ impl<'a> Reply<'a> {
                     self.failed = true;
                     if errors.iter().any(|e| e.starts_with(codex::SESSION_MISSING)) {
                         self.session_missing = true;
-                    } else if !self.rate_limited {
-                        let detail = text.filter(|t| !t.is_empty()).unwrap_or_else(|| errors.join("; "));
-                        self.system(format!("{} couldn't finish: {detail}", self.provider.name()));
+                    }
+                    let detail = text.filter(|t| !t.is_empty()).unwrap_or_else(|| errors.join("; "));
+                    let line = result_error_text(self.provider, self.extended, self.rate_limited, self.session_missing, &detail);
+                    if let Some(line) = line {
+                        self.system(line);
                     }
                 }
             }
@@ -441,12 +679,13 @@ impl<'a> Reply<'a> {
 
     /// Saves `text` into the streaming bubble, or posts it if there is none.
     fn set_current_text(&mut self, text: String) {
+        let job = self.job;
         match self.current.take() {
             Some(message) => {
                 let result = self.app.state::<AppState>().store.lock().unwrap().update_message(
                     self.bot_id,
                     &message.id,
-                    |m| m.body = MessageBody::Agent { text },
+                    |m| m.body = agent_body(text, job),
                 );
                 match result {
                     Ok(message) => events::message(self.app, self.bot_id, message),
@@ -454,7 +693,7 @@ impl<'a> Reply<'a> {
                 }
             }
             None => {
-                post(self.app, self.bot_id, MessageBody::Agent { text });
+                post(self.app, self.bot_id, agent_body(text, self.job));
             }
         }
         self.dirty = false;
@@ -480,13 +719,18 @@ impl<'a> Reply<'a> {
     /// Ends the current bubble, saving any streamed text that wasn't saved yet.
     fn close(&mut self) {
         if self.dirty
-            && let Some(MessageBody::Agent { text }) = self.current.as_ref().map(|m| m.body.clone())
+            && let Some(MessageBody::Agent { text, .. }) = self.current.as_ref().map(|m| m.body.clone())
         {
             self.set_current_text(text);
         }
         self.current = None;
         self.dirty = false;
     }
+}
+
+/// A reply bubble; a scheduled job's (or Run now's) is marked `job` (TASK-005).
+fn agent_body(text: String, job: bool) -> MessageBody {
+    MessageBody::Agent { text, job }
 }
 
 /// The chat card for a tool Claude Code asks about (see `MessageBody::Permission`).
@@ -576,8 +820,12 @@ fn json_tools(extended: bool) -> Tools {
 /// The bot's system prompt. Claude Code keeps a session's first system
 /// prompt on `--resume`, so changing the config must start a new session
 /// (see `commands::update_bot_config`), and anything that changes per turn,
-/// like the time, goes into the prompt instead.
-pub fn system_prompt(bot: &Bot) -> String {
+/// like the time, goes into the prompt instead. `memory_block` is the bot's
+/// `# Memory` section (`Store::memory_for_turn`, or `""`); it goes before
+/// `# Access` when the memory switch is on and the block isn't empty. Memory
+/// changed later reaches a live session as a `<memory_update>` in the prompt
+/// (`with_memory_update`).
+pub fn system_prompt(bot: &Bot, memory_block: &str) -> String {
     let config = &bot.config;
     let mut s = format!(
         "You are {name}, a personal agent the user built in Kbot, a desktop app. You talk with the user in a chat window.\n\n",
@@ -609,6 +857,10 @@ pub fn system_prompt(bot: &Bot) -> String {
                 every = describe_every(n),
             ),
         };
+    }
+    if config.memory && !memory_block.trim().is_empty() {
+        s += "\n";
+        s += memory_block;
     }
     s += "\n# Access\n\n";
     s += "You can use all of your tools without asking: run shell commands, and read, create and change files anywhere on this computer. \
@@ -721,6 +973,56 @@ mod tests {
     use crate::models::{Avatar, BotIcon, Schedule, SetupState};
     use chrono::FixedOffset;
 
+    #[test]
+    fn failure_text_points_to_isolated_mode() {
+        let hint = "Turn off MCP servers & tools in Edit \u{203a} Agent Info to run it isolated.";
+        let text = "Claude Code stopped unexpectedly: bad MCP config".to_string();
+        assert_eq!(failure_text(text.clone(), Provider::Claude, false), text, "isolated bots keep the line as is");
+        assert_eq!(
+            failure_text(text, Provider::Claude, true),
+            format!("Claude Code stopped unexpectedly: bad MCP config. This bot uses your own Claude Code setup. {hint}")
+        );
+        let codex = failure_text("Codex couldn't finish: hook failed.".into(), Provider::Codex, true);
+        assert_eq!(codex, format!("Codex couldn't finish: hook failed. This bot uses your own Codex setup. {hint}"));
+        assert!(!codex.contains(".."));
+        let agy = failure_text("Antigravity couldn't finish: x".into(), Provider::Antigravity, true);
+        assert!(agy.contains("This bot uses your own Antigravity setup."));
+        assert!(!agy.contains('\n'), "system messages are one line");
+    }
+
+    #[test]
+    fn hint_only_on_errors_not_stops_or_usage_limits() {
+        const HINT: &str = "This bot uses your own";
+        // TC-008-19 row 5: a stopped run of a bot on the user's own setup says only "Stopped".
+        assert_eq!(exit_text(&Exit::Stopped, Provider::Claude, true, false, false).as_deref(), Some("Stopped"));
+        assert_eq!(exit_text(&Exit::Stopped, Provider::Claude, true, false, true), None, "an error was already shown");
+        // TC-008-19 row 6: a usage limit gets no hint, and the error result after it posts nothing.
+        let limit = usage_limit_text(None);
+        assert_eq!(limit, "Claude usage limit reached.");
+        assert!(!limit.contains(HINT));
+        assert!(usage_limit_text(Some(0)).starts_with("Claude usage limit reached. It resets at "));
+        assert!(!usage_limit_text(Some(0)).contains(HINT));
+        assert_eq!(result_error_text(Provider::Claude, true, true, false, "limit"), None);
+        assert_eq!(result_error_text(Provider::Codex, true, false, true, "gone"), None, "a lost session starts over");
+        // Errors do get it (rows 1-4), through both paths.
+        let crashed = Exit::Finished { success: false, stderr: "bad MCP config\n\n".into() };
+        let line = exit_text(&crashed, Provider::Claude, true, false, false).unwrap();
+        assert!(line.starts_with("Claude Code stopped unexpectedly: bad MCP config. This bot uses your own Claude Code setup."));
+        assert_eq!(
+            exit_text(&crashed, Provider::Claude, false, false, false).as_deref(),
+            Some("Claude Code stopped unexpectedly: bad MCP config")
+        );
+        assert_eq!(exit_text(&crashed, Provider::Claude, true, true, false), None, "the result already said it");
+        let ok = Exit::Finished { success: true, stderr: String::new() };
+        assert_eq!(exit_text(&ok, Provider::Claude, true, false, false), None);
+        let line = result_error_text(Provider::Antigravity, true, false, false, "hook failed").unwrap();
+        assert!(line.starts_with("Antigravity couldn't finish: hook failed. This bot uses your own Antigravity setup."));
+        assert_eq!(
+            result_error_text(Provider::Claude, false, false, false, "hook failed").as_deref(),
+            Some("Claude couldn't finish: hook failed")
+        );
+    }
+
     fn bot(config: AgentConfig) -> Bot {
         Bot {
             id: "b".into(),
@@ -781,27 +1083,259 @@ mod tests {
             }),
             workspace_folders: vec!["/Users/me/notes".into()],
             ..AgentConfig::default()
-        }));
+        }), "");
         assert!(prompt.starts_with("You are Morning Bot"));
         assert!(prompt.contains("Summarize AI news."));
         assert!(prompt.contains("Every day (weekdays) at 08:00"));
         assert!(prompt.contains("- /Users/me/notes"));
         assert!(prompt.contains("You cannot access the web."));
-        assert!(system_prompt(&bot(AgentConfig::default())).contains("No specific instructions yet"));
+        assert!(system_prompt(&bot(AgentConfig::default()), "").contains("No specific instructions yet"));
         let interval = system_prompt(&bot(AgentConfig {
             schedule: Some(Schedule { every_minutes: Some(15), task: "Check the build".into(), ..Schedule::default() }),
             ..AgentConfig::default()
-        }));
+        }), "");
         assert!(interval.contains("Every 15 min (every day) you run this task"));
         assert!(interval.contains("Check the build"));
         let dated = |monthly| {
             system_prompt(&bot(AgentConfig {
                 schedule: Some(Schedule { monthly, task: "Pay rent".into(), ..Schedule::on_date(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()) }),
                 ..AgentConfig::default()
-            }))
+            }), "")
         };
         assert!(dated(false).contains("Once on Sun, Nov 1, 2026 at 08:00 local time you run this task"));
         assert!(dated(true).contains("Monthly on the 1st at 08:00 local time you run this task"));
+    }
+
+    fn memory_block() -> String {
+        use crate::models::{Memory, MemoryItem, MemoryKind, MemorySource};
+        let item = MemoryItem {
+            id: "m1".into(),
+            kind: MemoryKind::Preference,
+            text: "Answer in Vietnamese, keep it short.".into(),
+            source: MemorySource::User,
+            pinned: false,
+            importance: 2,
+            created_at: 0,
+            updated_at: 0,
+        };
+        crate::memory::block(&Memory { items: vec![item], ..Memory::default() })
+    }
+
+    #[test]
+    fn system_prompt_puts_memory_before_access() {
+        let block = memory_block();
+        let plain = bot(AgentConfig { instructions: "Be kind.".into(), ..AgentConfig::default() });
+        let s = system_prompt(&plain, &block);
+        assert!(s.contains(&block));
+        let at = |h: &str| s.find(h).unwrap_or_else(|| panic!("{h} missing"));
+        assert!(at("# Instructions") < at("# Memory") && at("# Memory") < at("# Access"));
+        assert!(s.contains("Be kind.\n\n# Memory\nWhat you remember from earlier conversations with this user."));
+        assert!(s.contains("\n\n## Facts\n- (preference) Answer in Vietnamese, keep it short.\n\n# Access\n\n"));
+        assert!(!s.contains("\n\n\n"), "exactly one blank line between sections");
+        // With a schedule: after the job section.
+        let scheduled = bot(AgentConfig {
+            schedule: Some(Schedule { task: "Brief me".into(), ..Schedule::default() }),
+            ..AgentConfig::default()
+        });
+        let s = system_prompt(&scheduled, &block);
+        assert!(s.find("# Daily job").unwrap() < s.find("# Memory").unwrap());
+        assert!(s.contains("about a result.\n\n# Memory\n"));
+        assert!(s.find("# Memory").unwrap() < s.find("# Access").unwrap());
+        assert!(!s.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn system_prompt_without_memory_is_unchanged() {
+        let config = AgentConfig { instructions: "Be kind.".into(), ..AgentConfig::default() };
+        let without = system_prompt(&bot(config.clone()), "");
+        assert!(!without.contains("# Memory"));
+        assert!(without.contains("Be kind.\n\n# Access\n\n"));
+        assert_eq!(system_prompt(&bot(config.clone()), "  \n"), without);
+        // The memory switch off: no # Memory even if a block is passed.
+        let off = bot(AgentConfig { memory: false, ..config });
+        assert_eq!(system_prompt(&off, &memory_block()), system_prompt(&off, ""));
+        assert!(!system_prompt(&off, &memory_block()).contains("# Memory"));
+    }
+
+    #[test]
+    fn json_calls_never_carry_memory() {
+        // TC-004-18: a bot with memory on and a non-empty # Memory block.
+        let block = memory_block();
+        let with_memory = bot(AgentConfig {
+            instructions: "Be kind.".into(),
+            extended_tools: true,
+            workspace_folders: vec!["/Users/me/notes".into()],
+            ..AgentConfig::default()
+        });
+        assert!(with_memory.config.memory);
+        assert!(system_prompt(&with_memory, &block).contains("# Memory"), "its chat turns do get memory");
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        let system = "You help a user set up a personal AI agent.".to_string();
+        let prompt = "Agent name: Morning Bot".to_string();
+        let schema = serde_json::json!({"type": "object"});
+        // `as_bot` false = `ask_json`, true = `ask_json_as_bot`.
+        for as_bot in [false, true] {
+            let spec = json_spec(
+                &with_memory,
+                &settings,
+                system.clone(),
+                prompt.clone(),
+                schema.clone(),
+                as_bot,
+                "/tmp/b".into(),
+                JsonOptions::default(),
+            );
+            assert_eq!(spec.system_prompt, system, "as_bot={as_bot}");
+            assert_eq!(spec.prompt, prompt, "as_bot={as_bot}");
+            assert!(!spec.system_prompt.contains("# Memory") && !spec.system_prompt.contains(crate::memory::BLOCK_HEADER));
+            assert!(!spec.system_prompt.contains("What you remember from earlier conversations"));
+            assert!(!spec.prompt.contains("<memory_update>"));
+            assert_eq!(spec.session, Session::Ephemeral);
+            assert_eq!(spec.extended_tools, as_bot);
+            // Nor anywhere in the CLI's arguments.
+            let args = spec.args().join("\n");
+            assert!(!args.contains("# Memory") && !args.contains("What you remember from earlier conversations"), "{args}");
+        }
+    }
+
+    /// TASK-002 AC-2.2: `ask_json_as_bot` (team planning, reviews and the
+    /// final reply on the lead) builds its spec with `as_bot = true` and
+    /// default options, so it runs on the bot's own model and effort: a pick
+    /// in the team chat's AI chip applies to the next team request. With no
+    /// AI fields of its own, the bot follows Kbot Settings.
+    #[test]
+    fn as_bot_json_spec_uses_the_bots_own_model_and_effort() {
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        assert_eq!((settings.default_model.as_str(), settings.effort), ("claude-sonnet-5-5", Effort::Medium));
+        let schema = serde_json::json!({"type": "object", "properties": {"tasks": {"type": "array"}}});
+        let spec = |bot: &Bot| {
+            json_spec(bot, &settings, "sys".into(), "p".into(), schema.clone(), true, "/tmp/b".into(), JsonOptions::default())
+        };
+        let at = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+
+        // The lead's own choice: Opus 5.5, high.
+        let lead = bot(AgentConfig {
+            model: Some("claude-opus-5-5".into()),
+            effort: Some(Effort::High),
+            ..AgentConfig::default()
+        });
+        let s = spec(&lead);
+        assert_eq!((s.model.as_deref(), s.effort), (Some("claude-opus-5-5"), Some(Effort::High)));
+        let args = s.args();
+        assert_eq!(at(&args, "--model").as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(at(&args, "--effort").as_deref(), Some("high"));
+        assert!(at(&args, "--json-schema").is_some_and(|v| v.contains("\"tasks\"")));
+
+        // All AI fields None: Kbot Settings (Sonnet 5.5, medium).
+        let follows = bot(AgentConfig::default());
+        let s = spec(&follows);
+        assert_eq!((s.model.as_deref(), s.effort), (Some("claude-sonnet-5-5"), Some(Effort::Medium)));
+        let args = s.args();
+        assert_eq!(at(&args, "--model").as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(at(&args, "--effort").as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn json_options_override_model_and_effort() {
+        let mut settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        settings.effort = Effort::High;
+        let schema = serde_json::json!({"type": "object"});
+        let spec = |bot: &Bot, opts: JsonOptions| {
+            json_spec(bot, &settings, "sys".into(), "p".into(), schema.clone(), false, "/tmp/b".into(), opts)
+        };
+        let claude = bot(AgentConfig { model: Some("claude-opus-5-5".into()), ..AgentConfig::default() });
+        // Default options: the bot's model and effort (onboarding, /setup, team planning).
+        let plain = spec(&claude, JsonOptions::default());
+        assert_eq!((plain.model.as_deref(), plain.effort), (Some("claude-opus-5-5"), Some(Effort::High)));
+        // The summarizer on Claude: Haiku, low.
+        let haiku = JsonOptions { model: Some(crate::memory::SUMMARIZER_MODEL.into()), effort: Some(Effort::Low) };
+        let s = spec(&claude, haiku);
+        assert_eq!((s.model.as_deref(), s.effort), (Some("claude-haiku-5-5"), Some(Effort::Low)));
+        let args = s.args();
+        let at = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(at("--model").as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(at("--effort").as_deref(), Some("low"));
+        assert!(at("--json-schema").is_some() && !args.contains(&"--resume".to_string()));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert_eq!((s.session, s.tools, s.add_dirs.len()), (Session::Ephemeral, Tools::None, 0));
+        // Codex / Antigravity: no model override, so the bot's model; effort low.
+        for provider in [Provider::Codex, Provider::Antigravity] {
+            let other = bot(AgentConfig {
+                provider: Some(provider),
+                codex_model: Some("gpt-x".into()),
+                antigravity_model: Some("gem-y".into()),
+                ..AgentConfig::default()
+            });
+            let s = spec(&other, JsonOptions { model: None, effort: Some(Effort::Low) });
+            let want = if provider == Provider::Codex { "gpt-x" } else { "gem-y" };
+            assert_eq!((s.model.as_deref(), s.effort), (Some(want), Some(Effort::Low)));
+        }
+    }
+
+    /// TC-005-18: the summarizer's model per provider, through
+    /// `memory::summarizer_options` (what `memory::ask` passes) and the CLI
+    /// spec: Haiku on Claude, the bot's own model on Codex and Antigravity;
+    /// effort low, JSON schema, ephemeral session, no tools, no resume.
+    #[test]
+    fn tc_005_18_summarizer_model_per_provider() {
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        let schema = serde_json::json!({"type": "object"});
+        let rows = [
+            (Provider::Claude, AgentConfig { model: Some("claude-opus-5-5".into()), ..AgentConfig::default() }, "claude-haiku-5-5"),
+            (Provider::Codex, AgentConfig { provider: Some(Provider::Codex), codex_model: Some("gpt-x".into()), ..AgentConfig::default() }, "gpt-x"),
+            (
+                Provider::Antigravity,
+                AgentConfig { provider: Some(Provider::Antigravity), antigravity_model: Some("agy-y".into()), ..AgentConfig::default() },
+                "agy-y",
+            ),
+        ];
+        for (provider, config, want) in rows {
+            let b = bot(config);
+            assert_eq!(settings.provider_for(&b.config), provider);
+            let opts = crate::memory::summarizer_options(settings.provider_for(&b.config));
+            let s = json_spec(&b, &settings, "sys".into(), "p".into(), schema.clone(), false, "/tmp/b".into(), opts);
+            assert_eq!((s.model.as_deref(), s.effort), (Some(want), Some(Effort::Low)), "{provider:?}");
+            assert!(s.json_schema.is_some());
+            assert_eq!((s.session, s.tools, s.add_dirs.len()), (Session::Ephemeral, Tools::None, 0), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn job_replies_are_marked() {
+        assert!(matches!(agent_body("r".into(), true), MessageBody::Agent { job: true, .. }));
+        let chat = serde_json::to_value(agent_body("r".into(), false)).unwrap();
+        assert_eq!(chat, serde_json::json!({"type": "agent", "text": "r"}), "no job key on a chat reply");
+        let job = serde_json::to_value(agent_body("r".into(), true)).unwrap();
+        assert_eq!(job, serde_json::json!({"type": "agent", "text": "r", "job": true}));
+    }
+
+    #[test]
+    fn memory_update_goes_in_front_of_the_prompt() {
+        let now = FixedOffset::east_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 11, 14, 5, 0).unwrap();
+        let p = prompt(&Trigger::UserMessage("the user's message".into()), &AgentConfig::default(), now);
+        assert_eq!(with_memory_update(None, p.clone()), p);
+        let update = "<memory_update>\nThe user cleared what you remember. Don't rely on the earlier # Memory section any more.\n</memory_update>";
+        assert_eq!(
+            with_memory_update(Some(update), p),
+            format!("{update}\n\n[Friday, December 11, 2026, 14:05 (UTC+07:00)]\n\nthe user's message")
+        );
+    }
+
+    #[test]
+    fn context_base_is_the_same_providers_stored_size() {
+        // TASK-007, plan A.3 rule 2: another provider's count isn't carried over.
+        assert_eq!(context_base(Ok((90_000, Some(Provider::Claude))), Provider::Claude), 90_000);
+        assert_eq!(context_base(Ok((90_000, Some(Provider::Claude))), Provider::Codex), 0);
+        assert_eq!(context_base(Ok((90_000, None)), Provider::Antigravity), 0);
+        assert_eq!(context_base(Err("db".into()), Provider::Claude), 0, "a read error counts as 0");
+    }
+
+    #[test]
+    fn memory_read_errors_run_without_memory() {
+        assert_eq!(memory_or_none(true, || Err("boom".into()), "b"), None);
+        assert_eq!(memory_or_none(false, || panic!("not read when off"), "b"), None);
+        let turn = TurnMemory { version: 3, block: "# Memory\n".into(), update: None };
+        assert_eq!(memory_or_none(true, || Ok(turn.clone()), "b"), Some(turn));
     }
 
     #[test]

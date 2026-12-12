@@ -384,6 +384,12 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         ("item.started", "web_search") => {
             vec![Event::ToolUse { name: "WebSearch".into(), input: json!({"query": str_at(&item, "/query")}) }]
         }
+        // The command's output went back into the session: counted into the
+        // size estimate (TASK-007).
+        ("item.completed", "command_execution") => {
+            let chars = str_at(&item, "/aggregated_output").map_or(0, |o| o.chars().count());
+            if chars == 0 { Vec::new() } else { vec![Event::Output { chars }] }
+        }
         ("item.completed", "file_change") => item
             .get("changes")
             .and_then(Value::as_array)
@@ -395,6 +401,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         ("item.completed", "agent_message") => {
             str_at(&item, "/text").filter(|t| !t.trim().is_empty()).map(Event::Text).into_iter().collect()
         }
+        // `turn.completed.usage` is not the session's size (TASK-007, plan
+        // B.6): `exec --json` builds it from Codex's running total over every
+        // model call of the thread, and its `input_tokens` already include
+        // `cached_input_tokens`. So no `Event::Usage`: Codex sessions are
+        // measured by the char estimate (`memory::context_after_turn`).
         ("turn.completed", _) => vec![Event::Result { is_error: false, text: None, errors: Vec::new(), structured: None }],
         ("turn.failed", _) => vec![Event::Result {
             is_error: true,
@@ -652,9 +663,26 @@ model = "not-top-level"
         assert_eq!(events, [
             Event::Init { session_id: "019a-thread".into(), api_key_source: "none".into() },
             Event::ToolUse { name: "Bash".into(), input: json!({"command": "cat note.txt"}) },
+            Event::Output { chars: 6 },
             Event::Text("The note says hello.".into()),
             Event::Result { is_error: false, text: None, errors: Vec::new(), structured: None },
         ]);
+    }
+
+    #[test]
+    fn turn_usage_is_not_the_session_size() {
+        // `turn.completed.usage` is Codex's running total, not the context size (plan B.6).
+        let done = r#"{"type":"turn.completed","usage":{"input_tokens":46333,"cached_input_tokens":40000,"output_tokens":120}}"#;
+        assert_eq!(parse_line(done), [Event::Result { is_error: false, text: None, errors: Vec::new(), structured: None }]);
+        let ran = r#"{"type":"item.completed","item":{"id":"i","type":"command_execution","command":"/bin/zsh -lc 'echo hello'","aggregated_output":"hello\n","exit_code":0,"status":"completed"}}"#;
+        assert_eq!(parse_line(ran), [Event::Output { chars: 6 }]);
+        let started = r#"{"type":"item.started","item":{"id":"i","type":"command_execution","command":"/bin/zsh -lc 'echo hello'","aggregated_output":"","status":"in_progress"}}"#;
+        assert_eq!(parse_line(started), [Event::ToolUse { name: "Bash".into(), input: json!({"command": "echo hello"}) }]);
+        // Output is counted in chars, not bytes; an empty output adds nothing.
+        let vi = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"Xin chào"}}"#;
+        assert_eq!(parse_line(vi), [Event::Output { chars: 8 }]);
+        let empty = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":""}}"#;
+        assert!(parse_line(empty).is_empty());
     }
 
     #[test]
@@ -674,5 +702,18 @@ model = "not-top-level"
         assert_eq!(shell_command(&quoted), "echo 'hi'");
         assert_eq!(shell_command(&json!({"command": ["bash", "-lc", "ls"]})), "ls");
         assert!(parse_line("Reading prompt from stdin...").is_empty());
+    }
+    #[test]
+    fn memory_reaches_developer_instructions() {
+        let mut spec = spec();
+        spec.system_prompt = "You are Bot.\n\n# Memory\nWhat you remember from earlier conversations with this user. It can be out of date: if the user says otherwise, the user is right.\n\n## Facts\n- (preference) Always answer in Vietnamese.\n\n# Access\n\nAll tools.".to_string();
+        let want = format!("developer_instructions={}", Value::String(spec.system_prompt.clone()));
+        for session in [Session::New("x".into()), Session::Resume("t1".into())] {
+            spec.session = session;
+            let args = args(&spec, None);
+            let value = args.iter().find(|a| a.starts_with("developer_instructions=")).unwrap();
+            assert_eq!(value, &want);
+            assert!(value.contains(r"\n# Memory\n") && value.contains("- (preference) Always answer in Vietnamese."));
+        }
     }
 }

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, contextMenu, createBot, launch, send, waitForText } from "./app.ts";
+import { type Browser, button, contextMenu, createBot, launch, send, waitForRunEnd, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -112,8 +112,6 @@ test("Antigravity is picked in Settings, then a new bot is set up and chats thro
     await browser.$(button("Chat with me")).click();
     await waitForText(browser, "Describe what I should do.");
     await send(browser, name, "Help me plan my week");
-    await waitForText(browser, "Should I be able to search the web?");
-    await browser.$(button("Yes")).click();
     await waitForText(browser, "Any folders I should look into?");
     await browser.$(button("Skip")).click();
     await waitForText(browser, "Which topics matter most to you?");
@@ -143,14 +141,18 @@ test("Antigravity is picked in Settings, then a new bot is set up and chats thro
   assert.equal(runs.length, 4, "clarifying question, instructions, two chat replies");
   for (const { args } of runs) {
     assert.ok(args.includes("--dangerously-skip-permissions"));
-    assert.ok(args.includes("--disable-slash-commands"), "bots run without the user's own setup");
     assert.equal(at(args, "--output-format"), "stream-json");
     assert.equal(at(args, "--input-format"), "stream-json");
     assert.equal(at(args, "--model"), "gemini-4-neon");
     assert.equal(at(args, "--effort"), "medium");
   }
   const [questions, instructions, first, second] = runs;
+  // New bots use your own Antigravity setup; onboarding helpers still run isolated.
+  for (const chat of [first, second]) {
+    assert.ok(!chat.args.includes("--disable-slash-commands"), "new bots use your own Antigravity setup");
+  }
   for (const helper of [questions, instructions]) {
+    assert.ok(helper.args.includes("--disable-slash-commands"), "onboarding helpers run isolated");
     assert.ok(at(helper.args, "--json-schema"), "onboarding helpers answer in JSON");
     assert.equal(at(helper.args, "--conversation"), undefined, "onboarding helpers don't resume");
   }
@@ -205,6 +207,7 @@ test("a bot runs on its own Antigravity model while Kbot stays on Claude, and a 
     await browser.$(button("Skip setup")).click();
     await send(browser, name, "on claude");
     await waitForText(browser, "Fake reply to: on claude");
+    await waitForRunEnd(browser);
 
     await contextMenu(browser, name, "Edit");
     await browser.$(dialog).waitForDisplayed();
@@ -224,6 +227,7 @@ test("a bot runs on its own Antigravity model while Kbot stays on Claude, and a 
     rmSync(sessions);
     await send(browser, name, "after the purge");
     await waitForText(browser, "Agy reply to: after the purge");
+    await waitForRunEnd(browser);
 
     // Back to Kbot Settings (Claude): the Claude conversation goes on.
     await contextMenu(browser, name, "Edit");

@@ -3,6 +3,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { remote } from "webdriverio";
 
@@ -20,6 +21,22 @@ export const FAKE_CLAUDE = join(import.meta.dirname, "fake-claude.ts");
 export const FAKE_AGY = join(import.meta.dirname, "fake-agy.ts");
 
 /**
+ * A summarizer reply (fake-claude's FAKE_CLAUDE_MEMORY) that changes nothing:
+ * an empty summary keeps the current one and no ops leave the facts, so only
+ * the watermark moves (no version bump, no revision). Clear History saves
+ * memory first (TASK-006), so suites that clear a chat but don't test memory
+ * use it.
+ */
+export const NOOP_SUMMARIZER = { mode: "ok", ops: { summary: "", add: [], update: [], remove: [] } };
+
+/** Writes `NOOP_SUMMARIZER` into `dataDir` and returns the env that points fake-claude at it. */
+export function noopSummarizer(dataDir: string): Record<string, string> {
+  const file = join(dataDir, "fake-memory-noop.json");
+  writeFileSync(file, JSON.stringify(NOOP_SUMMARIZER));
+  return { FAKE_CLAUDE_MEMORY: file };
+}
+
+/**
  * Starts the app with its database in `dataDir` and opens a WebDriver session
  * to its window. Claude Code is replaced by `fake-claude.ts`; `env` adds or
  * overrides variables (e.g. FAKE_CLAUDE_STATE). Antigravity's `agy` is replaced
@@ -34,6 +51,9 @@ export async function launch(dataDir: string, env: Record<string, string> = {}) 
       KBOT_CLAUDE_BIN: FAKE_CLAUDE,
       // Never the user's real `agy`, even in tests that don't pick Antigravity.
       KBOT_AGY_BIN: FAKE_AGY,
+      // No background memory updates (TASK-005) unless a test asks for them:
+      // they would add summarizer calls and memory changes to other suites.
+      KBOT_MEMORY_AUTO: "0",
       ...env,
     },
     stdio: "inherit",
@@ -62,19 +82,42 @@ export async function launch(dataDir: string, env: Record<string, string> = {}) 
 
 export type Browser = Awaited<ReturnType<typeof launch>>["browser"];
 
+/**
+ * Tells the app its window has focus, as when the user is looking at it.
+ * The e2e build never becomes the active app (E2E-001), so the page never gets
+ * OS focus: `useWindowFocused` stays false and nothing counts as "viewing".
+ * Tests about what the user sees as it comes in (unread) call this first.
+ */
+export async function focusWindow(browser: Browser) {
+  await browser.execute(() => window.dispatchEvent(new Event("focus")));
+}
+
 export const sidebarRow = (name: string) => `//nav//button[.//p[normalize-space()="${name}"]]`;
 
 /** Right-clicks the bot in the sidebar and picks `item` from its context menu. */
 export async function contextMenu(browser: Browser, name: string, item: string) {
-  // The embedded WebDriver has no real right button, so fire the event the click would.
-  await browser.execute((xpath) => {
-    const row = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
-      .singleNodeValue as HTMLElement;
-    const r = row.getBoundingClientRect();
-    const at = { clientX: r.left + 40, clientY: r.top + 20 };
-    row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, ...at }));
-  }, sidebarRow(name));
-  await browser.$(`//*[@role="menu"]//button[normalize-space()="${item}"]`).click();
+  // The menu closes on any scroll, and the chat scrolls to its end when a
+  // reply finishes; if that closed it before the click, open it again.
+  for (let attempt = 1; ; attempt++) {
+    // The embedded WebDriver has no real right button, so fire the event the click would.
+    await browser.execute((xpath) => {
+      const row = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
+        .singleNodeValue as HTMLElement;
+      const r = row.getBoundingClientRect();
+      const at = { clientX: r.left + 40, clientY: r.top + 20 };
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, ...at }));
+    }, sidebarRow(name));
+    try {
+      await browser.$(`//*[@role="menu"]//button[normalize-space()="${item}"]`).click();
+      break;
+    } catch (e) {
+      if (attempt === 3) throw e;
+      // A backstop: callers wait for the run to end first (`waitForRunEnd`),
+      // so a retry here is worth noticing.
+      console.warn(`contextMenu: "${item}" menu for ${name} closed before the click; retrying (attempt ${attempt + 1})`);
+      await browser.pause(200);
+    }
+  }
   await browser.$('[role="menu"]').waitForExist({ reverse: true });
 }
 
@@ -96,6 +139,16 @@ export const button = (label: string) => `(//button[normalize-space()="${label}"
 export async function send(browser: Browser, botName: string, text: string) {
   await browser.$(`textarea[placeholder="Message ${botName}"]`).setValue(text);
   await browser.$('button[aria-label="Send"]').click();
+}
+
+/**
+ * Waits until the bot is done replying (Send is back, Stop gone). A reply's
+ * text shows before its run ends, and the chat scrolls to its end when the
+ * run ends, which closes an open sidebar context menu.
+ */
+export async function waitForRunEnd(browser: Browser, timeout = 10_000) {
+  await browser.$('button[aria-label="Stop"]').waitForExist({ reverse: true, timeout });
+  await browser.$('button[aria-label="Send"]').waitForExist({ timeout });
 }
 
 /** Waits for an element containing `text` anywhere in the window. */

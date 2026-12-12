@@ -10,9 +10,10 @@ use crate::claude::{self, ClaudeStatus};
 use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
+use crate::memory;
 use crate::models::{
-    AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Message, MessageBody, PermissionAnswer, PermissionStatus,
-    PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
+    AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
+    MessageBody, PermissionAnswer, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
 };
 use crate::setup;
 use crate::sharing;
@@ -41,26 +42,32 @@ pub fn create_bot(
     name: String,
     image: BotImage,
 ) -> CmdResult<Bot> {
-    let bot = Bot {
+    let bot = new_bot(&name, image)?;
+    state.store.lock().unwrap().insert_bot(bot.clone())?;
+    events::bots_changed(&app);
+    setup::ensure(&app, &bot.id)?;
+    Ok(bot)
+}
+
+/// A bot made with New bot: it starts onboarding, with web search and the
+/// user's own CLI setup on.
+fn new_bot(name: &str, image: BotImage) -> CmdResult<Bot> {
+    Ok(Bot {
         id: uuid::Uuid::new_v4().to_string(),
-        name: Bot::clean_name(&name)?,
+        name: Bot::clean_name(name)?,
         avatar: Avatar::Image { image },
         pinned: false,
         updated_at: chrono::Utc::now().timestamp_millis(),
         preview: String::new(),
         setup_state: SetupState::Pending,
-        config: AgentConfig::default(),
+        config: AgentConfig::for_new_bot(),
         last_run_at: None,
         editing: false,
         unread: false,
         tags: Vec::new(),
         team_id: None,
         team_role: String::new(),
-    };
-    state.store.lock().unwrap().insert_bot(bot.clone())?;
-    events::bots_changed(&app);
-    setup::ensure(&app, &bot.id)?;
-    Ok(bot)
+    })
 }
 
 #[tauri::command]
@@ -269,6 +276,8 @@ pub fn delete_bot(app: AppHandle, state: State<AppState>, bot_id: String) -> Cmd
         leave_team(&store, &state, &bot_id)?;
         store.delete_bot(&bot_id)?;
     }
+    // A compaction in flight writes nothing (TASK-005).
+    state.memory.cancel(&bot_id);
     let workdir = agent::workdir(&app, &bot_id);
     let _ = std::fs::remove_dir_all(&workdir);
     // Its transcripts in Claude Code's own folder, in the background since
@@ -324,34 +333,53 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     if let Some(schedule) = &config.schedule {
         schedule.validate()?;
     }
-    let bot = {
+    let (bot, switched_on) = {
         let store = state.store.lock().unwrap();
         let old = store.bot(&bot_id)?;
         if let Some(schedule) = &config.schedule {
             crate::scheduler::check_date(schedule, old.config.schedule.as_ref(), chrono::Local::now())?;
         }
-        if old.config != config {
-            store.set_config(&bot_id, &config)?;
-            // A resumed session keeps its first system prompt, so the new
-            // config only takes effect in a new session. The provider, model
-            // and effort are passed on every run, so changing only them keeps
-            // the conversation (each provider has its own session).
-            let ai = |c: &AgentConfig| AgentConfig {
-                provider: None,
-                model: None,
-                codex_model: None,
-                antigravity_model: None,
-                effort: None,
-                ..c.clone()
-            };
-            if ai(&old.config) != ai(&config) {
-                store.forget_sessions(&bot_id)?;
-            }
-        }
-        store.bot(&bot_id)?
+        save_config(&store, &bot_id, &old.config, &config)?;
+        (store.bot(&bot_id)?, !old.config.memory && config.memory)
     };
     events::bots_changed(&app);
+    if switched_on {
+        memory::after_switch_on(&app, &bot_id);
+    }
     Ok(bot)
+}
+
+/// Stores a changed config and forgets the bot's CLI sessions unless
+/// `same_session` says they still fit, so the next message starts a new
+/// session (no `--resume`). Saving the same config again changes nothing.
+/// The memory watermark is left alone, so turning memory back on still
+/// learns what was said while it was off (owner decision, TASK-005).
+fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentConfig) -> Result<(), String> {
+    if old != config {
+        store.set_config(bot_id, config)?;
+        if !same_session(old, config) {
+            store.forget_sessions(bot_id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a bot keeps its CLI sessions after its config changed from `old`
+/// to `new`. A resumed session keeps its first system prompt, so the new
+/// config only takes effect in a new session. The provider, model and effort
+/// are passed on every run, so changing only them keeps the conversation
+/// (each provider has its own session). `memory` is not one of them: turning
+/// it on or off starts a new session with (or without) the memory block.
+fn same_session(old: &AgentConfig, new: &AgentConfig) -> bool {
+    let ai = |c: &AgentConfig| AgentConfig {
+        provider: None,
+        model: None,
+        codex_model: None,
+        antigravity_model: None,
+        effort: None,
+        ..c.clone()
+    };
+    ai(old) == ai(new)
 }
 
 /// "Edit" in a bot's menu.
@@ -495,6 +523,7 @@ pub fn set_sidebar_tag(state: State<AppState>, tag_id: Option<String>) -> CmdRes
 /// which Connect screen and model field show).
 #[tauri::command]
 pub fn update_app_settings(app: AppHandle, state: State<AppState>, settings: AppSettings) -> CmdResult<AppSettings> {
+    settings.validate()?;
     let default_model = settings.default_model.trim().to_string();
     if default_model.is_empty() {
         return Err("Choose a model".into());
@@ -515,6 +544,7 @@ pub fn update_app_settings(app: AppHandle, state: State<AppState>, settings: App
 
 /// A bot made for a team: the orchestrator, or a member added from the
 /// team. It skips onboarding; its description is what it does in the team.
+/// Like a new bot, it has web search and the user's own CLI setup on.
 fn team_bot(name: &str, image: BotImage, description: &str, instructions: &str) -> CmdResult<Bot> {
     Ok(Bot {
         id: uuid::Uuid::new_v4().to_string(),
@@ -527,8 +557,7 @@ fn team_bot(name: &str, image: BotImage, description: &str, instructions: &str) 
         config: AgentConfig {
             description: description.trim().to_string(),
             instructions: instructions.trim().to_string(),
-            web_access: true,
-            ..AgentConfig::default()
+            ..AgentConfig::for_new_bot()
         },
         last_run_at: None,
         editing: false,
@@ -957,4 +986,230 @@ pub fn import_kbot(app: AppHandle, state: State<AppState>, file: sharing::KbotFi
         setup::ensure(&app, &imported.id)?;
     }
     Ok(imported)
+}
+
+// Memory (TASK-003). Editing memory never waits for a reply (it doesn't take
+// the bot's `Runs` ticket). `kbot://memory` is emitted only when the memory
+// version changed, so reads, refused calls and no-ops emit nothing.
+
+/// A bot's memory: summary and active facts, plus `error` while automatic
+/// updates are stopped after 3 failures (TASK-005).
+#[tauri::command]
+pub fn bot_memory(state: State<AppState>, bot_id: String) -> CmdResult<Memory> {
+    let memory = state.store.lock().unwrap().memory(&bot_id)?;
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
+}
+
+/// Folds every pending message into memory now and waits (at most 60 s):
+/// "Update now" and before Clear History (TASK-006). `Ok` without a call
+/// when memory is off, the bot is being set up or nothing is pending.
+#[tauri::command]
+pub async fn flush_memory(app: AppHandle, bot_id: String) -> CmdResult<()> {
+    memory::flush(&app, &bot_id, memory::FLUSH_TIMEOUT, memory::Why::Flush).await
+}
+
+/// Adds a fact the user typed.
+#[tauri::command]
+pub fn add_memory_item(
+    app: AppHandle,
+    state: State<AppState>,
+    bot_id: String,
+    kind: MemoryKind,
+    text: String,
+    pinned: Option<bool>,
+) -> CmdResult<MemoryItem> {
+    let item = state.store.lock().unwrap().add_memory_item(&bot_id, kind, &text, pinned.unwrap_or(false))?;
+    events::memory_changed(&app, &bot_id);
+    Ok(item)
+}
+
+/// Changes a fact's text, kind and/or pin.
+#[tauri::command]
+pub fn update_memory_item(
+    app: AppHandle,
+    state: State<AppState>,
+    bot_id: String,
+    item_id: String,
+    patch: MemoryItemPatch,
+    expected_version: Option<i64>,
+) -> CmdResult<MemoryItem> {
+    let changed = |store: &Store| store.memory(&bot_id).map(|m| m.version);
+    let (item, before, after) = {
+        let mut store = state.store.lock().unwrap();
+        let before = changed(&store)?;
+        let item = store.update_memory_item(&bot_id, &item_id, &patch, expected_version)?;
+        (item, before, changed(&store)?)
+    };
+    if before != after {
+        events::memory_changed(&app, &bot_id);
+    }
+    Ok(item)
+}
+
+/// Removes a fact from memory (archived for undo).
+#[tauri::command]
+pub fn delete_memory_item(app: AppHandle, state: State<AppState>, bot_id: String, item_id: String) -> CmdResult<()> {
+    state.store.lock().unwrap().delete_memory_item(&bot_id, &item_id)?;
+    events::memory_changed(&app, &bot_id);
+    Ok(())
+}
+
+/// Replaces the summary (`""` clears it).
+#[tauri::command]
+pub fn set_memory_summary(
+    app: AppHandle,
+    state: State<AppState>,
+    bot_id: String,
+    summary: String,
+    expected_version: Option<i64>,
+) -> CmdResult<Memory> {
+    let (memory, before) = {
+        let mut store = state.store.lock().unwrap();
+        let before = store.memory(&bot_id)?.version;
+        (store.set_memory_summary(&bot_id, &summary, expected_version)?, before)
+    };
+    if memory.version != before {
+        events::memory_changed(&app, &bot_id);
+    }
+    Ok(memory)
+}
+
+/// Undo (TASK-006): memory as it was before the latest change, one step
+/// further back on each call.
+#[tauri::command]
+pub fn undo_memory(app: AppHandle, state: State<AppState>, bot_id: String, expected_version: Option<i64>) -> CmdResult<Memory> {
+    let memory = state.store.lock().unwrap().undo_memory(&bot_id, expected_version)?;
+    events::memory_changed(&app, &bot_id);
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
+}
+
+/// `/remember <text>` (TASK-006): adds a `user` fact and posts the system
+/// note "Remembered: {text}" (the stored text). Never waits for a reply.
+#[tauri::command]
+pub fn remember(app: AppHandle, state: State<AppState>, bot_id: String, text: String) -> CmdResult<MemoryItem> {
+    let item = memory::remember_with(&mut state.store.lock().unwrap(), &bot_id, &text)?;
+    events::memory_changed(&app, &bot_id);
+    agent::post(&app, &bot_id, MessageBody::System { text: memory::remembered(&item.text) });
+    Ok(item)
+}
+
+/// Empties the memory (summary and all facts).
+#[tauri::command]
+pub fn forget_memory(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdResult<()> {
+    state.store.lock().unwrap().forget_memory(&bot_id)?;
+    events::memory_changed(&app, &bot_id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_bots_get_web_and_tools() {
+        let bot = new_bot(" Brief Bot ", BotImage::Bot01).unwrap();
+        assert_eq!(bot.config, AgentConfig::for_new_bot());
+        assert_eq!(bot.setup_state, SetupState::Pending);
+        assert_eq!(bot.name, "Brief Bot");
+    }
+
+    #[test]
+    fn team_bots_get_web_and_tools() {
+        let bot = team_bot("Lead", BotImage::Bot01, " Plans ", " Be brief ").unwrap();
+        assert_eq!(
+            bot.config,
+            AgentConfig { description: "Plans".into(), instructions: "Be brief".into(), ..AgentConfig::for_new_bot() }
+        );
+        assert_eq!(bot.setup_state, SetupState::Skipped);
+    }
+
+    #[test]
+    fn memory_switch_is_not_an_ai_field() {
+        let old = AgentConfig::for_new_bot();
+        assert!(same_session(&old, &old.clone()));
+        assert!(!same_session(&old, &AgentConfig { memory: false, ..old.clone() }));
+        // TC-003-30 row 2: false → true too.
+        let off = AgentConfig { memory: false, ..old.clone() };
+        assert!(!same_session(&off, &AgentConfig { memory: true, ..off.clone() }));
+        assert!(same_session(&off, &off.clone()));
+        assert!(same_session(&old, &AgentConfig { model: Some("claude-opus-5-5".into()), ..old.clone() }));
+        assert!(same_session(&old, &AgentConfig { effort: Some(crate::models::Effort::High), ..old.clone() }));
+        assert!(same_session(&old, &AgentConfig { provider: Some(crate::models::Provider::Codex), ..old.clone() }));
+        assert!(!same_session(&old, &AgentConfig { instructions: "New".into(), ..old.clone() }));
+    }
+
+    /// TC-003-30: the memory switch alone (either way) drops the CLI
+    /// sessions, so the next message runs without `--resume` (`agent.rs`
+    /// resumes only a stored session id); saving the same config keeps them.
+    /// Other config fields and the chat stay as they were.
+    #[test]
+    fn tc_003_30_memory_switch_drops_sessions_either_way() {
+        use crate::models::{Message, MessageBody, Provider};
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = Bot { config: AgentConfig { instructions: "Be brief".into(), ..AgentConfig::for_new_bot() }, ..new_bot("Mem", BotImage::Bot01).unwrap() };
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        store.push_message(id, Message::new(MessageBody::User { text: "hello".into() })).unwrap();
+        store.push_message(id, Message::new(MessageBody::agent("hi"))).unwrap();
+        let session = |store: &Store| store.session_id(id, Provider::Claude).unwrap();
+        let start = |store: &Store, sid: &str| {
+            store.set_session_id(id, Provider::Claude, Some(sid)).unwrap();
+            store.set_session_id(id, Provider::Codex, Some(sid)).unwrap();
+        };
+        let save = |store: &Store, config: &AgentConfig| {
+            let old = store.bot(id).unwrap().config;
+            save_config(store, id, &old, config).unwrap();
+        };
+        let on = store.bot(id).unwrap().config;
+        assert!(on.memory);
+        let off = AgentConfig { memory: false, ..on.clone() };
+
+        for (from, to, kept) in [(&on, &off, false), (&off, &off, true), (&off, &on, false), (&on, &on, true)] {
+            assert_eq!(&store.bot(id).unwrap().config, from);
+            start(&store, "s1");
+            save(&store, to);
+            let want = kept.then(|| "s1".to_string());
+            assert_eq!(session(&store), want, "memory {} -> {}", from.memory, to.memory);
+            assert_eq!(store.session_id(id, Provider::Codex).unwrap(), want);
+            // Only the switch differs; the chat is untouched.
+            assert_eq!(store.bot(id).unwrap().config, *to);
+            assert_eq!(store.bot(id).unwrap().config.instructions, "Be brief");
+            assert_eq!(store.messages(id).len(), 2);
+        }
+    }
+
+    /// Owner decision (plan Q1, TASK-005): turning memory back on doesn't skip
+    /// what was said while it was off; those messages stay pending.
+    #[test]
+    fn memory_off_to_on_keeps_the_off_period_pending() {
+        use crate::models::{Message, MessageBody};
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mem", BotImage::Bot01).unwrap();
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        store.set_setup(id, SetupState::Done, None).unwrap();
+        let say = |store: &mut Store, at: i64, text: &str| {
+            store.push_message(id, Message { created_at: at, ..Message::new(MessageBody::User { text: text.into() }) }).unwrap();
+            store.push_message(id, Message { created_at: at + 1, ..Message::new(MessageBody::agent("ok")) }).unwrap();
+        };
+        say(&mut store, 100, "before");
+        let v = store.memory(id).unwrap().version;
+        let ops = crate::models::MemoryOps { watermark_at: Some(101), ..Default::default() };
+        store.apply_memory_ops(id, v, &ops, crate::models::RevisionReason::Auto).unwrap();
+        let on = store.bot(id).unwrap().config;
+        let off = AgentConfig { memory: false, ..on.clone() };
+        save_config(&store, id, &on, &off).unwrap();
+        say(&mut store, 200, "while off");
+        save_config(&store, id, &off, &on).unwrap();
+        let m = store.memory(id).unwrap();
+        assert_eq!((m.watermark_at, m.version), (Some(101), v), "the watermark didn't move");
+        let pending: Vec<_> = store.pending_messages(id).unwrap().into_iter().map(|m| m.created_at).collect();
+        assert_eq!(pending, [200, 201], "the off period is still to learn");
+    }
+
+    #[test]
+    fn new_bots_have_memory_on() {
+        assert!(new_bot("A", BotImage::Bot01).unwrap().config.memory);
+        assert!(team_bot("Lead", BotImage::Bot01, "", "").unwrap().config.memory);
+    }
 }

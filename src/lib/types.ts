@@ -358,10 +358,79 @@ export interface AgentConfig {
   effort: Effort | null;
   /**
    * "MCP servers & tools": run with the user's own CLI setup (settings,
-   * CLAUDE.md, hooks, plugins, MCP servers, Claude in Chrome).
+   * CLAUDE.md, hooks, plugins, MCP servers, Claude in Chrome). Off in
+   * `EMPTY_CONFIG` and for configs saved without it; new bots get it on
+   * (`AgentConfig::for_new_bot`).
    */
   extendedTools: boolean;
+  /**
+   * Remember things between conversations (summary + facts, see
+   * `botMemory`). On for every bot, including configs saved before it
+   * existed. The switch in Edit › Memory (TASK-006), saved with the dialog's
+   * Save. Changing it starts a new CLI session; off → on learns what was
+   * said while it was off (background flush, TASK-005).
+   */
+  memory: boolean;
 }
+
+/** What a memory fact is about. Mirrors `models::MemoryKind`. */
+export type MemoryKind = "profile" | "preference" | "fact" | "decision" | "task";
+export const MEMORY_KINDS: readonly MemoryKind[] = ["profile", "preference", "fact", "decision", "task"];
+/** `auto` = the summarizer, `user` = typed by the user. */
+export type MemorySource = "auto" | "user";
+
+/** One remembered fact. Mirrors `models::MemoryItem`. */
+export interface MemoryItem {
+  id: string;
+  kind: MemoryKind;
+  text: string;
+  source: MemorySource;
+  pinned: boolean;
+  importance: 1 | 2 | 3;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** A bot's memory (`botMemory`). Mirrors `models::Memory`. */
+export interface Memory {
+  summary: string;
+  /** Bumped on every change; 0 = never written. Pass it back as `expectedVersion`. */
+  version: number;
+  /** Last message folded into memory (ms). */
+  watermarkAt: number | null;
+  updatedAt: number | null;
+  /** Active facts in fill order: pinned, user, then auto by importance; newest first. */
+  items: MemoryItem[];
+  /** Length of the injected `# Memory` block, in chars. */
+  blockChars: number;
+  /**
+   * `Couldn't update memory: {reason}` while automatic updates are stopped
+   * after 3 failures in a row (TASK-005); null otherwise. Cleared by a
+   * successful flush or an app restart. TASK-006 shows it in the Memory tab.
+   */
+  error: string | null;
+  /** Whether Undo has a step to go back to (TASK-006; `undoMemory`). */
+  canUndo: boolean;
+}
+
+/** `updateMemoryItem`: only the fields given change. */
+export interface MemoryItemPatch {
+  text?: string;
+  kind?: MemoryKind;
+  pinned?: boolean;
+}
+
+/** Payload of `kbot://memory`. */
+export interface MemoryEvent {
+  botId: string;
+}
+
+/** Mirrors the limits in `memory.rs` (chars = Unicode code points). */
+export const MEMORY_LIMITS = { item: 300, summary: 2400, items: 60, pinned: 20, block: 6000 } as const;
+/** A stale `expectedVersion`. Same text as `memory::MEMORY_CHANGED`. */
+export const MEMORY_CHANGED = "Memory changed while you were editing. Your edit was not saved.";
+/** PRD B.3 estimate: ceil(chars / 3). */
+export const memoryTokens = (chars: number) => Math.ceil(chars / 3);
 
 /** What the "MCP servers & tools" switch does on `provider`, under its label. */
 export const extendedToolsHint = (provider: Provider | undefined) =>
@@ -394,6 +463,12 @@ export interface AppSettings {
   antigravityModel: string | null;
   effort: Effort;
   theme: Theme;
+  /**
+   * "Refresh long conversations" (TASK-007), in tokens: a bot with memory on
+   * starts a fresh session, keeping its memory, once its current one reaches
+   * this size. 0 = off; one of `ROTATE_CHOICES` (src/lib/memory.ts).
+   */
+  memoryRotateTokens: number;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -403,6 +478,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   antigravityModel: null,
   effort: "medium",
   theme: "light",
+  memoryRotateTokens: 100000,
 };
 
 export const DEFAULT_SCHEDULE: Schedule = {
@@ -434,6 +510,7 @@ export function dateSchedule(): Schedule {
   return { ...DEFAULT_SCHEDULE, date: isoDate(tomorrow) };
 }
 
+/** Mirrors Rust `AgentConfig::default()`: isolated, no web, memory on. New bots start from `for_new_bot` instead. */
 export const EMPTY_CONFIG: AgentConfig = {
   description: "",
   instructions: "",
@@ -446,13 +523,15 @@ export const EMPTY_CONFIG: AgentConfig = {
   antigravityModel: null,
   effort: null,
   extendedTools: false,
+  memory: true,
 };
 
 export type Control = "user" | "agent";
 
 export type MessageBody =
   | { type: "user"; text: string }
-  | { type: "agent"; text: string }
+  /** `job`: a scheduled job's or Run now's result (absent on chat replies). */
+  | { type: "agent"; text: string; job?: boolean }
   | { type: "system"; text: string }
   | { type: "computer"; prompt: string; control: Control }
   | { type: "setupChoice"; step: string; question: string; options: string[]; selected: string | null }

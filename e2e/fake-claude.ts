@@ -7,20 +7,44 @@
 // - `purge --yes <path>`: does nothing and succeeds.
 // - `-p ... --json-schema <schema>`: onboarding helpers; one clarifying
 //   question, then instructions built from the prompt. A `/setup` change
-//   "rename yourself to <name>" renames the bot; any other appends the
-//   request to the instructions and takes any "HH:MM" as the time.
+//   "rename yourself to <name>" renames the bot; "turn off/on ... web" and
+//   "turn off/on ... MCP/tools" flip `webAccess` / `extendedTools`; any other
+//   appends the request to the instructions and takes any "HH:MM" as the time.
+// - `-p ... --json-schema` with the memory summarizer's system prompt
+//   ("You keep the long-term memory of a bot in Kbot.", TASK-005): reads
+//   FAKE_CLAUDE_MEMORY (a JSON file, read on every call; missing = defaults)
+//   `{ "mode": "ok" | "fail" | "invalid", "delayMs": 0, "holdFile": "", "ops": {...} }`.
+//   `ok` returns `ops` as they are, or without them the summary
+//   "Fake summary of {n} messages. Last: {last user text}" and one fact
+//   "Talked about: {last user text}" (importance 2). `fail` returns an error
+//   result "Fake summarizer failed"; `invalid` a reply missing three keys.
+//   `delayMs` waits before answering. `holdFile` (a path) waits until that
+//   file exists, so a test decides when the summarizer answers instead of
+//   racing a fixed delay.
 // - `-p ...`: a streamed reply quoting the last line of the prompt. A prompt
 //   ending in "ask me" first asks "Coffee or tea?" with AskUserQuestion; one
 //   ending in "needs approval" first asks to run a Bash command. Both wait for
 //   the answer on stdin, like `--permission-prompt-tool stdio`.
 //
+// - Chat replies (`-p` without `--json-schema`) report usage from
+//   FAKE_CLAUDE_USAGE_FILE (a JSON file, read on every call; missing or `{}` =
+//   no usage anywhere, TASK-007). `{ "total": x }` emits a first `assistant`
+//   event with usage 1/1/1, then the reply's `assistant` event with
+//   input 1,000 + cache read x − 1,500 + cache creation 500 (sum x), and a
+//   `result.usage` that sums to x + 50,000; Kbot must read only the last
+//   `assistant` usage. `{ "assistants": [usage, ...], "result": usage }` emits
+//   those usages as they are (the last one on the reply's event).
+//
 // The prompt arrives on stdin as a stream-json user message
 // (`--input-format stream-json`).
 //
 // Every call's arguments are appended to FAKE_CLAUDE_LOG (JSON lines) if set.
+// Every `-p` call's arguments and prompt are appended to FAKE_CLAUDE_PROMPTS
+// (JSON lines of {args, prompt}) if set.
 
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
@@ -59,8 +83,41 @@ if (args[0] !== "-p") {
 const stdin = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const readLine = async () => JSON.parse((await stdin.next()).value as string);
 const prompt: string = (await readLine()).message.content;
+if (process.env.FAKE_CLAUDE_PROMPTS) appendFileSync(process.env.FAKE_CLAUDE_PROMPTS, JSON.stringify({ args, prompt }) + "\n");
 const sessionId = flag("--session-id") ?? flag("--resume") ?? randomUUID();
 out({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", tools: [], model: "fake" });
+
+// The memory summarizer (TASK-005), told apart by its system prompt's first line.
+if (flag("--system-prompt")?.startsWith("You keep the long-term memory of a bot in Kbot.")) {
+  const file = process.env.FAKE_CLAUDE_MEMORY;
+  const conf: { mode?: "ok" | "fail" | "invalid"; delayMs?: number; holdFile?: string; ops?: object } =
+    file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  if (conf.delayMs) await new Promise((r) => setTimeout(r, conf.delayMs));
+  // Also stops holding once the test's data folder is gone, so a failed test leaves no process behind.
+  while (conf.holdFile && !existsSync(conf.holdFile) && existsSync(dirname(conf.holdFile))) await new Promise((r) => setTimeout(r, 50));
+  if (conf.mode === "fail") {
+    out({ type: "result", subtype: "error_during_execution", is_error: true, result: "Fake summarizer failed", session_id: sessionId });
+    process.exit(0);
+  }
+  const body = prompt.split("New messages since the last update (oldest first):\n\n")[1] ?? "";
+  const starts = /(?:^|\n\n)(User|Bot(?: \(scheduled job\))?): /g;
+  const blocks = [...body.matchAll(starts)];
+  const lastUser = blocks.filter((m) => m[1] === "User").at(-1);
+  const lastUserText = lastUser
+    ? body.slice(lastUser.index + lastUser[0].length).split(/\n\n(?:User|Bot(?: \(scheduled job\))?): /)[0]
+    : "";
+  const structured =
+    conf.mode === "invalid"
+      ? { summary: "x" }
+      : (conf.ops ?? {
+          summary: `Fake summary of ${blocks.length} messages. Last: ${lastUserText}`.slice(0, 2400),
+          add: [{ kind: "fact", text: `Talked about: ${lastUserText}`.slice(0, 300), importance: 2 }],
+          update: [],
+          remove: [],
+        });
+  out({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(structured), structured_output: structured });
+  process.exit(0);
+}
 
 const schema = flag("--json-schema");
 if (schema) {
@@ -71,6 +128,17 @@ if (schema) {
         const request = edit[2].trim();
         const name = request.match(/^rename yourself to (.+)$/i)?.[1];
         if (name) return { ...current, name, note: `I'm ${name} now.` };
+        const turn = request.match(/\bturn (off|on)\b/i)?.[1].toLowerCase();
+        const web = !!turn && /\bturn (?:off|on)\b.*\bweb\b/i.test(request);
+        const tools = !!turn && /\bturn (?:off|on)\b.*\b(?:mcp|tools)\b/i.test(request);
+        if (web || tools) {
+          return {
+            ...current,
+            ...(web ? { webAccess: turn === "on" } : {}),
+            ...(tools ? { extendedTools: turn === "on" } : {}),
+            note: "Updated as you asked.",
+          };
+        }
         return {
           ...current,
           instructions: `${current.instructions} ${request}`,
@@ -127,6 +195,24 @@ if (/ask me$/i.test(last)) {
   const answer = await ask("Bash", { command: "rm -rf build", description: "Delete the build folder" });
   reply = answer.behavior === "allow" ? "Approved, build folder deleted." : "Denied, I left it alone.";
 }
+type Usage = { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+const usageFile = process.env.FAKE_CLAUDE_USAGE_FILE;
+const usageConf: { total?: number; assistants?: Usage[]; result?: Usage } =
+  usageFile && existsSync(usageFile) ? JSON.parse(readFileSync(usageFile, "utf8")) : {};
+const usages: Usage[] =
+  usageConf.total !== undefined
+    ? [
+        { input_tokens: 1, cache_read_input_tokens: 1, cache_creation_input_tokens: 1 },
+        { input_tokens: 1000, cache_read_input_tokens: usageConf.total - 1500, cache_creation_input_tokens: 500 },
+      ]
+    : (usageConf.assistants ?? []);
+const resultUsage: Usage | undefined =
+  usageConf.total !== undefined
+    ? { input_tokens: 1000, cache_read_input_tokens: usageConf.total + 48500, cache_creation_input_tokens: 500 }
+    : usageConf.result;
+// Earlier calls of the turn: usage only, no content.
+for (const usage of usages.slice(0, -1)) out({ type: "assistant", message: { content: [], usage }, session_id: sessionId });
+const lastUsage = usages.at(-1);
 const stream = (event: object) => out({ type: "stream_event", event, session_id: sessionId });
 stream({ type: "message_start", message: { content: [] } });
 stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
@@ -134,7 +220,18 @@ for (const part of reply.match(/.{1,8}/g) ?? []) {
   stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: part } });
   await new Promise((r) => setTimeout(r, 20));
 }
-out({ type: "assistant", message: { content: [{ type: "text", text: reply }] }, session_id: sessionId });
+out({
+  type: "assistant",
+  message: { content: [{ type: "text", text: reply }], ...(lastUsage ? { usage: lastUsage } : {}) },
+  session_id: sessionId,
+});
 stream({ type: "content_block_stop", index: 0 });
 out({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } });
-out({ type: "result", subtype: "success", is_error: false, result: reply, session_id: sessionId });
+out({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: reply,
+  session_id: sessionId,
+  ...(resultUsage ? { usage: resultUsage } : {}),
+});

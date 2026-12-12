@@ -9,6 +9,7 @@ import {
   CheckIcon,
   CloseIcon,
   InfoIcon,
+  MemoryIcon,
   PencilIcon,
   SmallTrashIcon,
   SparkleIcon,
@@ -16,12 +17,13 @@ import {
   TinyCloseIcon,
   TinyPlusIcon,
 } from "./Icons";
+import { MemoryTab } from "./MemoryTab";
 import { TagDot, tagStyle, tagsOf } from "./tags";
 
 /** The parts of `AgentConfig` that "Agent Info" changes. */
 type Info = Pick<AgentConfig, "description" | "instructions" | "workspaceFolders" | "webAccess" | "extendedTools">;
-/** The parts of `AgentConfig` that "Edit" in a bot's menu changes: Agent Info and AI Provider. */
-type Draft = Info & BotAi;
+/** The parts of `AgentConfig` that "Edit" in a bot's menu changes: Agent Info, AI Provider and the memory switch. */
+type Draft = Info & BotAi & Pick<AgentConfig, "memory">;
 
 const infoOf = ({ description, instructions, workspaceFolders, webAccess, extendedTools }: Info): Info => ({
   description,
@@ -31,9 +33,9 @@ const infoOf = ({ description, instructions, workspaceFolders, webAccess, extend
   extendedTools,
 });
 
-const draftOf = (config: AgentConfig): Draft => ({ ...infoOf(config), ...aiOf(config) });
+const draftOf = (config: AgentConfig): Draft => ({ ...infoOf(config), ...aiOf(config), memory: config.memory });
 
-type Tab = "info" | "ai" | "tags";
+export type EditBotTab = "info" | "ai" | "memory" | "tags";
 type RowMode = "menu" | "rename" | "delete";
 
 const cancelButton =
@@ -50,11 +52,21 @@ const usageText = (n: number) => (n === 0 ? "Unused" : n === 1 ? "1 bot" : `${n}
 
 /**
  * "Edit" in a bot's menu. "Agent Info" changes its name, description,
- * instructions, folders, web search and MCP servers & tools, and "AI Provider"
- * its own AI agent, model and effort, kept until Save; "Tags" saves as you go.
+ * instructions, folders, web search and MCP servers & tools, "AI Provider"
+ * its own AI agent, model and effort, and "Memory" the memory switch, kept
+ * until Save; the rest of "Memory" and "Tags" save as you go.
  */
-export function EditBotDialog({ bot, onClose }: { bot: Bot; onClose: () => void }) {
-  const [tab, setTab] = useState<Tab>("info");
+export function EditBotDialog({
+  bot,
+  initialTab = "info",
+  onClose,
+}: {
+  bot: Bot;
+  /** The tab it opens on ("More settings…" in the chat box's AI popover opens "ai"). */
+  initialTab?: EditBotTab;
+  onClose: () => void;
+}) {
+  const [tab, setTab] = useState<EditBotTab>(initialTab);
   const app = useAppSettings();
   const [name, setName] = useState(bot.name);
   const [draft, setDraft] = useState<Draft>(() => draftOf(bot.config));
@@ -64,6 +76,7 @@ export function EditBotDialog({ bot, onClose }: { bot: Bot; onClose: () => void 
   const renamed = name.trim() !== bot.name;
   const infoChanged = renamed || JSON.stringify(infoOf(draft)) !== JSON.stringify(infoOf(bot.config));
   const aiChanged = JSON.stringify(aiOf(draft)) !== JSON.stringify(aiOf(bot.config));
+  const memoryChanged = draft.memory !== bot.config.memory;
   const changed = JSON.stringify(draft) !== JSON.stringify(draftOf(bot.config));
   const dirty = renamed || changed;
 
@@ -119,6 +132,10 @@ export function EditBotDialog({ bot, onClose }: { bot: Bot; onClose: () => void 
             AI Provider
             {aiChanged && <span title="Unsaved changes" className="ml-auto size-1.5 rounded-full bg-unsaved" />}
           </NavItem>
+          <NavItem active={tab === "memory"} icon={<MemoryIcon />} onClick={() => setTab("memory")}>
+            Memory
+            {memoryChanged && <span title="Unsaved changes" className="ml-auto size-1.5 rounded-full bg-unsaved" />}
+          </NavItem>
           <NavItem active={tab === "tags"} icon={<TagIcon />} onClick={() => setTab("tags")}>
             Tags
             {bot.tags.length > 0 && (
@@ -135,7 +152,18 @@ export function EditBotDialog({ bot, onClose }: { bot: Bot; onClose: () => void 
             }}
             className="flex min-w-0 flex-1 flex-col"
           >
-            {tab === "ai" ? (
+            {tab === "memory" ? (
+              <>
+                <MemoryTab
+                  bot={bot}
+                  enabled={draft.memory}
+                  savedEnabled={bot.config.memory}
+                  onEnabledChange={(memory) => set({ memory })}
+                  onClose={onClose}
+                />
+                {error && <p className="px-8 pb-2 text-[12.5px] text-danger">{error}</p>}
+              </>
+            ) : tab === "ai" ? (
               <Body
                 title="AI Provider"
                 subtitle="The AI agent and model this bot runs on. It follows Kbot Settings until you pick its own here. Changing them keeps the conversation."
