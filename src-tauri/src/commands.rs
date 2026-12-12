@@ -523,6 +523,7 @@ pub fn set_sidebar_tag(state: State<AppState>, tag_id: Option<String>) -> CmdRes
 /// which Connect screen and model field show).
 #[tauri::command]
 pub fn update_app_settings(app: AppHandle, state: State<AppState>, settings: AppSettings) -> CmdResult<AppSettings> {
+    settings.validate()?;
     let default_model = settings.default_model.trim().to_string();
     if default_model.is_empty() {
         return Err("Choose a model".into());

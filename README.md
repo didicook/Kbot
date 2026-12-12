@@ -73,6 +73,11 @@ using your own Claude subscription. Built with [Tauri 2](https://tauri.app)
   `/memory`) to read, add, edit, pin or delete them, update memory now, undo
   the last change, forget everything, or turn memory off. Type
   `/remember <text>` in the chat to add a fact yourself.
+- **Long conversations start fresh, keeping memory.** Once an agent's
+  conversation reaches 100k tokens (Settings › AI Providers › **Refresh long
+  conversations**: Off, 50k, 100k or 150k), its next message saves memory and
+  starts a fresh session that has what it remembers and the last few messages,
+  so each turn stops carrying the whole history. Only for agents with memory on.
 - **Full access.** Agents run Claude Code with all its tools and
   `--permission-mode bypassPermissions`: they can run shell commands and read,
   create, change or delete files anywhere your user account can, without
@@ -131,7 +136,8 @@ Add `?claude=loggedOut` (or `notInstalled`, `notSubscription`) to the URL to see
 the Connect Claude screen. `?seed=memory` starts with a bot "Memo" that already
 remembers a summary and five facts, and `?flush=fail` (or `timeout`, `slow`)
 makes saving memory fail, time out or take 3 seconds. `?forget=fail` makes
-forgetting memory fail.
+forgetting memory fail. `?context=120000` makes every reply report a long
+conversation, so the next message shows the "started fresh" note.
 
 ## Project layout
 

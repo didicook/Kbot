@@ -77,7 +77,7 @@ test("a new bot has memory on and empty; facts and the summary round-trip within
   try {
     const { browser } = session;
     for (const table of TABLES) assert.equal(query("SELECT name FROM sqlite_master WHERE name = ?", table).length, 1, table);
-    assert.equal(Number(query("SELECT MAX(version) AS v FROM schema_migrations")[0].v), 10); // 0010: messages.onboarding (TASK-005)
+    assert.equal(Number(query("SELECT MAX(version) AS v FROM schema_migrations")[0].v), 11); // 0011: bot_memory.context_provider (TASK-007)
 
     const bot = await invoke<{ id: string; config: { memory: boolean } }>(browser, "create_bot", { name: "Scout", image: "bot01" });
     assert.equal(bot.config.memory, true);

@@ -583,9 +583,34 @@ pub struct AppSettings {
     pub antigravity_model: Option<String>,
     pub effort: Effort,
     pub theme: Theme,
+    /// "Refresh long conversations" (TASK-007): a bot with memory on starts a
+    /// fresh session once its current one reaches this many tokens; `0` = off.
+    /// One of `ROTATE_CHOICES`. Missing (an older caller) = 100,000.
+    #[serde(default = "default_rotate_tokens")]
+    pub memory_rotate_tokens: u32,
+}
+
+/// The values "Refresh long conversations" offers: Off, 50k, 100k, 150k.
+pub const ROTATE_CHOICES: [u32; 4] = [0, 50_000, 100_000, 150_000];
+/// "Refresh long conversations" until the user picks another value.
+pub const DEFAULT_ROTATE_TOKENS: u32 = 100_000;
+/// `update_app_settings` with a value not in `ROTATE_CHOICES`.
+pub const ROTATE_INVALID: &str = "Choose when to refresh long conversations.";
+
+fn default_rotate_tokens() -> u32 {
+    DEFAULT_ROTATE_TOKENS
 }
 
 impl AppSettings {
+    /// The backend's check of a settings object before it is saved: only the
+    /// rotation threshold has a fixed set of values.
+    pub fn validate(&self) -> Result<(), String> {
+        if !ROTATE_CHOICES.contains(&self.memory_rotate_tokens) {
+            return Err(ROTATE_INVALID.into());
+        }
+        Ok(())
+    }
+
     /// The provider a bot runs on: its own, else the app's.
     pub fn provider_for(&self, config: &AgentConfig) -> Provider {
         config.provider.unwrap_or(self.provider)
@@ -1126,6 +1151,7 @@ mod tests {
             antigravity_model: None,
             effort: Effort::Medium,
             theme: Theme::Light,
+            memory_rotate_tokens: DEFAULT_ROTATE_TOKENS,
         };
         let follows = AgentConfig::default();
         assert_eq!(settings.provider_for(&follows), Provider::Claude);
@@ -1155,6 +1181,27 @@ mod tests {
         // Old configs without the new fields follow the app.
         let old: AgentConfig = serde_json::from_str(r#"{"model":"opus"}"#).unwrap();
         assert_eq!((old.provider, old.effort), (None, None));
+    }
+
+    #[test]
+    fn rotate_tokens_only_take_the_offered_values() {
+        let settings = |memory_rotate_tokens| AppSettings {
+            provider: Provider::Claude,
+            default_model: DEFAULT_MODEL.into(),
+            codex_model: None,
+            antigravity_model: None,
+            effort: Effort::Medium,
+            theme: Theme::Light,
+            memory_rotate_tokens,
+        };
+        assert_eq!(ROTATE_CHOICES, [0, 50_000, 100_000, 150_000]);
+        for v in ROTATE_CHOICES {
+            assert_eq!(settings(v).validate(), Ok(()), "{v}");
+        }
+        for v in [12_345, 1, 99_999, 200_000] {
+            assert_eq!(settings(v).validate(), Err("Choose when to refresh long conversations.".into()), "{v}");
+        }
+        assert_eq!(DEFAULT_ROTATE_TOKENS, 100_000);
     }
 
     fn node(id: &str, member: &str, step: u32, after: &[&str]) -> FlowNode {

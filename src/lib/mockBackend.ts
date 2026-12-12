@@ -22,6 +22,14 @@
 // `?flush=slow` (resolves after 3 s). `?forget=fail` makes `forgetMemory`
 // reject "Fake forget failed" (Clear History's "Chat cleared, but couldn't
 // forget memory" path).
+// Long conversations (TASK-007): the mock keeps a per-bot session size that
+// grows by ceil(chars / 3) of each exchange; `?context=N` makes every reply
+// set it to N instead. A bot with memory on whose size is at or over Settings ›
+// AI Providers › "Refresh long conversations" first saves memory (the same
+// `?flush=` modes: fail / timeout skip the refresh silently, slow delays it
+// 3 s), then posts "Long conversation: started fresh and kept what {bot}
+// remembers." before the reply of the next message or Run now. There are no
+// CLI sessions or prompts here (`<recent_conversation>` is desktop-only).
 
 import type { Backend } from "./api";
 import {
@@ -32,6 +40,9 @@ import {
   NOTHING_TO_UNDO,
   PIN_LIMIT,
   remembered,
+  ROTATE_CHOICES,
+  ROTATE_INVALID,
+  rotated,
   sortItems,
   tooMany,
   unknownItem,
@@ -74,6 +85,7 @@ import {
   MEMORY_CHANGED,
   MEMORY_KINDS,
   MEMORY_LIMITS,
+  memoryTokens,
   type PermissionAnswer,
   type PlanCard,
   type PlanEdit,
@@ -218,6 +230,66 @@ const flushMode = query.get("flush");
 /** Failed flushes in a row, per bot (`Compactions` failure count). */
 const flushFailures = new Map<string, number>();
 const FLUSH_ERROR_AFTER = 3;
+
+/** `flush_memory` in the mock: changes nothing, except the `?flush=` modes. */
+async function mockFlush(botId: string) {
+  memoryOf(botId); // `unknown bot` like the other memory calls
+  const fail = (reason: string) => {
+    const failures = (flushFailures.get(botId) ?? 0) + 1;
+    flushFailures.set(botId, failures);
+    // Like `kbot://memory` when automatic updates stop: the tab shows the error line.
+    if (failures === FLUSH_ERROR_AFTER) memoryListeners.forEach((cb) => cb({ botId }));
+    throw new Error(`${UPDATE_FAILED_PREFIX}${reason}`);
+  };
+  if (flushMode === "fail") fail("Fake summarizer failed");
+  if (flushMode === "timeout") fail("it took longer than 60 seconds.");
+  if (flushMode === "slow") await new Promise((r) => setTimeout(r, 3000));
+  if (flushFailures.delete(botId)) memoryListeners.forEach((cb) => cb({ botId }));
+}
+
+// Long conversations (TASK-007), like `agent::run`'s rotation.
+/** `?context=N`: every reply sets the bot's session size to N tokens. */
+const contextParam = Number.parseInt(query.get("context") ?? "", 10);
+const contextOverride = Number.isFinite(contextParam) && contextParam >= 0 ? contextParam : null;
+/** The measured size of each bot's current session, in tokens (`bot_memory.context_tokens`). */
+const contextTokens = new Map<string, number>();
+
+/** After a reply: `?context=N`, else the size grows by ceil(chars / 3) of the exchange. */
+function measure(botId: string, chars: number) {
+  contextTokens.set(botId, contextOverride ?? (contextTokens.get(botId) ?? 0) + memoryTokens(chars));
+}
+
+/**
+ * Before a user message's or a job's reply: when the bot's session is at or
+ * over the setting and its memory is on (and automatic updates aren't paused
+ * after 3 failures), saves memory, then posts the note and starts the size
+ * from 0. A failed save skips it without a word; Stop while saving shows
+ * "Stopped" and no reply. `then` runs unless stopped.
+ */
+function maybeRotate(botId: string, then: () => void) {
+  const b = bot(botId);
+  const threshold = appSettings.memoryRotateTokens;
+  const size = contextTokens.get(botId) ?? 0;
+  const paused = (flushFailures.get(botId) ?? 0) >= FLUSH_ERROR_AFTER;
+  if (!(threshold > 0 && b.config.memory && !paused && size >= threshold)) return then();
+  let stopped = false;
+  setRunning(botId, () => {
+    stopped = true;
+    setRunning(botId, null);
+    push(botId, { type: "system", text: "Stopped" });
+  });
+  mockFlush(botId).then(
+    () => {
+      if (stopped) return;
+      contextTokens.set(botId, 0);
+      push(botId, { type: "system", text: rotated(b.name) });
+      then();
+    },
+    () => {
+      if (!stopped) then();
+    },
+  );
+}
 
 function memoryOf(botId: string): MockMemory {
   bot(botId);
@@ -1298,7 +1370,10 @@ export const mockBackend: Backend = {
     if (text.trim().toLowerCase() === SETUP_COMMAND) setupCommand(botId);
     else if (step && (bot(botId).setupState === "pending" || step === "edit")) advance(botId, step, text.trim());
     else if (/ask me|approval/i.test(text)) askPermission(botId, /ask me/i.test(text));
-    else reply(botId, `On it: “${text.trim()}”. (Browser mock, run \`npm run tauri dev\` for Claude.)`);
+    else {
+      const answer = `On it: “${text.trim()}”. (Browser mock, run \`npm run tauri dev\` for Claude.)`;
+      maybeRotate(botId, () => reply(botId, answer, () => measure(botId, [...text.trim()].length + [...answer].length)));
+    }
     return { ...message };
   },
   answerPermission: async (botId, messageId, answer) => {
@@ -1425,6 +1500,7 @@ export const mockBackend: Backend = {
     }
     if (running.has(botId)) throw new Error(BUSY);
     conversations.set(botId, []);
+    contextTokens.delete(botId); // the sessions are forgotten (`RESET_SESSIONS`)
     bot(botId).preview = "";
     clearedListeners.forEach((cb) => cb(botId));
     if (bot(botId).setupState === "pending") enter(botId, "kind");
@@ -1477,15 +1553,19 @@ export const mockBackend: Backend = {
     const s = b.config.schedule;
     const job = s.everyMinutes !== null ? `Every ${describeEvery(s.everyMinutes)}` : s.date !== null ? "Scheduled task" : "Daily job";
     push(botId, { type: "system", text: `${job} · Run now` });
-    reply(
-      botId,
-      `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`,
-      () => {
-        if (viewing === botId) return;
-        b.unread = true;
-        emitBots();
-      },
-      true,
+    const result = `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`;
+    maybeRotate(botId, () =>
+      reply(
+        botId,
+        result,
+        () => {
+          measure(botId, [...result].length);
+          if (viewing === botId) return;
+          b.unread = true;
+          emitBots();
+        },
+        true,
+      ),
     );
   },
   listTags: async () => sortedTags(),
@@ -1544,7 +1624,9 @@ export const mockBackend: Backend = {
     if (!defaultModel) throw new Error("Choose a model");
     const codexModel = settings.codexModel?.trim() || null;
     const antigravityModel = settings.antigravityModel?.trim() || null;
-    appSettings = { ...settings, defaultModel, codexModel, antigravityModel };
+    const memoryRotateTokens = settings.memoryRotateTokens ?? DEFAULT_APP_SETTINGS.memoryRotateTokens;
+    if (!ROTATE_CHOICES.some((c) => c.tokens === memoryRotateTokens)) throw new Error(ROTATE_INVALID);
+    appSettings = { ...settings, defaultModel, codexModel, antigravityModel, memoryRotateTokens };
     settingsListeners.forEach((cb) => cb({ ...appSettings }));
     return { ...appSettings };
   },
@@ -1874,20 +1956,7 @@ export const mockBackend: Backend = {
     if (said.length) m.watermarkAt = Math.max(...said.map((msg) => msg.createdAt));
     memoryChanged(botId);
   },
-  flushMemory: async (botId) => {
-    memoryOf(botId); // `unknown bot` like the other memory calls
-    const fail = (reason: string) => {
-      const failures = (flushFailures.get(botId) ?? 0) + 1;
-      flushFailures.set(botId, failures);
-      // Like `kbot://memory` when automatic updates stop: the tab shows the error line.
-      if (failures === FLUSH_ERROR_AFTER) memoryListeners.forEach((cb) => cb({ botId }));
-      throw new Error(`${UPDATE_FAILED_PREFIX}${reason}`);
-    };
-    if (flushMode === "fail") fail("Fake summarizer failed");
-    if (flushMode === "timeout") fail("it took longer than 60 seconds.");
-    if (flushMode === "slow") await new Promise((r) => setTimeout(r, 3000));
-    if (flushFailures.delete(botId)) memoryListeners.forEach((cb) => cb({ botId }));
-  },
+  flushMemory: async (botId) => mockFlush(botId),
   undoMemory: async (botId, expectedVersion) => {
     const m = memoryOf(botId);
     checkVersion(m, expectedVersion);

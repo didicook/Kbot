@@ -463,6 +463,12 @@ export interface AppSettings {
   antigravityModel: string | null;
   effort: Effort;
   theme: Theme;
+  /**
+   * "Refresh long conversations" (TASK-007), in tokens: a bot with memory on
+   * starts a fresh session, keeping its memory, once its current one reaches
+   * this size. 0 = off; one of `ROTATE_CHOICES` (src/lib/memory.ts).
+   */
+  memoryRotateTokens: number;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -472,6 +478,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   antigravityModel: null,
   effort: "medium",
   theme: "light",
+  memoryRotateTokens: 100000,
 };
 
 export const DEFAULT_SCHEDULE: Schedule = {

@@ -13,9 +13,9 @@ use serde::de::DeserializeOwned;
 use crate::memory;
 use crate::migrate;
 use crate::models::{
-    AgentConfig, AppSettings, Avatar, Bot, DEFAULT_MODEL, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind,
-    MemoryOps, MemoryRevision, MemorySource, Message, MessageBody, Provider, RevisionReason, SetupState, Tag, Team,
-    TeamMode,
+    AgentConfig, AppSettings, Avatar, Bot, DEFAULT_MODEL, DEFAULT_ROTATE_TOKENS, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind,
+    MemoryOps, MemoryRevision, MemorySource, Message, MessageBody, Provider, RevisionReason, ROTATE_CHOICES, SetupState, Tag,
+    Team, TeamMode,
 };
 use crate::setup::Step;
 
@@ -336,8 +336,19 @@ pub(crate) fn take_memory_log() -> Vec<String> {
     MEMORY_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
-/// Forgets what every provider's session saw of memory (sessions forgotten).
-const RESET_INJECTED: &str = "UPDATE bot_memory SET injected = '{}' WHERE bot_id = ?1";
+/// Every provider's session was forgotten: forgets what they saw of memory
+/// and the measured session size (TASK-007).
+const RESET_SESSIONS: &str =
+    "UPDATE bot_memory SET injected = '{}', context_tokens = 0, context_provider = NULL WHERE bot_id = ?1";
+
+/// Forgets `provider`'s session record in `bot_memory` (`?1` bot, `?2`
+/// provider): what it saw of memory, and its measured size when the size is
+/// that provider's.
+const FORGET_PROVIDER_SESSION: &str = "UPDATE bot_memory SET
+       injected = CASE WHEN json_valid(injected) THEN json_remove(injected, '$.' || ?2) ELSE injected END,
+       context_tokens = CASE WHEN context_provider = ?2 THEN 0 ELSE context_tokens END,
+       context_provider = CASE WHEN context_provider = ?2 THEN NULL ELSE context_provider END
+     WHERE bot_id = ?1";
 
 /// What one turn sends of a bot's memory (TASK-004).
 #[derive(Debug, Clone, PartialEq)]
@@ -537,7 +548,7 @@ impl Store {
             return Err(format!("unknown bot {bot_id}"));
         }
         tx.execute("DELETE FROM messages WHERE bot_id = ?1", params![bot_id]).map_err(err)?;
-        tx.execute(RESET_INJECTED, params![bot_id]).map_err(err)?;
+        tx.execute(RESET_SESSIONS, params![bot_id]).map_err(err)?;
         tx.commit().map_err(err)
     }
 
@@ -592,20 +603,88 @@ impl Store {
     }
 
     /// `None` makes the next run on `provider` start a fresh session (and
-    /// drops that provider's `injected` record).
+    /// drops that provider's `injected` record, and its measured size when
+    /// the size is that provider's, TASK-007).
     pub fn set_session_id(&self, bot_id: &str, provider: Provider, session_id: Option<&str>) -> Result<(), String> {
         if session_id.is_some() {
             return self.update_bot(bot_id, &format!("{} = ?2", session_column(provider)), &[&session_id]);
         }
         let tx = self.conn.unchecked_transaction().map_err(err)?;
         self.update_bot(bot_id, &format!("{} = NULL", session_column(provider)), &[])?;
+        tx.execute(FORGET_PROVIDER_SESSION, params![bot_id, to_text(&provider)]).map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// Session rotation (TASK-007, plan B.3 step 3): forgets `provider`'s
+    /// session only (the other providers' are kept) and sets the measured
+    /// size to 0, in one transaction.
+    pub fn rotate_session(&self, bot_id: &str, provider: Provider) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        self.update_bot(bot_id, &format!("{} = NULL", session_column(provider)), &[])?;
+        tx.execute(FORGET_PROVIDER_SESSION, params![bot_id, to_text(&provider)]).map_err(err)?;
+        tx.execute("UPDATE bot_memory SET context_tokens = 0, context_provider = NULL WHERE bot_id = ?1", [bot_id])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// The measured size of the bot's current session, in tokens, and the
+    /// provider it belongs to (TASK-007); `(0, None)` when nothing was
+    /// measured (or the bot has no `bot_memory` row yet).
+    pub fn context(&self, bot_id: &str) -> Result<(i64, Option<Provider>), String> {
+        let row: Option<(i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT context_tokens, context_provider FROM bot_memory WHERE bot_id = ?1",
+                [bot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(match row {
+            Some((tokens, provider)) => {
+                let provider = provider.and_then(|p| serde_json::from_value::<Provider>(p.into()).ok());
+                match provider {
+                    Some(p) => (tokens, Some(p)),
+                    None => (0, None),
+                }
+            }
+            None => (0, None),
+        })
+    }
+
+    /// Saves the measured size of `provider`'s session after a turn
+    /// (TASK-007). Bookkeeping only, like `set_memory_injected`: no version
+    /// bump, revision, `updated_at` or event.
+    pub fn set_context(&self, bot_id: &str, provider: Provider, tokens: i64) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        ensure_memory_row(&tx, bot_id, now_ms())?;
         tx.execute(
-            "UPDATE bot_memory SET injected = json_remove(injected, '$.' || ?2)
-             WHERE bot_id = ?1 AND json_valid(injected)",
-            params![bot_id, to_text(&provider)],
+            "UPDATE bot_memory SET context_tokens = ?2, context_provider = ?3 WHERE bot_id = ?1",
+            params![bot_id, tokens.max(0), to_text(&provider)],
         )
         .map_err(err)?;
         tx.commit().map_err(err)
+    }
+
+    /// The last `limit` user/agent messages of a bot's chat posted before
+    /// `before_ms` (all when `None`), leaving out onboarding; oldest first.
+    /// What a rotated session gets as `<recent_conversation>` (TASK-007).
+    pub fn recent_messages(&self, bot_id: &str, before_ms: Option<i64>, limit: usize) -> Result<Vec<Message>, String> {
+        let mut last: Vec<Message> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, created_at, body FROM messages
+                 WHERE bot_id = ?1 AND json_extract(body, '$.type') IN ('user', 'agent') AND onboarding = 0
+                   AND created_at < ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+            )
+            .map_err(err)?
+            .query_map(params![bot_id, before_ms.unwrap_or(i64::MAX), limit as i64], message_from_row)
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)?;
+        last.reverse();
+        Ok(last)
     }
 
     /// Makes the next run on any provider start fresh, e.g. after the bot's
@@ -613,7 +692,7 @@ impl Store {
     pub fn forget_sessions(&self, bot_id: &str) -> Result<(), String> {
         let tx = self.conn.unchecked_transaction().map_err(err)?;
         self.update_bot(bot_id, "claude_session_id = NULL, codex_session_id = NULL, antigravity_session_id = NULL", &[])?;
-        tx.execute(RESET_INJECTED, params![bot_id]).map_err(err)?;
+        tx.execute(RESET_SESSIONS, params![bot_id]).map_err(err)?;
         tx.commit().map_err(err)
     }
 
@@ -879,6 +958,11 @@ impl Store {
             antigravity_model: self.app_setting("antigravity_model").filter(|m| !m.is_empty()),
             effort: self.app_setting_enum("effort").unwrap_or_default(),
             theme: self.app_setting_enum("theme").unwrap_or_default(),
+            memory_rotate_tokens: self
+                .app_setting("memory_rotate_tokens")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|v| ROTATE_CHOICES.contains(v))
+                .unwrap_or(DEFAULT_ROTATE_TOKENS),
         }
     }
 
@@ -888,7 +972,8 @@ impl Store {
         self.set_app_setting("codex_model", settings.codex_model.as_deref().unwrap_or(""))?;
         self.set_app_setting("antigravity_model", settings.antigravity_model.as_deref().unwrap_or(""))?;
         self.set_app_setting("effort", &to_text(&settings.effort))?;
-        self.set_app_setting("theme", &to_text(&settings.theme))
+        self.set_app_setting("theme", &to_text(&settings.theme))?;
+        self.set_app_setting("memory_rotate_tokens", &settings.memory_rotate_tokens.to_string())
     }
 
     // Memory (TASK-003, PRD Part B). Rules and limits live in `memory.rs`.
@@ -1532,6 +1617,7 @@ mod tests {
             antigravity_model: Some("gemini-4-neon".into()),
             effort: Effort::High,
             theme: Theme::Dark,
+            memory_rotate_tokens: 50_000,
         };
         store.set_app_settings(&saved).unwrap();
         assert_eq!(store.app_settings(), saved);
@@ -3359,5 +3445,127 @@ mod tests {
         let pending = store.pending_messages("a").unwrap();
         assert_eq!(pending.len(), 1, "only the user message");
         assert!(matches!(pending[0].body, MessageBody::User { .. }));
+    }
+
+    // TASK-007: session size, rotation and the rotation setting.
+
+    fn context_row(store: &Store, bot_id: &str) -> (i64, Option<String>) {
+        store
+            .conn
+            .query_row("SELECT context_tokens, context_provider FROM bot_memory WHERE bot_id = ?1", [bot_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn context_is_per_provider_and_reset_with_sessions() {
+        let mut store = memory_store();
+        // No bot_memory row yet.
+        assert_eq!(store.context("a").unwrap(), (0, None));
+        assert_eq!(store.context("nope").unwrap(), (0, None), "unknown bot reads as nothing measured");
+        store.set_context("a", Provider::Claude, 110_000).unwrap();
+        assert_eq!(store.context("a").unwrap(), (110_000, Some(Provider::Claude)));
+        assert_eq!(context_row(&store, "a"), (110_000, Some("claude".into())));
+        // Bookkeeping only: the memory still reads as never written.
+        let m = store.memory("a").unwrap();
+        assert_eq!((m.version, m.updated_at), (0, None));
+        store.set_context("a", Provider::Claude, -5).unwrap();
+        assert_eq!(store.context("a").unwrap(), (0, Some(Provider::Claude)), "never negative");
+
+        // Forgetting another provider's session keeps a Claude count.
+        store.set_context("a", Provider::Claude, 90_000).unwrap();
+        store.set_session_id("a", Provider::Codex, None).unwrap();
+        assert_eq!(store.context("a").unwrap(), (90_000, Some(Provider::Claude)));
+        // Forgetting Claude's zeroes it.
+        store.set_session_id("a", Provider::Claude, None).unwrap();
+        assert_eq!(store.context("a").unwrap(), (0, None));
+        // A Codex count isn't touched by forgetting Claude's session.
+        store.set_context("a", Provider::Codex, 5_000).unwrap();
+        store.set_session_id("a", Provider::Claude, None).unwrap();
+        assert_eq!(store.context("a").unwrap(), (5_000, Some(Provider::Codex)));
+        // Saving a session id leaves it.
+        store.set_session_id("a", Provider::Codex, Some("t1")).unwrap();
+        assert_eq!(store.context("a").unwrap(), (5_000, Some(Provider::Codex)));
+
+        // forget_sessions (a config change) and clear_messages zero it.
+        store.forget_sessions("a").unwrap();
+        assert_eq!(context_row(&store, "a"), (0, None));
+        store.set_context("a", Provider::Antigravity, 7_000).unwrap();
+        store.clear_messages("a").unwrap();
+        assert_eq!(context_row(&store, "a"), (0, None));
+
+        // Forget everything (memory) keeps it: the session continues.
+        store.set_context("a", Provider::Claude, 120_000).unwrap();
+        add(&mut store, "Alpha");
+        store.forget_memory("a").unwrap();
+        assert_eq!(store.context("a").unwrap(), (120_000, Some(Provider::Claude)));
+        // Other bots are untouched.
+        assert_eq!(store.context("b").unwrap(), (0, None));
+    }
+
+    #[test]
+    fn rotate_session_forgets_only_that_provider() {
+        let store = memory_store();
+        store.set_session_id("a", Provider::Claude, Some("c1")).unwrap();
+        store.set_session_id("a", Provider::Codex, Some("x1")).unwrap();
+        store.set_memory_injected("a", Provider::Claude, 3).unwrap();
+        store.set_memory_injected("a", Provider::Codex, 2).unwrap();
+        store.set_context("a", Provider::Claude, 110_000).unwrap();
+        store.rotate_session("a", Provider::Claude).unwrap();
+        assert_eq!(store.session_id("a", Provider::Claude).unwrap(), None);
+        assert_eq!(store.session_id("a", Provider::Codex).unwrap().as_deref(), Some("x1"));
+        assert_eq!(injected(&store, "a"), [("codex".to_string(), 2)]);
+        assert_eq!(store.context("a").unwrap(), (0, None));
+        assert!(store.rotate_session("nope", Provider::Claude).is_err());
+        // A bot with no memory row rotates too.
+        store.set_session_id("b", Provider::Antigravity, Some("g1")).unwrap();
+        store.rotate_session("b", Provider::Antigravity).unwrap();
+        assert_eq!(store.session_id("b", Provider::Antigravity).unwrap(), None);
+    }
+
+    #[test]
+    fn recent_messages_skips_onboarding_and_newer() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bot(bot("a", 1)).unwrap();
+        let at = |store: &mut Store, t: i64, body: MessageBody| {
+            store.push_message("a", Message { created_at: t, ..Message::new(body) }).unwrap();
+        };
+        // Pending setup: onboarding.
+        at(&mut store, 1, MessageBody::User { text: "onboarding answer".into() });
+        at(&mut store, 2, MessageBody::agent("onboarding question"));
+        store.set_setup("a", SetupState::Done, None).unwrap();
+        for t in 10..18 {
+            let body = if t % 2 == 0 { MessageBody::User { text: format!("u{t}") } } else { MessageBody::agent(format!("b{t}")) };
+            at(&mut store, t, body);
+        }
+        at(&mut store, 18, MessageBody::System { text: "note".into() });
+        at(&mut store, 20, MessageBody::User { text: "the message being answered".into() });
+        let texts = |m: Vec<Message>| -> Vec<i64> { m.iter().map(|m| m.created_at).collect() };
+        assert_eq!(texts(store.recent_messages("a", Some(20), 6).unwrap()), [12, 13, 14, 15, 16, 17]);
+        assert_eq!(texts(store.recent_messages("a", Some(20), 100).unwrap()), [10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(texts(store.recent_messages("a", None, 2).unwrap()), [17, 20]);
+        assert_eq!(texts(store.recent_messages("a", Some(10), 6).unwrap()), Vec::<i64>::new(), "onboarding left out");
+    }
+
+    #[test]
+    fn app_settings_rotate_tokens() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.app_settings().memory_rotate_tokens, 100_000);
+        for v in [0, 50_000, 150_000, 100_000] {
+            store.set_app_settings(&AppSettings { memory_rotate_tokens: v, ..store.app_settings() }).unwrap();
+            assert_eq!(store.app_settings().memory_rotate_tokens, v);
+        }
+        for junk in ["12345", "abc", "", "-1"] {
+            store.set_app_setting("memory_rotate_tokens", junk).unwrap();
+            assert_eq!(store.app_settings().memory_rotate_tokens, 100_000, "{junk:?}");
+        }
+        // An older caller's object without the field keeps 100k.
+        let old = r#"{"provider":"claude","defaultModel":"claude-sonnet-5-5","codexModel":null,"effort":"medium","theme":"light"}"#;
+        let parsed: AppSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.memory_rotate_tokens, 100_000);
+        let json = serde_json::to_value(store.app_settings()).unwrap();
+        assert_eq!(json["memoryRotateTokens"], 100_000);
+        assert!(json.get("memory_rotate_tokens").is_none());
     }
 }

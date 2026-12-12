@@ -182,3 +182,30 @@ export function memoryBlock(summary: string, items: readonly Pick<MemoryItem, "k
 
 /** `Memory.blockChars` for a summary and sorted active facts. */
 export const blockChars = (memory: Pick<Memory, "summary" | "items">) => chars(memoryBlock(memory.summary, memory.items));
+
+// TASK-007: refreshing long conversations (session rotation). Same texts as
+// memory.rs / models.rs.
+
+/** The "Refresh long conversations" options in Settings › AI Providers, in order. */
+export const ROTATE_CHOICES = [
+  { id: "off", tokens: 0, label: "Off" },
+  { id: "50k", tokens: 50000, label: "50k" },
+  { id: "100k", tokens: 100000, label: "100k" },
+  { id: "150k", tokens: 150000, label: "150k" },
+] as const;
+export type RotateChoice = (typeof ROTATE_CHOICES)[number]["id"];
+
+/** The option for a saved `memoryRotateTokens`; anything else shows the default, 100k. */
+export function rotateChoice(tokens: number | null | undefined): RotateChoice {
+  return ROTATE_CHOICES.find((c) => c.tokens === tokens)?.id ?? "100k";
+}
+
+/** The `memoryRotateTokens` an option saves. */
+export function rotateTokens(choice: RotateChoice): number {
+  return ROTATE_CHOICES.find((c) => c.id === choice)?.tokens ?? 100000;
+}
+
+/** The chat note a refreshed turn posts once. Same text as `memory::rotated`. */
+export const rotated = (botName: string) => `Long conversation: started fresh and kept what ${botName} remembers.`;
+/** `update_app_settings` with another value. Same text as `models::ROTATE_INVALID`. */
+export const ROTATE_INVALID = "Choose when to refresh long conversations.";

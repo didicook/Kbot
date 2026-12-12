@@ -33,6 +33,7 @@ const APP: AppSettings = {
   antigravityModel: null,
   effort: "medium",
   theme: "light",
+  memoryRotateTokens: 100000,
 };
 
 const CODEX: CodexModels = {
