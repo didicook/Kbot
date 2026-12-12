@@ -9,7 +9,7 @@ import {
   providerLabel,
   withSaved,
 } from "./aiModels.ts";
-import type { AgentConfig, AntigravityModels, AppSettings, CodexModels, Effort, Provider } from "./types";
+import type { AgentConfig, AntigravityModels, AppSettings, Bot, CodexModels, Effort, Provider, Team } from "./types";
 
 // A bot's own AI agent, model and effort against Kbot Settings: shared by
 // Edit > AI Provider and the chat box's AI chip. No JSX and no backend here,
@@ -152,6 +152,12 @@ export function chipText(
 /** "Claude · Opus 5.5 High": the chip's whole label, as its tooltip shows it. */
 export const chipLabel = ({ provider, model, effort }: { provider: string; model: string; effort: string }) =>
   `${provider} · ${model} ${effort}`;
+
+/** The team's orchestrator (the lead bot), or undefined when that bot is gone. */
+export const teamLead = (team: Pick<Team, "leadId">, bots: Bot[]): Bot | undefined => bots.find((b) => b.id === team.leadId);
+
+/** The AI popover's heading: "AI for Nova", or "AI for Nova (orchestrator)" in a team chat. */
+export const aiHeading = (name: string, orchestrator = false) => `AI for ${name}${orchestrator ? " (orchestrator)" : ""}`;
 
 export type AiPick = { provider: Provider } | { model: string | null } | { effort: Effort };
 

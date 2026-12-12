@@ -7,7 +7,7 @@
 - **Create:** "+" › **New team** opens a wizard with Team, Orchestrator and Members steps, plus a Flow step when the run mode is Custom flow. A bot's right-click menu has **Move to team ›** (an existing team, or "New team with this bot…").
 - **Sidebar:** a team is one group row (team avatar, preview, lead's tags), with the lead and members listed under it with live status. The chevron collapses it; collapsed, the row shows what the team is doing ("1 working · 1 of 3 done"). Right-click: Open chat, Team settings, Show/Hide members, Export team…, Clear History, Disband team. A member's menu has Edit, Remove from team, Export…, Clear History, Delete Chat.
 - **Run modes:** **Let it decide** (the lead plans tasks for each request) or **Custom flow** (members run in the order you set on a steps list or a canvas).
-- **Team chat:** you talk to the lead. A **Plan card** shows each task, its member and status, and updates in place. Up to 3 members work at once. The lead reviews each result and can send it back. At the end it writes one reply.
+- **Team chat:** you talk to the lead. A **Plan card** shows each task, its member and status, and updates in place. Up to 3 members work at once. The lead reviews each result and can send it back. At the end it writes one reply. The chat box's **AI chip** shows and switches the orchestrator's AI ("AI for {lead} (orchestrator)"); a pick saves to the lead bot and applies from the next team request (TASK-002, see `ai-model-per-bot.md`).
 - **Plan card controls:** Pause team / Resume team, Edit plan (auto mode) or View flow (flow mode), and Retry / Skip / Stop team on a failed task. **Open ›** on a started task opens that member's chat.
 - **@mention:** type `@` to pick a member. "@Name …" goes to that member only, and its reply is copied into the team chat. If the member is busy with a team task, the text is added to that task instead.
 - **Member chat:** shows the lead's briefs and reviews as peach bubbles, a banner with **Back to team chat**, and your messages there marked "You · stepping in".
@@ -92,7 +92,7 @@
 | `src-tauri/src/events.rs` | `TEAMS`, `teams_changed` (and Dock badge), `message_only`, `cleared` |
 | `src-tauri/src/lib.rs` | team commands in `invoke_handler` |
 | `src/components/teams/NewTeamWizard.tsx` | `NewTeamWizard`, `defaultLeadName`, `defaultInstructions`, `ColorPicker`, `ModePicker` |
-| `src/components/teams/TeamChatView.tsx` | `TeamChatView`, `mentionOf`, message rendering, `Composer` with `mentions` |
+| `src/components/teams/TeamChatView.tsx` | `TeamChatView`, `mentionOf`, message rendering, `Composer` with `mentions` and the lead's `AiChip` (`teamLead`, `aiHeading` in `botAi.ts`); "More settings…" opens the lead's `EditBotDialog` on AI Provider |
 | `src/components/teams/PlanCard.tsx` | `PlanCard`, `TaskRow`, `EditPlanDialog`, `stepsOf` |
 | `src/components/teams/FlowEditor.tsx` | `FlowStepsList`, `FlowCanvas`, `Inspector`, `useFlowEdits`, `normalize`, `waitsFor`, `describeRunOrder` |
 | `src/components/teams/TeamSettingsDialog.tsx` | `TeamSettingsDialog`, `MembersTab`, `RoleInput`, `RowMenu`, `CanvasOverlay` |
@@ -132,7 +132,7 @@ node --test --test-concurrency=1 --test-name-pattern="a team is exported" e2e/sh
 - The 1.0.4 commit message says the lead "can send one back once". The code allows up to `MAX_REVISIONS` = 2 send-backs in auto mode.
 - Only one request runs per team. A plain message while the team works is refused with `BUSY`; only @mentions and step-ins go through while it runs.
 - An orchestrator can't leave or be deleted until another member is made orchestrator (`leave_team`). `make_lead` keeps the old lead as a member.
-- Each member runs on its own provider, model and effort (`ai-model-per-bot.md`). The lead's planning and reviews use the lead's.
+- Each member runs on its own provider, model and effort (`ai-model-per-bot.md`). The lead's planning, reviews and final reply use the lead's (`ask_json_as_bot`, read from the store when each team request starts, so a pick in the team chat's AI chip applies from the next request; Rust unit test `as_bot_json_spec_uses_the_bots_own_model_and_effort` in `agent.rs`).
 - Team members are saved as `Skipped` with role and instructions, and `/setup` shows their current setup instead of starting onboarding (`setup::has_setup`; see `chat-commands.md`, `edit-any-time.md`).
 - The team composer only offers `/clear-history` (see `chat-commands.md`). Clearing a team chat leaves members' chats alone.
 - Related: `personal-agents.md`, `unread-counts-dock-badge.md` (team unread counts in the Dock badge), `tags-filters-search.md`, `bot-pictures-resizable-sidebar.md`.

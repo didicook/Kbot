@@ -2,6 +2,7 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import { backend, errorText } from "../lib/api";
 import {
   type AiPick,
+  aiHeading,
   aiOf,
   type BotAi,
   botAntigravityOptions,
@@ -117,7 +118,14 @@ function useBotAiPicker(bot: Bot, app: AppSettings) {
   };
 }
 
-export function AiChip(props: { bot: Bot; running: boolean; focusInput: () => void; onMoreSettings: () => void }) {
+export function AiChip(props: {
+  bot: Bot;
+  running: boolean;
+  focusInput: () => void;
+  onMoreSettings: () => void;
+  /** The popover's heading and accessible name; defaults to "AI for {bot}". */
+  heading?: string;
+}) {
   const app = useAppSettings();
   // Nothing to show until Kbot Settings have loaded.
   return app ? <LoadedAiChip {...props} app={app} /> : null;
@@ -129,12 +137,14 @@ function LoadedAiChip({
   running,
   focusInput,
   onMoreSettings,
+  heading,
 }: {
   bot: Bot;
   app: AppSettings;
   running: boolean;
   focusInput: () => void;
   onMoreSettings: () => void;
+  heading?: string;
 }) {
   const [open, setOpen] = useState(false);
   const chipRef = useRef<HTMLButtonElement>(null);
@@ -225,7 +235,7 @@ function LoadedAiChip({
       {open && (
         <AiPopover
           ref={popRef}
-          bot={bot}
+          heading={heading ?? aiHeading(bot.name)}
           app={app}
           running={running}
           picker={picker}
@@ -247,7 +257,7 @@ const focusChecked = (ref: RefObject<HTMLDivElement | null>) =>
 
 function AiPopover({
   ref,
-  bot,
+  heading,
   app,
   running,
   picker,
@@ -256,7 +266,8 @@ function AiPopover({
   onMoreSettings,
 }: {
   ref: RefObject<HTMLDivElement | null>;
-  bot: Bot;
+  /** "AI for {bot}", or "AI for {lead} (orchestrator)" in a team chat. */
+  heading: string;
   app: AppSettings;
   running: boolean;
   picker: ReturnType<typeof useBotAiPicker>;
@@ -282,11 +293,11 @@ function AiPopover({
     <div
       ref={ref}
       role="dialog"
-      aria-label={`AI for ${bot.name}`}
+      aria-label={heading}
       className={`${popoverSurface} absolute right-0 bottom-full z-30 mb-2 flex max-h-[min(560px,calc(100vh-140px))] w-[320px] flex-col gap-3.5 overflow-y-auto p-3.5`}
     >
       <div className="flex flex-col gap-0.5">
-        <p className="truncate text-[14px] font-semibold text-ink">AI for {bot.name}</p>
+        <p className="truncate text-[14px] font-semibold text-ink">{heading}</p>
         <p className="text-[12px] text-hint" data-testid="ai-source">
           {own ? "This bot's own choice" : "Same as Kbot Settings"}
         </p>

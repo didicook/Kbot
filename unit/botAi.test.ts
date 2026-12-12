@@ -6,6 +6,7 @@ import { describe, test } from "node:test";
 import { antigravityOptions, claudeModelName, codexOptions, withSaved } from "../src/lib/aiModels.ts";
 import {
   AI_FIELDS,
+  aiHeading,
   aiOf,
   appSummary,
   type BotAi,
@@ -21,8 +22,9 @@ import {
   mergeUntouchedAi,
   pickPatch,
   sameAi,
+  teamLead,
 } from "../src/lib/botAi.ts";
-import type { AgentConfig, AntigravityModels, AppSettings, CodexModels } from "../src/lib/types.ts";
+import type { AgentConfig, AntigravityModels, AppSettings, Bot, CodexModels } from "../src/lib/types.ts";
 
 const APP: AppSettings = {
   provider: "claude",
@@ -342,5 +344,32 @@ describe("mergeUntouchedAi (chat settings panel Save vs. AI chip picks)", () => 
     mergeUntouchedAi(draft, BASE, saved);
     assert.equal(draft.model, null);
     assert.equal(BASE.description, "Old description");
+  });
+});
+
+describe("teamLead / aiHeading (TASK-002: the team chat's AI chip)", () => {
+  // Only `id` and `name` matter to these helpers.
+  const member = (id: string, name: string) => ({ id, name }) as Bot;
+  const nova = member("b-nova", "Nova");
+  const ivy = member("b-ivy", "Ivy");
+  const rex = member("b-rex", "Rex");
+
+  test("teamLead is the bot whose id is the team's leadId", () => {
+    assert.equal(teamLead({ leadId: "b-nova" }, [ivy, nova, rex]), nova);
+    // Members (other bots in the list) are never picked.
+    assert.equal(teamLead({ leadId: "b-rex" }, [ivy, nova, rex]), rex);
+  });
+
+  test("teamLead is undefined when the lead bot is gone (no chip, AC-8)", () => {
+    assert.equal(teamLead({ leadId: "b-gone" }, [ivy, nova, rex]), undefined);
+    assert.equal(teamLead({ leadId: "b-nova" }, []), undefined);
+    assert.equal(teamLead({ leadId: "" }, [ivy, nova]), undefined);
+  });
+
+  test("aiHeading: bot and member chats keep 'AI for {bot}'; the team chat adds (orchestrator)", () => {
+    assert.equal(aiHeading("Nova"), "AI for Nova");
+    assert.equal(aiHeading("Nova", false), "AI for Nova");
+    assert.equal(aiHeading("Nova", true), "AI for Nova (orchestrator)");
+    assert.equal(aiHeading("Research Lead", true), "AI for Research Lead (orchestrator)");
   });
 });
