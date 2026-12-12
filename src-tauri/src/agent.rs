@@ -1108,6 +1108,43 @@ mod tests {
         }
     }
 
+    /// TASK-002 AC-2.2: `ask_json_as_bot` (team planning, reviews and the
+    /// final reply on the lead) builds its spec with `as_bot = true` and
+    /// default options, so it runs on the bot's own model and effort: a pick
+    /// in the team chat's AI chip applies to the next team request. With no
+    /// AI fields of its own, the bot follows Kbot Settings.
+    #[test]
+    fn as_bot_json_spec_uses_the_bots_own_model_and_effort() {
+        let settings = crate::store::Store::open_in_memory().unwrap().app_settings();
+        assert_eq!((settings.default_model.as_str(), settings.effort), ("claude-sonnet-5-5", Effort::Medium));
+        let schema = serde_json::json!({"type": "object", "properties": {"tasks": {"type": "array"}}});
+        let spec = |bot: &Bot| {
+            json_spec(bot, &settings, "sys".into(), "p".into(), schema.clone(), true, "/tmp/b".into(), JsonOptions::default())
+        };
+        let at = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+
+        // The lead's own choice: Opus 5.5, high.
+        let lead = bot(AgentConfig {
+            model: Some("claude-opus-5-5".into()),
+            effort: Some(Effort::High),
+            ..AgentConfig::default()
+        });
+        let s = spec(&lead);
+        assert_eq!((s.model.as_deref(), s.effort), (Some("claude-opus-5-5"), Some(Effort::High)));
+        let args = s.args();
+        assert_eq!(at(&args, "--model").as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(at(&args, "--effort").as_deref(), Some("high"));
+        assert!(at(&args, "--json-schema").is_some_and(|v| v.contains("\"tasks\"")));
+
+        // All AI fields None: Kbot Settings (Sonnet 5.5, medium).
+        let follows = bot(AgentConfig::default());
+        let s = spec(&follows);
+        assert_eq!((s.model.as_deref(), s.effort), (Some("claude-sonnet-5-5"), Some(Effort::Medium)));
+        let args = s.args();
+        assert_eq!(at(&args, "--model").as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(at(&args, "--effort").as_deref(), Some("medium"));
+    }
+
     #[test]
     fn json_options_override_model_and_effort() {
         let mut settings = crate::store::Store::open_in_memory().unwrap().app_settings();
