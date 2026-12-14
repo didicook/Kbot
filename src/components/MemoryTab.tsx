@@ -17,6 +17,7 @@ import {
   cleanFact,
   groupByKind,
   isFresher,
+  isSavingEdit,
   ITEM_LENGTH,
   keepEdited,
   KIND_LABELS,
@@ -88,7 +89,8 @@ export function MemoryTab({
   const summaryStart = useRef<number | undefined>(undefined);
   const [edit, setEditState] = useState<FactEdit>();
   const editRef = useRef<FactEdit | undefined>(undefined);
-  // The edit whose save is running (Enter then blur saves it once).
+  // The edit whose save is queued or running (Enter then blur saves it once).
+  // Matched by `isSavingEdit`, since `adopt` replaces the open edit object.
   const saving = useRef<FactEdit | undefined>(undefined);
   const [addText, setAddText] = useState("");
   const [addKind, setAddKind] = useState<MemoryKind>("fact");
@@ -266,7 +268,7 @@ export function MemoryTab({
   const listed = keepEdited(memory.items, edit);
   const finishEdit = async () => {
     const current = editRef.current;
-    if (!current || saving.current === current) return;
+    if (!current || isSavingEdit(saving.current, current)) return;
     const item = (loaded.current ?? memory).items.find((i) => i.id === current.id);
     if (!item) {
       // A background change removed (or merged) it while it was being edited:
@@ -294,7 +296,7 @@ export function MemoryTab({
       const now = editRef.current;
       return backend.updateMemoryItem(botId, item.id, patch, now?.id === current.id ? now.start : current.start);
     });
-    if (saving.current === current) saving.current = undefined;
+    if (isSavingEdit(saving.current, current)) saving.current = undefined;
     // Close it only if it is still this edit, unchanged since the save started.
     const open = editRef.current;
     if (saved && alive.current && open?.id === current.id && open.text === current.text && open.kind === current.kind) {

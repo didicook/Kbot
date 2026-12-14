@@ -10,6 +10,7 @@ import {
   forgetFailed,
   groupByKind,
   isFresher,
+  isSavingEdit,
   keepEdited,
   KIND_LABELS,
   lastUpdatedText,
@@ -183,6 +184,32 @@ describe("afterOwnWrite", () => {
     assert.equal(start, 6);
     start = afterOwnWrite(start, 6, 7);
     assert.equal(start, 7);
+  });
+});
+
+// Review r1 Major: a queued edit rebased by `adopt` is still the edit being saved.
+describe("isSavingEdit", () => {
+  const b = { id: "b", text: "new text", kind: "fact", start: 5 };
+  test("nothing is saving, or no edit is open: not saving", () => {
+    assert.equal(isSavingEdit(undefined, b), false);
+    assert.equal(isSavingEdit(b, undefined), false);
+  });
+  test("the same edit object: saving", () => {
+    assert.equal(isSavingEdit(b, b), true);
+  });
+  test("the open edit was rebased by an own write (new object, new start): still saving, so a blur doesn't save it twice", () => {
+    // What `adopt` does when another of the tab's writes lands while B's save is queued.
+    const rebased = { ...b, start: afterOwnWrite(b.start, 5, 6) };
+    assert.notEqual(rebased, b);
+    assert.equal(rebased.start, 6);
+    assert.equal(isSavingEdit(b, rebased), true);
+  });
+  test("the text or kind changed since the save started: a new save", () => {
+    assert.equal(isSavingEdit(b, { ...b, text: "newer text" }), false);
+    assert.equal(isSavingEdit(b, { ...b, kind: "preference" }), false);
+  });
+  test("another fact: not saving", () => {
+    assert.equal(isSavingEdit(b, { ...b, id: "c" }), false);
   });
 });
 

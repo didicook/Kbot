@@ -114,6 +114,19 @@ export const afterOwnWrite = (start: number, base: number, saved: number) =>
   start === base && saved === base + 1 ? saved : start;
 
 /**
+ * TASK-011 (review r1 Major): whether `open` is the edit whose save is already
+ * queued or running, so a blur or second Enter doesn't save it again. Compared
+ * by fact, text and kind, not by object: `adopt` rebases an open edit by
+ * replacing it with a new object (a new start), and that is still the same
+ * edit. A second save would carry the start from before that rebase and be
+ * refused as a false "Memory changed".
+ */
+export const isSavingEdit = (
+  saving: { id: string; text: string; kind: string } | undefined,
+  open: { id: string; text: string; kind: string } | undefined,
+) => !!saving && !!open && saving.id === open.id && saving.text === open.text && saving.kind === open.kind;
+
+/**
  * TASK-011: freshest wins. A loaded memory replaces the shown one unless it is
  * older (a late reload); an equal version is taken (e.g. a changed `error`).
  */
