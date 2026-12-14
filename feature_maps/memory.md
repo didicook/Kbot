@@ -6,7 +6,7 @@
 - Every bot has a memory: a **summary** (0–2,400 chars) and **facts** (1–300 chars each, kind `profile` / `preference` / `fact` / `decision` / `task`). It starts empty.
 - The switch `AgentConfig.memory` (TS `config.memory`) is on for every bot: new, team, old (saved without the key) and imported ones. A file that says `"memory": false` keeps it off. It is the switch in Edit › Memory (TASK-006). Changing it starts a new CLI session (`commands::same_session`).
 - Limits (chars = Unicode code points): 60 active facts, 20 pinned, 2,400-char summary, a `# Memory` block of at most 6,000 chars, 200 archived facts and 10 undo snapshots per bot (oldest purged).
-- Secrets (`sk-…`, `AKIA…`, `gh[pousr]_…`, PEM key blocks, `password:` / `api key=` values) are stored as `[redacted]`.
+- Secrets (`sk-…`, `AKIA…`, `gh[pousr]_…`, PEM key blocks) are stored as `[redacted]`. A labeled secret (`password:`, `passwd=`, `api key:`, `mật khẩu:`, any case) keeps its label and its value is redacted to the end of its line (TASK-014): `wifi password: correct horse battery` → `wifi password: [redacted]`. `pwd` is a label only when its value doesn't start with `/` or `~`, so `pwd: /home/x` (shell output) is kept.
 - Memory is never exported. Deleting a bot deletes its memory.
 - Every new CLI session starts with the bot's memory in its system instructions, on Claude Code, Codex and Antigravity (TASK-004). When the user changes memory during a conversation, the next turn is told what changed; the conversation isn't restarted.
 - Memory updates itself (TASK-005): after a turn, when a chat goes quiet, and on `flush_memory`, Kbot folds new messages into the summary and facts in the background. It never changes or removes facts the user added or pinned.

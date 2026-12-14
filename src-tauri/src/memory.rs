@@ -110,17 +110,28 @@ static PEM: LazyLock<Regex> =
 static API_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").unwrap());
 static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap());
 static GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{30,}").unwrap());
-static LABELED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(password|passwd|pwd|api[ _-]?key)(\s*[:=]\s*)\S+").unwrap());
+/// A labeled secret: the value is redacted to the end of its line.
+static LABELED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(password|passwd|api[ _-]?key|mật khẩu)(\s*[:=]\s*)\S[^\r\n]*").unwrap()
+});
+/// `pwd` is also the shell's working directory: a value that starts with
+/// `/` or `~` is a path, not a secret.
+static PWD_LABELED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(pwd)(\s*[:=]\s*)[^/~\s][^\r\n]*").unwrap());
 
 /// R10: replaces credentials with `[redacted]`. A labeled secret
-/// (`password: x`) keeps its label.
+/// (`password: x`, `api key=`, `mật khẩu:`) keeps its label; its value is
+/// redacted to the end of the line. `pwd` followed by a path (`/`, `~`) is
+/// not a secret.
 pub fn redact(text: &str) -> String {
     let text = PEM.replace_all(text, REDACTED);
     let text = API_KEY.replace_all(&text, REDACTED);
     let text = AWS_KEY.replace_all(&text, REDACTED);
     let text = GITHUB_TOKEN.replace_all(&text, REDACTED);
-    LABELED.replace_all(&text, "${1}${2}[redacted]").into_owned()
+    // `LABELED` first: a skipped `pwd: /path` must not hide a later
+    // `password:` on the same line.
+    let text = LABELED.replace_all(&text, "${1}${2}[redacted]");
+    PWD_LABELED.replace_all(&text, "${1}${2}[redacted]").into_owned()
 }
 
 /// R8 for a fact: redact, collapse every run of whitespace to one space,
@@ -1543,10 +1554,25 @@ mod tests {
             ("aws AKIAABCDEFGHIJKLMNOP done", "aws [redacted] done"),
             (&format!("token ghp_{}", "a1".repeat(18)), "token [redacted]"),
             (&format!("gho_{} and ghs_{}", "b".repeat(30), "C".repeat(36)), "[redacted] and [redacted]"),
+            // TASK-014 shared table (same rows in unit/memory.test.ts).
+            ("password: correct horse battery", "password: [redacted]"),
+            ("wifi password: correct horse battery", "wifi password: [redacted]"),
             ("My password: hunter2!", "My password: [redacted]"),
-            ("PASSWD=abc def", "PASSWD=[redacted] def"),
+            ("PASSWD=abc def", "PASSWD=[redacted]"),
             ("pwd = s3cret", "pwd = [redacted]"),
-            ("api key: k1 api_key=k2 api-key:k3 ApiKey=k4", "api key: [redacted] api_key=[redacted] api-key:[redacted] ApiKey=[redacted]"),
+            ("pwd: s3cret phrase /x", "pwd: [redacted]"),
+            ("api key: k1 api_key=k2 api-key:k3 ApiKey=k4", "api key: [redacted]"),
+            ("api_key=k2 x", "api_key=[redacted]"),
+            ("api-key:k3 y", "api-key:[redacted]"),
+            ("ApiKey=k4 z", "ApiKey=[redacted]"),
+            ("mật khẩu: một hai ba", "mật khẩu: [redacted]"),
+            ("MẬT KHẨU=abc def", "MẬT KHẨU=[redacted]"),
+            ("password: a b\nkeep this line", "password: [redacted]\nkeep this line"),
+            ("password: a b\r\nnext", "password: [redacted]\r\nnext"),
+            ("pwd: /home/x password: hunter2 x", "pwd: /home/x password: [redacted]"),
+            ("password: /etc/secret", "password: [redacted]"),
+            ("token sk-abcdefghijklmnop1234 then password: a b", "token [redacted] then password: [redacted]"),
+            ("password: x sk-abcdefghijklmnop1234", "password: [redacted]"),
             (
                 "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\ndef\n-----END RSA PRIVATE KEY-----\nafter",
                 "before\n[redacted]\nafter",
@@ -1555,17 +1581,57 @@ mod tests {
         ];
         for (input, want) in cases {
             assert_eq!(redact(input), want, "{input}");
+            assert_eq!(redact(want), want, "idempotent: {input}");
         }
-        for same in ["uses sk-learn for models", "the password reset flow", "AKIA alone", "sk-short", "task-1234567890abcdefghij", "password:"] {
+        for same in [
+            "uses sk-learn for models",
+            "the password reset flow",
+            "AKIA alone",
+            "sk-short",
+            "task-1234567890abcdefghij",
+            "password:",
+            "password:   ",
+            "pwd: /home/x",
+            "PWD=/Users/a/proj",
+            "pwd = ~/code",
+            "pwd: ~",
+            "pwd:\n/home/x",
+            "mypassword: x",
+            "xmật khẩu: abc",
+            "đmật khẩu: abc",
+            "mật khẩu mới",
+        ] {
             assert_eq!(redact(same), same);
         }
         assert_eq!(redact("password: [redacted]"), "password: [redacted]");
+        assert_eq!(redact("mật khẩu: [redacted]"), "mật khẩu: [redacted]");
         // Redaction counts toward the limit.
         let near = format!("{} password: x", "a".repeat(285));
         assert_eq!(near.chars().count(), 297);
         assert_eq!(clean_fact(&near).unwrap_err(), ITEM_LENGTH);
         assert_eq!(clean_fact("my  password:\nhunter2").unwrap(), "my password: [redacted]");
         assert_eq!(clean_summary("Key: sk-abcdefghijklmnopqrstuvwxyz\nok").unwrap(), "Key: [redacted]\nok");
+    }
+
+    #[test]
+    fn clean_redacts_the_whole_labeled_line() {
+        assert_eq!(clean_fact("wifi password: correct horse battery").unwrap(), "wifi password: [redacted]");
+        assert_eq!(clean_fact("pwd: /home/x").unwrap(), "pwd: /home/x");
+        assert_eq!(
+            clean_fact("wifi password: abc def\nrouter in the hall").unwrap(),
+            "wifi password: [redacted] router in the hall"
+        );
+        // The limit is checked after redaction: 300 typed, accepted shorter.
+        let long = format!("password: a {}", "s".repeat(288));
+        assert_eq!(long.chars().count(), 300);
+        assert_eq!(clean_fact(&long).unwrap(), "password: [redacted]");
+        let over = format!("{} password: abc", "s".repeat(280));
+        assert_eq!(over.chars().count(), 294);
+        assert_eq!(clean_fact(&over).unwrap_err(), ITEM_LENGTH);
+        assert_eq!(
+            clean_summary("Plan:\npassword: a b c\nShip Friday").unwrap(),
+            "Plan:\npassword: [redacted]\nShip Friday"
+        );
     }
 
     #[test]

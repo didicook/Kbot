@@ -59,8 +59,8 @@ fn remember_rules() {
 
     // Secrets: stored and returned redacted, so the note shows the stored text.
     let secret = remember_with(&mut store, "a", "my password: hunter2 for the wiki").unwrap();
-    assert_eq!(secret.text, "my password: [redacted] for the wiki");
-    assert_eq!(remembered(&secret.text), "Remembered: my password: [redacted] for the wiki");
+    assert_eq!(secret.text, "my password: [redacted]");
+    assert_eq!(remembered(&secret.text), "Remembered: my password: [redacted]");
 
     // 60 reached.
     let have = store.memory("a").unwrap().items.len();
