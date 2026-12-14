@@ -810,6 +810,7 @@ pub enum End {
     Cancelled,
     /// The call or the write failed, or a background call ran past
     /// `BACKGROUND_CALL_TIMEOUT` (TASK-010); counts toward the stop.
+    /// Chunks written before it stay written (TASK-013).
     Failed(String),
 }
 
@@ -865,7 +866,9 @@ pub fn snapshot(store: &Mutex<Store>, bot_id: &str, cutoff: Option<i64>) -> Resu
 /// The runtime core, without Tauri: sends each chunk of `snap` to `ask` and
 /// writes the checked ops in one transaction per chunk (plan B.4). The store
 /// lock is never held across a call. A version conflict reads everything
-/// again and retries once.
+/// again and retries once. A failure after earlier chunks keeps what they
+/// wrote (the watermark stays at the last written chunk) and ends the run as
+/// `Failed`: one failure (TASK-013).
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_with<F, Fut>(
     store: &Mutex<Store>,
@@ -2365,6 +2368,87 @@ mod compaction_tests {
             assert_eq!((m.version, m.watermark_at, m.summary.as_str()), (0, None, ""));
             assert!(revision_reasons(&store).is_empty());
         }
+    }
+
+    /// TASK-013: a later chunk fails. The chunks written before it stay
+    /// written (facts, summary, watermark at the last written chunk), the
+    /// rest stays pending, and the run counts as one failure, on both the
+    /// background path and a flush.
+    #[tokio::test]
+    async fn partial_chunk_failure_keeps_earlier_chunks_and_counts_once() {
+        // 30 long messages at 10..=39 make two chunks.
+        let two_chunks = || {
+            let store = Mutex::new(Store::open_in_memory().unwrap());
+            {
+                let mut s = store.lock().unwrap();
+                s.insert_bot(test_bot("a")).unwrap();
+                s.set_setup("a", SetupState::Done, None).unwrap();
+                // A watermark so the backfill cap (40) doesn't apply; it doesn't bump the version.
+                s.apply_memory_ops("a", 0, &MemoryOps { watermark_at: Some(1), ..MemoryOps::default() }, RevisionReason::Auto)
+                    .unwrap();
+                for n in 0..30 {
+                    s.push_message("a", user(10 + n, &"a".repeat(1500))).unwrap();
+                }
+            }
+            store
+        };
+        // Succeeds on the first call, fails on the second.
+        let reply = |n: usize| match n {
+            1 => Ok(json!({"summary": "S1", "add": [{"kind": "fact", "text": "Chunk 1 fact", "importance": 2}], "update": [], "remove": []})),
+            _ => Err("Fake summarizer failed".to_string()),
+        };
+
+        // Background (T1/T2): through `settle`, as the app runs it.
+        let store = two_chunks();
+        let all = chunks(&snap(&store).pending);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].lines.len(), all[0].watermark), (19, 28));
+        assert_eq!(all[1].lines.len(), 11);
+        let prompts = Mutex::new(Vec::new());
+        let c = Compactions::default();
+        let guard = c.try_begin("a").unwrap();
+        let out =
+            background_with(&store, &c, guard, snap(&store), Why::AfterTurn, None, "today", BACKGROUND_CALL_TIMEOUT, fake(&prompts, reply))
+                .await;
+        assert_eq!(
+            out,
+            Outcome { from: 0, to: 1, calls: 2, messages: all[0].lines.len(), end: End::Failed("Fake summarizer failed".into()) }
+        );
+        // Chunk 1 stays written; chunk 2 wrote nothing.
+        let m = store.lock().unwrap().memory("a").unwrap();
+        assert_eq!((m.summary.as_str(), m.version, m.watermark_at), ("S1", 1, Some(all[0].watermark)));
+        assert_eq!(m.items.len(), 1);
+        assert_eq!((m.items[0].text.as_str(), m.items[0].source), ("Chunk 1 fact", MemorySource::Auto));
+        assert_eq!(revision_reasons(&store).len(), 1);
+        // Chunk 2's messages are still pending, for the next trigger.
+        let pending = store.lock().unwrap().pending_messages("a").unwrap();
+        assert_eq!(pending.len(), all[1].lines.len());
+        assert_eq!(pending[0].created_at, 29);
+        // Chunk 2 was built from what chunk 1 wrote.
+        {
+            let p = prompts.lock().unwrap();
+            assert_eq!(p.len(), 2);
+            assert!(p[1].1.contains("Current summary:\nS1\n"));
+        }
+        // One failure for the run, not stopped, and the guard was freed.
+        assert_eq!(c.failure_count("a"), 1);
+        assert_eq!(c.stopped("a"), None);
+        assert!(c.last_failure_at("a").is_some());
+        assert!(c.try_begin("a").is_some());
+
+        // Flush (T3): the caller gets the error, chunk 1 still stays written.
+        let store = two_chunks();
+        let prompts = Mutex::new(Vec::new());
+        let c = Compactions::default();
+        let r = flush_with(&store, &c, "a", Why::Flush, || None, "t", FLUSH_TIMEOUT, |_| fake(&prompts, reply)).await;
+        assert_eq!(r, Err("Couldn't update memory: Fake summarizer failed".to_string()));
+        let m = store.lock().unwrap().memory("a").unwrap();
+        assert_eq!((m.summary.as_str(), m.version, m.watermark_at), ("S1", 1, Some(28)));
+        assert_eq!(revision_reasons(&store).len(), 1);
+        assert_eq!(store.lock().unwrap().pending_messages("a").unwrap().len(), 11);
+        assert_eq!(prompts.lock().unwrap().len(), 2);
+        assert_eq!(c.failure_count("a"), 1);
+        assert_eq!(c.stopped("a"), None);
     }
 
     #[tokio::test]
