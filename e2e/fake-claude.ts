@@ -41,6 +41,19 @@
 //   1 without the `system/init` event: a CLI that fails before the session
 //   starts. A file, not a flag, so a test can arm one run mid-test.
 //
+// - FAKE_CLAUDE_TEAM (a path to a JSON file, read on every call; missing =
+//   stock answers, TASK-016) drives a team lead's structured calls, told
+//   apart by their `--json-schema`: **plan** (has "tasks"), **review** (has
+//   "verdict") and **reply** (`"required":["reply"]`).
+//   `{ "tasks": [...], "fail": "plan" | "reply", "hold": "plan" | "reply", "holdFile": "" }`.
+//   With the file present a plan call answers `{"reply":"On it.","tasks":…}`
+//   (`tasks` or none), a review call accepts, and a reply call answers
+//   "Fake team reply.". `fail` makes that call write
+//   "fake-claude: bad MCP config" to stderr and exit 1 with no result (a lead
+//   whose own setup breaks the CLI). `hold` makes that call wait until
+//   `holdFile` exists (or its folder is gone), so a test can press Stop while
+//   it is in flight.
+//
 // The prompt arrives on stdin as a stream-json user message
 // (`--input-format stream-json`).
 //
@@ -97,6 +110,36 @@ if (failStart && !flag("--json-schema") && existsSync(failStart)) {
   rmSync(failStart, { force: true });
   process.stderr.write("fake-claude: failed to start\n");
   process.exit(1);
+}
+// A team lead's plan / review / reply call (TASK-016).
+const teamFile = process.env.FAKE_CLAUDE_TEAM;
+const leadSchema = flag("--json-schema") ?? "";
+const leadCall = leadSchema.includes('"tasks"')
+  ? "plan"
+  : leadSchema.includes('"verdict"')
+    ? "review"
+    : leadSchema.replace(/\s/g, "").includes('"required":["reply"]')
+      ? "reply"
+      : undefined;
+if (teamFile && leadCall && existsSync(teamFile)) {
+  const team: { tasks?: object[]; fail?: string; hold?: string; holdFile?: string } = JSON.parse(readFileSync(teamFile, "utf8"));
+  if (team.hold === leadCall && team.holdFile) {
+    while (!existsSync(team.holdFile) && existsSync(dirname(team.holdFile))) await new Promise((r) => setTimeout(r, 50));
+  }
+  if (team.fail === leadCall) {
+    process.stderr.write("fake-claude: bad MCP config\n");
+    process.exit(1);
+  }
+  const id = flag("--session-id") ?? randomUUID();
+  out({ type: "system", subtype: "init", session_id: id, apiKeySource: "none", tools: [], model: "fake" });
+  const structured =
+    leadCall === "plan"
+      ? { reply: "On it.", tasks: team.tasks ?? [] }
+      : leadCall === "review"
+        ? { verdict: "accept", notes: "", summary: "Looks good" }
+        : { reply: "Fake team reply." };
+  out({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(structured), structured_output: structured });
+  process.exit(0);
 }
 const sessionId = flag("--session-id") ?? flag("--resume") ?? randomUUID();
 out({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", tools: [], model: "fake" });
