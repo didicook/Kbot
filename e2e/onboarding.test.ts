@@ -4,7 +4,7 @@
 // Run with `npm run test:e2e`.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -20,6 +20,12 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
+
+/** The notifications an e2e build recorded instead of showing them (E2E-002), one JSON line each. */
+function notifications(): string[] {
+  const file = join(dataDir, "notifications.jsonl");
+  return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((line) => line !== "") : [];
+}
 
 test("a new bot is set up in the chat, then replies through Claude Code", async () => {
   const name = "Brief Bot";
@@ -63,6 +69,8 @@ test("a new bot is set up in the chat, then replies through Claude Code", async 
   } finally {
     await session.close();
   }
+  // E2E-002 TC-6: a plain chat reply never notifies.
+  assert.deepEqual(notifications(), [], "a chat reply records no notification");
 
   const db = new DatabaseSync(join(dataDir, "kbot.db"), { readOnly: true });
   try {
@@ -193,6 +201,9 @@ test("a bot can run on an interval instead of daily", async () => {
   } finally {
     db.close();
   }
+  // E2E-002 TC-5: neither run of this notify-off job recorded a notification.
+  // The second run marked the bot unread, which happens after notifying.
+  assert.deepEqual(notifications(), [], "a notify-off job records no notification");
 });
 
 test("a bot can do a task on a date, every month", async () => {
@@ -238,12 +249,19 @@ test("a bot can do a task on a date, every month", async () => {
     await browser.$(`${sidebarRow(name)}//span[@title="Runs monthly on the 31st at 08:00"]`).waitForExist();
 
     // A task can be run from the chat, not only from Settings.
+    assert.deepEqual(notifications(), [], "nothing recorded before the first run");
     await browser.$(button("Run now")).click();
     await waitForText(browser, "Scheduled task · Run now");
     await waitForText(browser, "Fake reply to: Do the task.");
+    // E2E-002 TC-3: an e2e build records the notification instead of showing it.
+    // It is written after the reply shows, so wait for it.
+    await browser.waitUntil(async () => notifications().length > 0, { timeoutMsg: "no notification recorded" });
   } finally {
     await session.close();
   }
+  const first = notifications();
+  assert.equal(first.length, 1, "one notification for the run");
+  assert.deepEqual(JSON.parse(first[0]), { title: name, body: "Fake reply to: Do the task." });
 
   const db = new DatabaseSync(join(dataDir, "kbot.db"));
   try {
@@ -273,9 +291,15 @@ test("a bot can do a task on a date, every month", async () => {
     // The reply after "Run now", and this one.
     const replies = () => browser.$$('//main//p[normalize-space()="Fake reply to: Do the task."]').length;
     await browser.waitUntil(async () => (await replies()) === 2);
+    await browser.waitUntil(async () => notifications().length > 1, { timeoutMsg: "no second notification recorded" });
   } finally {
     await reopened.close();
   }
+  // E2E-002 TC-4: the late run's notification is appended; the first line is kept.
+  const both = notifications();
+  assert.equal(both.length, 2, "two notifications after the late run");
+  assert.equal(both[0], first[0], "the first record is unchanged");
+  assert.deepEqual(JSON.parse(both[1]), { title: name, body: "Fake reply to: Do the task." });
 });
 
 /**

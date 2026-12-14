@@ -1,6 +1,11 @@
-//! E2E-001: keeps the app out of the way while the desktop e2e tests run.
+//! E2E-001 / E2E-002: keeps the app out of the way while the desktop e2e tests run.
 //!
-//! Only an e2e build (`--features e2e`) on macOS does anything here: it runs as an
+//! Notifications (E2E-002, every OS): an e2e build never shows an OS
+//! notification. `agent::notify` records each one it would have shown as a
+//! JSON line in `<KBOT_DATA_DIR>/notifications.jsonl` instead, so a test can
+//! check it was sent. Every other build notifies as before.
+//!
+//! The window (E2E-001): only an e2e build (`--features e2e`) on macOS does anything here: it runs as an
 //! accessory app from launch (no Dock icon, never made the active app), and its
 //! main window is fully transparent, lets clicks through, has no shadow, stays
 //! out of Mission Control and window cycling, and sits as far left as macOS
@@ -12,6 +17,32 @@
 /// Read by the tests, which check that a normal build never does.
 #[allow(dead_code)]
 pub const HIDES_APP: bool = cfg!(all(feature = "e2e", target_os = "macos"));
+
+/// Whether this build shows OS notifications. e2e builds (every OS) only
+/// record them (E2E-002), so `npm run test:e2e` never puts a banner on screen.
+pub const SHOWS_NOTIFICATIONS: bool = !cfg!(feature = "e2e");
+
+/// Where an e2e build records the notifications it didn't show, in KBOT_DATA_DIR.
+pub const NOTIFICATIONS_FILE: &str = "notifications.jsonl";
+
+/// One line of NOTIFICATIONS_FILE: `{"title":…,"body":…}` and a newline.
+pub fn notification_record(title: &str, body: &str) -> String {
+    let mut line = serde_json::json!({ "title": title, "body": body }).to_string();
+    line.push('\n');
+    line
+}
+
+/// Appends a notification that wasn't shown to `dir/NOTIFICATIONS_FILE`. The
+/// whole line goes in one write on an append-only file, so records from two
+/// runs notifying at once never mix.
+pub fn record_notification(dir: &std::path::Path, title: &str, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(NOTIFICATIONS_FILE))?;
+    file.write_all(notification_record(title, body).as_bytes())
+}
 
 /// Gap, in logical pixels, between the hidden window's right edge and the
 /// leftmost display. macOS keeps part of a window on a display, so this only
@@ -132,6 +163,66 @@ mod tests {
         const { assert!(HIDES_APP) };
         #[cfg(all(feature = "e2e", not(target_os = "macos")))]
         const { assert!(!HIDES_APP) };
+    }
+
+    #[test]
+    fn only_e2e_builds_skip_notifications() {
+        // `cargo test` (no features) must report a build that notifies (AC-2).
+        #[cfg(not(feature = "e2e"))]
+        const { assert!(SHOWS_NOTIFICATIONS, "a normal build must still show notifications") };
+        // An e2e build never shows one, on every OS (AC-1).
+        #[cfg(feature = "e2e")]
+        const { assert!(!SHOWS_NOTIFICATIONS, "an e2e build must never show a notification") };
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kbot-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn parse(line: &str) -> (String, String) {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        (v["title"].as_str().unwrap().to_string(), v["body"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn notification_record_is_one_json_line() {
+        let title = "Bot \"A\"";
+        let body = "line1\nline2 \u{2014} m\u{1ead}t kh\u{1ea9}u";
+        let line = notification_record(title, body);
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1, "the record must stay on one line: {line:?}");
+        assert_eq!(parse(line.trim_end()), (title.to_string(), body.to_string()));
+    }
+
+    #[test]
+    fn record_notification_appends_in_order() {
+        let dir = temp_dir();
+        let read = || std::fs::read_to_string(dir.join(NOTIFICATIONS_FILE)).unwrap();
+        record_notification(&dir, "A", "one").unwrap();
+        record_notification(&dir, "B", "two").unwrap();
+        let lines: Vec<(String, String)> = read().lines().map(parse).collect();
+        assert_eq!(lines, vec![("A".into(), "one".into()), ("B".into(), "two".into())]);
+
+        record_notification(&dir, "C", "three").unwrap();
+        record_notification(&dir, "D", "four").unwrap();
+        let lines: Vec<(String, String)> = read().lines().map(parse).collect();
+        assert_eq!(lines.len(), 4, "the file must be appended, never truncated");
+        assert_eq!(lines[0], ("A".into(), "one".into()));
+        assert_eq!(lines[3], ("D".into(), "four".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_notification_reports_an_unwritable_folder() {
+        let missing = std::env::temp_dir().join(format!("kbot-test-{}", uuid::Uuid::new_v4()));
+        assert!(record_notification(&missing, "A", "one").is_err());
+
+        let dir = temp_dir();
+        std::fs::create_dir(dir.join(NOTIFICATIONS_FILE)).unwrap();
+        assert!(record_notification(&dir, "A", "one").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

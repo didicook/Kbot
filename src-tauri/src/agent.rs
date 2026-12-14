@@ -13,6 +13,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::antigravity::{self, AntigravityStatus};
 use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
+use crate::e2e_window;
 use crate::events;
 use crate::memory::Rotation;
 use crate::models::{
@@ -497,6 +498,15 @@ fn failure_text(text: String, provider: Provider, extended: bool) -> String {
 }
 
 fn notify(app: &AppHandle, title: &str, body: String) {
+    // E2E-002: an e2e build never shows a banner; it records it for the tests.
+    if !e2e_window::SHOWS_NOTIFICATIONS {
+        eprintln!("e2e: notification not shown: {title}");
+        let dir = &app.state::<AppState>().data_dir;
+        if let Err(e) = e2e_window::record_notification(dir, title, &body) {
+            eprintln!("e2e: recording notification failed: {e}");
+        }
+        return;
+    }
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         eprintln!("notification failed: {e}");
     }
