@@ -290,12 +290,15 @@ test("the summarizer never changes or removes facts the user added or pinned", a
     await app.flush();
     const auto = (await app.memory()).items.find((i) => i.source === "auto")!;
     assert.equal(auto.text, "Talked about: msg 1");
-    const pinned = await invoke<MemoryItem>(app.browser, "update_memory_item", {
+    // update_memory_item returns the whole memory after the change (TASK-011).
+    const afterPin = await invoke<Memory>(app.browser, "update_memory_item", {
       botId: app.botId,
       itemId: auto.id,
       patch: { pinned: true },
       expectedVersion: null,
     });
+    const pinned = afterPin.items.find((i) => i.id === auto.id)!;
+    assert.equal(pinned.pinned, true);
     const user = await invoke<MemoryItem>(app.browser, "add_memory_item", {
       botId: app.botId,
       kind: "preference",

@@ -309,6 +309,7 @@ async function open(env: Record<string, string>) {
 
   const c = {
     browser,
+    dataDir,
     query,
     get botId() {
       return botId;
@@ -1317,3 +1318,338 @@ for (const [n, expect] of [
       assert.ok(!c.chatRuns().at(-1)!.prompt.includes("<memory_update>"), "no <memory_update> on the next turn");
     }));
 }
+
+// =====================================================================
+// TASK-011: no false CHANGED after the user's own edit (AC-1, AC-3, AC-4),
+// while a real background change still conflicts (AC-2). Steps follow each
+// other with no sleep, so the second action starts while or right after the
+// first write lands. A MutationObserver in the page records every CHANGED
+// banner and red error line for the whole case, so a banner that shows and
+// goes again still fails the test.
+// =====================================================================
+
+const A11 = "Team lead is An.";
+const B11 = "Use Postgres for the reporting DB.";
+const A11_NEW = "Team lead is Binh.";
+const B11_NEW = "Use MySQL for the reporting DB.";
+/** The open edit input of the row that was showing `text`. */
+const editingInput = (text: string) => `${panel}//li[@aria-label=${JSON.stringify(`Editing ${text}`)}]//input[@aria-label="Memory text"]`;
+
+/** Starts watching the Memory tab; the returned function stops and returns what was seen. */
+async function watchConflicts(c: Case) {
+  await c.browser.execute((changed: string) => {
+    const seen = { banner: 0, danger: [] as string[] };
+    const check = () => {
+      const p = document.querySelector('[role="dialog"] [role="tabpanel"][aria-label="Memory"]');
+      if (!p) return;
+      if ([...p.querySelectorAll("[role=alert]")].some((a) => (a.textContent ?? "").includes(changed))) seen.banner++;
+      for (const d of p.querySelectorAll("p.text-danger, :scope > p[role=alert]")) {
+        const t = (d.textContent ?? "").trim();
+        if (t && !seen.danger.includes(t)) seen.danger.push(t);
+      }
+    };
+    const mo = new MutationObserver(check);
+    mo.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    const iv = setInterval(check, 20);
+    check();
+    (window as unknown as { __kbotStopWatch: () => typeof seen }).__kbotStopWatch = () => {
+      mo.disconnect();
+      clearInterval(iv);
+      check();
+      return seen;
+    };
+  }, CHANGED);
+  return async () =>
+    (await c.browser.execute(() => (window as unknown as { __kbotStopWatch: () => unknown }).__kbotStopWatch())) as { banner: number; danger: string[] };
+}
+
+/** Clicks a fact's pencil and types `value` into that row's input (focus stays there). */
+async function editFact(c: Case, text: string, value: string) {
+  await c.browser.$(rowButton("Edit", text)).click();
+  await c.fill(editingInput(text), value);
+}
+
+/** The tag ("you" / "auto") of the listed row with `text`, if any. */
+const tagOf = (s: Snap, text: string) => s.rows.find((r) => r.split("|")[1] === text)?.split("|")[2];
+
+/** Waits until both rows show their new texts with tag `you` and no row is in edit mode. */
+async function waitSavedAsYou(c: Case, texts: string[]) {
+  await c.poll(async () => {
+    const s = await c.snap();
+    return s.editing === null && texts.every((t) => tagOf(s, t) === "you");
+  }, `${JSON.stringify(texts)} saved with tag you`, 5_000, 50).catch(async (err) => {
+    throw new Error(`${err.message}: ${JSON.stringify((await c.snap()).rows)}`);
+  });
+}
+
+test("TC-011-01 (TC-1): Enter on fact A, then at once Edit fact B + Enter: both save, no CHANGED", () =>
+  withApp(async (c) => {
+    const { browser } = c;
+    await c.seedD();
+    await c.openMem();
+    const v = (await c.memory()).version;
+    const stop = await watchConflicts(c);
+    await editFact(c, A11, A11_NEW);
+    await browser.keys("Enter");
+    await editFact(c, B11, B11_NEW); // no wait for A's write
+    await browser.keys("Enter");
+    await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
+    await sleep(500);
+    const seen = await stop();
+    assert.deepEqual(seen, { banner: 0, danger: [] }, "no CHANGED banner and no error line at any point");
+    const s = await c.snap();
+    assert.equal(s.conflict, "");
+    const m = await c.memory();
+    assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+    assert.deepEqual(
+      m.items.filter((i) => [A11_NEW, B11_NEW].includes(i.text)).map((i) => `${i.text}|${i.source}`).sort(),
+      [`${B11_NEW}|user`, `${A11_NEW}|user`].sort(),
+    );
+    await c.cancelDialog();
+  }));
+
+test("TC-011-02 (TC-2): fact A saves on blur when B's pencil is clicked, then B + Enter: both save, no CHANGED", () =>
+  withApp(async (c) => {
+    const { browser } = c;
+    await c.seedD();
+    await c.openMem();
+    const v = (await c.memory()).version;
+    const stop = await watchConflicts(c);
+    await editFact(c, A11, A11_NEW); // no Enter
+    // A mouse click on B's pencil: mousedown moves focus off A's input (A saves on blur), then click.
+    await browser.execute((el: HTMLElement) => {
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      (document.activeElement as HTMLElement | null)?.blur();
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      el.click();
+    }, await browser.$(rowButton("Edit", B11)));
+    await c.fill(editingInput(B11), B11_NEW);
+    await browser.keys("Enter");
+    await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
+    await sleep(500);
+    const seen = await stop();
+    assert.deepEqual(seen, { banner: 0, danger: [] }, "no CHANGED banner and no error line at any point");
+    const m = await c.memory();
+    assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+    assert.ok(m.items.some((i) => i.text === A11_NEW) && m.items.some((i) => i.text === B11_NEW), JSON.stringify(items(m)));
+    await c.cancelDialog();
+  }));
+
+test('TC-011-03 (TC-3): Undo right after the user\'s own edit shows "Undid the last change." and no CHANGED', () =>
+  withApp(async (c) => {
+    const { browser } = c;
+    await c.seedD();
+    await c.openMem();
+    assert.equal((await c.snap()).ctl.undo?.disabled, false, "Undo enabled (SEED-D steps)");
+    const stop = await watchConflicts(c);
+    await editFact(c, A11, A11_NEW);
+    await browser.keys("Enter");
+    await browser.$(panelButton("Undo last update")).click(); // no wait for the edit's write
+    await c.status(UNDID);
+    await c.poll(async () => tagOf(await c.snap(), A11) !== undefined, `"${A11}" listed again`, 5_000, 50);
+    await sleep(500);
+    const seen = await stop();
+    assert.equal(seen.banner, 0, "no CHANGED banner at any point");
+    const s = await c.snap();
+    assert.equal(s.status, UNDID);
+    assert.ok(!s.rows.some((r) => r.includes(A11_NEW)), JSON.stringify(s.rows));
+    const m = await c.memory();
+    assert.ok(m.items.some((i) => i.text === A11) && !m.items.some((i) => i.text === A11_NEW), JSON.stringify(items(m)));
+    await c.cancelDialog();
+  }));
+
+/**
+ * Holds SQLite's write lock so the tab's fact edit waits (busy_timeout is 5 s).
+ * The app's command then blocks its main thread, but the page keeps running, so
+ * the second action happens while the first write is still in flight, as with
+ * the mock's `?memwrite=slow`. `release` commits, which lets the held write run.
+ */
+function holdWrites(dataDir: string) {
+  const db = new DatabaseSync(join(dataDir, "kbot.db"));
+  db.exec("BEGIN IMMEDIATE");
+  return {
+    release: () => db.exec("COMMIT"),
+    close: () => db.close(),
+  };
+}
+
+type Then = "edit" | "undo";
+
+/**
+ * With the database held: edits fact A + Enter, then at once `then` (edit fact
+ * B + Enter, or click Undo), all in one page script with real clicks, input and
+ * keydown events. Releases the lock after 1 s and returns when (in the page's
+ * clock) each step ran, and when the lock went.
+ */
+async function heldBurst(c: Case, then: Then) {
+  const hold = holdWrites(c.dataDir);
+  try {
+    const burst = c.browser.execute(
+      async (then: Then, a: string, a2: string, b: string, b2: string) => {
+        const panel = () => document.querySelector('[role="dialog"] [role="tabpanel"][aria-label="Memory"]') as HTMLElement;
+        const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const byLabel = (label: string) => panel().querySelector(`button[aria-label="${CSS.escape(label)}"]`) as HTMLButtonElement;
+        const byText = (text: string) => [...panel().querySelectorAll("button")].find((x) => (x.textContent ?? "").trim() === text) as HTMLButtonElement;
+        // A mouse click: mousedown moves focus (an open input blurs), then click.
+        const click = (el: HTMLElement) => {
+          el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+          el.focus();
+          el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+          el.click();
+        };
+        const type = async (el: HTMLInputElement, value: string) => {
+          el.focus();
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, value);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          await sleep(30); // let React render the typed value before the key
+        };
+        const enter = (el: HTMLElement) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
+        const editRow = async (text: string, value: string) => {
+          click(byLabel(`Edit ${text}`));
+          const sel = `li[aria-label="${CSS.escape(`Editing ${text}`)}"] input[aria-label="Memory text"]`;
+          const end = performance.now() + 3_000;
+          let input: HTMLInputElement | null = null;
+          while (!(input = panel().querySelector(sel)) && performance.now() < end) await sleep(10);
+          if (!input) throw new Error(`no edit input for ${text}`);
+          await type(input, value);
+          enter(input);
+        };
+        await editRow(a, a2);
+        const firstAt = Date.now();
+        let undoDisabled: boolean | null = null;
+        if (then === "edit") await editRow(b, b2);
+        else {
+          const undo = byText("Undo last update");
+          undoDisabled = undo.disabled;
+          click(undo);
+        }
+        return { firstAt, thenAt: Date.now(), undoDisabled };
+      },
+      then,
+      A11,
+      A11_NEW,
+      B11,
+      B11_NEW,
+    );
+    // The page's answer only comes back once the app's main thread is free.
+    await sleep(1_000);
+    const releasedAt = Date.now();
+    hold.release();
+    const r = { ...(await burst), releasedAt };
+    assert.ok(r.thenAt < releasedAt, `the second action ran while the first write was held: ${JSON.stringify(r)}`);
+    return r;
+  } finally {
+    hold.close();
+  }
+}
+
+for (const [id, tc, then, step] of [
+  ["TC-011-01", "TC-1", "edit", "edit fact B + Enter"],
+  ["TC-011-03", "TC-3", "undo", "click Undo"],
+] as const) {
+  test(`${id} held (${tc}): Enter on fact A, then while A's write is in flight ${step}: no CHANGED`, () =>
+    withApp(async (c) => {
+      await c.seedD();
+      await c.openMem();
+      const v = (await c.memory()).version;
+      assert.equal((await c.snap()).ctl.undo?.disabled, false, "Undo enabled (SEED-D steps)");
+      const stop = await watchConflicts(c);
+      const r = await heldBurst(c, then);
+      if (then === "edit") await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
+      else {
+        assert.equal(r.undoDisabled, false, "Undo was enabled when clicked");
+        await c.status(UNDID);
+        await c.poll(async () => tagOf(await c.snap(), A11) !== undefined, `"${A11}" listed again`, 5_000, 50);
+      }
+      await sleep(500);
+      const seen = await stop();
+      assert.deepEqual(seen, { banner: 0, danger: [] }, `no CHANGED banner and no error line at any point: ${JSON.stringify(r)}`);
+      const m = await c.memory();
+      assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+      if (then === "edit") {
+        assert.deepEqual(
+          m.items.filter((i) => [A11_NEW, B11_NEW].includes(i.text)).map((i) => `${i.text}|${i.source}`).sort(),
+          [`${B11_NEW}|user`, `${A11_NEW}|user`].sort(),
+        );
+      } else {
+        const s = await c.snap();
+        assert.equal(s.status, UNDID);
+        assert.ok(!s.rows.some((x) => x.includes(A11_NEW)), JSON.stringify(s.rows));
+        assert.ok(m.items.some((i) => i.text === A11) && !m.items.some((i) => i.text === A11_NEW), JSON.stringify(items(m)));
+      }
+      await c.cancelDialog();
+    }));
+}
+
+// TC-4 on desktop uses plain WebDriver steps: the held lock above can't hold
+// a pin or an add (their transaction reads before it writes, so a lock taken
+// from outside fails them at once with "database is locked"; the app itself
+// has one connection). The in-flight race for these is proven on Mock-slow.
+for (const [n, action] of [
+  [1, "pin fact A"],
+  [2, "delete fact A"],
+  [3, 'add "Deploy Friday"'],
+] as const) {
+  test(`TC-011-04 row ${n} (TC-4, desktop variant): ${action}, then at once edit fact B: both save, no CHANGED`, () =>
+    withApp(async (c) => {
+      const { browser } = c;
+      await c.seedD();
+      await c.openMem();
+      const v = (await c.memory()).version;
+      const stop = await watchConflicts(c);
+      if (n === 1) await browser.$(rowButton("Pin", A11)).click();
+      else if (n === 2) await browser.$(rowButton("Delete", A11)).click();
+      else {
+        await c.fill("#memory-add", "Deploy Friday");
+        await browser.$(panelButton("Add")).click();
+      }
+      await editFact(c, B11, B11_NEW); // no wait for the first write
+      await browser.keys("Enter");
+      await waitSavedAsYou(c, [B11_NEW]);
+      if (n === 1) await browser.$(`${rowButton("Unpin", A11)}[@aria-pressed="true"]`).waitForDisplayed();
+      else if (n === 2) await browser.$(row(A11)).waitForExist({ reverse: true });
+      else await browser.$(row("Deploy Friday")).waitForDisplayed();
+      await sleep(500);
+      const seen = await stop();
+      assert.deepEqual(seen, { banner: 0, danger: [] }, "no CHANGED banner and no error line at any point");
+      const m = await c.memory();
+      assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+      assert.equal(m.items.find((i) => i.text === B11_NEW)?.source, "user");
+      if (n === 1) assert.equal(m.items.find((i) => i.text === A11)?.pinned, true);
+      if (n === 2) assert.ok(!m.items.some((i) => i.text === A11));
+      if (n === 3) assert.ok(m.items.some((i) => i.text === "Deploy Friday"));
+      await c.cancelDialog();
+    }));
+}
+
+test("TC-011-07 (TC-7, desktop twin): a background summary change during a fact edit still shows CHANGED on Enter and writes nothing", () =>
+  withApp(async (c) => {
+    const { browser } = c;
+    await c.seedD();
+    await c.openMem();
+    await editFact(c, A11, "edited text");
+    // The background write goes through invoke, so focus stays in A's input (no blur-save).
+    const v = (await c.memory()).version;
+    await c.setSummary("Changed in the background");
+    const m1 = await c.waitMem((m) => m.version === v + 1, "the background summary");
+    await c.poll(async () => (await c.snap()).summary === "Changed in the background", "the change visible", 3_000, 50);
+    let s = await c.snap();
+    assert.equal(s.focus, "Memory text", "focus is still in A's input");
+    assert.equal(s.conflict, "", "CHANGED not shown before Enter");
+
+    await browser.keys("Enter");
+    const conflict = `${panel}//*[@role="alert"][contains(., ${JSON.stringify(CHANGED)})]`;
+    await browser.$(conflict).waitForDisplayed();
+    assert.ok(await browser.$(panelButton("Reload")).isDisplayed(), "a Reload button");
+    assert.equal((await c.snap()).editing?.value, "edited text", "A's input keeps the typed text");
+    const m2 = await c.memory();
+    assert.equal(m2.version, m1.version, "nothing written: version unchanged");
+    assert.ok(!m2.items.some((i) => i.text === "edited text"), "the typed text is not stored");
+
+    await browser.$(panelButton("Reload")).click();
+    await browser.$(conflict).waitForExist({ reverse: true });
+    s = await c.snap();
+    assert.equal(s.editing, null, "the edit input closes");
+    assert.equal(s.summary, "Changed in the background");
+    await c.cancelDialog();
+  }));
