@@ -245,7 +245,9 @@ pub fn spawn(app: AppHandle, ticket: Ticket, trigger: Trigger) {
 
 /// Runs one turn of `ticket.bot_id` and waits for it; errors are posted to
 /// the bot's chat like any reply. Team turns never rotate the bot's session
-/// (TASK-007), though they still measure it.
+/// (TASK-007), though they still measure it. While a rotation is pending (a
+/// rotated turn failed before its new session started, TASK-012), a team
+/// turn resumes the old session, as if the rotation had never been tried.
 pub async fn run_turn(app: &AppHandle, ticket: &Ticket, trigger: Trigger) -> Outcome {
     match run(app, ticket, trigger, false).await {
         Ok(outcome) => outcome,
@@ -280,22 +282,25 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
     let bin = bot_binary(app, &settings, &bot.config).await?;
 
     // After a job's header line, before the session is read (plan B.3).
-    let recent = match may_rotate {
-        true => match rotate_if_due(app, ticket, &bot, &settings, provider).await {
-            Rotation::Stopped => {
-                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
-                return Ok(Outcome { stopped: true, ..Outcome::default() });
-            }
-            Rotation::Rotated(recent) => recent,
-            Rotation::Kept => None,
-        },
-        false => None,
+    let rotation = match may_rotate {
+        true => rotate_if_due(app, ticket, &bot, &settings, provider).await,
+        false => Rotation::Kept,
+    };
+    let (rotating, recent) = match rotation {
+        Rotation::Stopped => {
+            post(app, bot_id, MessageBody::System { text: "Stopped".into() });
+            return Ok(Outcome { stopped: true, ..Outcome::default() });
+        }
+        Rotation::Rotated(recent) => (true, recent),
+        Rotation::Kept => (false, None),
     };
 
+    // A rotating turn starts a new session while the old one is still
+    // stored: it is forgotten only when the new one starts (TASK-012).
     let new_session = || Session::New(uuid::Uuid::new_v4().to_string());
-    let session = match state.store.lock().unwrap().session_id(bot_id, provider)? {
-        Some(id) => Session::Resume(id),
-        None => new_session(),
+    let session = match (rotating, state.store.lock().unwrap().session_id(bot_id, provider)?) {
+        (true, _) | (false, None) => new_session(),
+        (false, Some(id)) => Session::Resume(id),
     };
     let resume = matches!(session, Session::Resume(_));
     let memory = turn_memory(app, &bot, provider, resume);
@@ -322,7 +327,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         false => 0,
     };
     loop {
-        let mut reply = Reply::new(app, &bot, provider, job, seen);
+        let mut reply = Reply::new(app, &bot, provider, job, seen, rotating);
         let cancel = ticket.cancel.clone();
         let exit = match provider {
             Provider::Claude => claude::run(&bin, &spec, cancel, Some(&mut *input), |e| reply.on_event(e)).await,
@@ -397,8 +402,10 @@ fn context_base(stored: Result<(i64, Option<Provider>), String>, provider: Provi
 
 /// Session rotation (TASK-007, plan B.3): when the bot's session on
 /// `provider` is at or over "Refresh long conversations" and its memory is
-/// on, saves memory (Stop cancels it), forgets that session and posts the
-/// note. A failed flush keeps the session without a word in the chat.
+/// on, saves memory (Stop cancels it) and reads the recent conversation. The
+/// old session is forgotten and the note posted only when the new session
+/// starts (`Reply::on_event`, `Event::Init`, TASK-012). A failed flush keeps
+/// the session without a word in the chat.
 async fn rotate_if_due(app: &AppHandle, ticket: &Ticket, bot: &Bot, settings: &AppSettings, provider: Provider) -> Rotation {
     let state = app.state::<AppState>();
     let bot_id = bot.id.as_str();
@@ -414,8 +421,10 @@ async fn rotate_if_due(app: &AppHandle, ticket: &Ticket, bot: &Bot, settings: &A
     let cutoff = state.runs.started_at(bot_id);
     let rotation = crate::memory::rotate_with(&state.store, bot_id, provider, cutoff, flush, &ticket.cancel).await;
     if matches!(rotation, Rotation::Rotated(_)) {
-        post(app, bot_id, MessageBody::System { text: crate::memory::rotated(&bot.name) });
-        crate::store::log_memory(format!("memory {bot_id}: rotated the {} session at {tokens} tokens", provider.name()));
+        crate::store::log_memory(format!(
+            "memory {bot_id}: rotation due at {tokens} tokens, memory saved; starting a fresh {} session",
+            provider.name()
+        ));
     }
     rotation
 }
@@ -556,6 +565,9 @@ struct Reply<'a> {
     seen: Option<i64>,
     /// The CLI took the turn (`Event::Init`), so its size is measured (TASK-007).
     started: bool,
+    /// This turn rotates: the old session is forgotten and the note posted
+    /// on `Event::Init`, once (TASK-012).
+    rotation_pending: bool,
     /// The context size of the turn's last model call, when the CLI reports it.
     usage: Option<u64>,
     /// Chars the turn added to the session besides its prompt: reply texts,
@@ -564,7 +576,7 @@ struct Reply<'a> {
 }
 
 impl<'a> Reply<'a> {
-    fn new(app: &'a AppHandle, bot: &'a Bot, provider: Provider, job: bool, seen: Option<i64>) -> Self {
+    fn new(app: &'a AppHandle, bot: &'a Bot, provider: Provider, job: bool, seen: Option<i64>, rotating: bool) -> Self {
         Self {
             app,
             bot_id: &bot.id,
@@ -584,6 +596,7 @@ impl<'a> Reply<'a> {
             extended: bot.config.extended_tools,
             seen,
             started: false,
+            rotation_pending: rotating,
             usage: None,
             chars: 0,
         }
@@ -603,16 +616,35 @@ impl<'a> Reply<'a> {
                     return false;
                 }
                 self.started = true;
-                let state = self.app.state::<AppState>();
-                let store = state.store.lock().unwrap();
-                if let Err(e) = store.set_session_id(self.bot_id, self.provider, Some(&session_id)) {
-                    eprintln!("saving session failed: {e}");
-                }
-                // The CLI took this turn: its session has now seen this memory.
-                if let Some(version) = self.seen
-                    && let Err(e) = store.set_memory_injected(self.bot_id, self.provider, version)
-                {
-                    eprintln!("memory {}: recording what the session saw failed: {e}", self.bot_id);
+                let rotating = std::mem::take(&mut self.rotation_pending);
+                let committed = {
+                    let state = self.app.state::<AppState>();
+                    let store = state.store.lock().unwrap();
+                    // A rotating turn's new session started: forget the old
+                    // one now, before recording what this one saw (TASK-012).
+                    let committed = rotating
+                        && match crate::memory::commit_rotation(&store, self.bot_id, self.provider, &session_id) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("memory {}: committing the rotation failed: {e}", self.bot_id);
+                                false
+                            }
+                        };
+                    if !committed && let Err(e) = store.set_session_id(self.bot_id, self.provider, Some(&session_id)) {
+                        eprintln!("saving session failed: {e}");
+                    }
+                    // The CLI took this turn: its session has now seen this memory.
+                    if let Some(version) = self.seen
+                        && let Err(e) = store.set_memory_injected(self.bot_id, self.provider, version)
+                    {
+                        eprintln!("memory {}: recording what the session saw failed: {e}", self.bot_id);
+                    }
+                    committed
+                };
+                // `post` locks the store itself: the guard above is dropped.
+                if committed {
+                    self.system(crate::memory::rotated(self.bot_name));
+                    crate::store::log_memory(format!("memory {}: rotated the {} session", self.bot_id, self.provider.name()));
                 }
             }
             Event::TextStart => self.close(),
