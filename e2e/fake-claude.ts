@@ -35,6 +35,12 @@
 //   `assistant` usage. `{ "assistants": [usage, ...], "result": usage }` emits
 //   those usages as they are (the last one on the reply's event).
 //
+// - FAKE_CLAUDE_FAIL_START_FILE (a path, TASK-012): while that file exists,
+//   the next chat run (`-p` without `--json-schema`) deletes it, logs its
+//   prompt as usual, writes "fake-claude: failed to start" to stderr and exits
+//   1 without the `system/init` event: a CLI that fails before the session
+//   starts. A file, not a flag, so a test can arm one run mid-test.
+//
 // The prompt arrives on stdin as a stream-json user message
 // (`--input-format stream-json`).
 //
@@ -42,7 +48,7 @@
 // Every `-p` call's arguments and prompt are appended to FAKE_CLAUDE_PROMPTS
 // (JSON lines of {args, prompt}) if set.
 
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
@@ -84,6 +90,14 @@ const stdin = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const readLine = async () => JSON.parse((await stdin.next()).value as string);
 const prompt: string = (await readLine()).message.content;
 if (process.env.FAKE_CLAUDE_PROMPTS) appendFileSync(process.env.FAKE_CLAUDE_PROMPTS, JSON.stringify({ args, prompt }) + "\n");
+// One chat run that fails before it starts (TASK-012): the marker file is
+// deleted, so only the next chat run fails. No init event, exit code 1.
+const failStart = process.env.FAKE_CLAUDE_FAIL_START_FILE;
+if (failStart && !flag("--json-schema") && existsSync(failStart)) {
+  rmSync(failStart, { force: true });
+  process.stderr.write("fake-claude: failed to start\n");
+  process.exit(1);
+}
 const sessionId = flag("--session-id") ?? flag("--resume") ?? randomUUID();
 out({ type: "system", subtype: "init", session_id: sessionId, apiKeySource: "none", tools: [], model: "fake" });
 
