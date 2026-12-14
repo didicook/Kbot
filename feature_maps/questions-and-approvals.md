@@ -8,6 +8,7 @@
 - While a card waits, the sidebar spinner keeps going, but the typing dots are hidden. The sidebar preview shows the question, or "Wants to use X. Approve?".
 - After an answer the card locks and shows "Answered", "Approved", "Denied" or "Skipped". If the run ends first (stopped, finished or app quit), the card shows "Not answered in time: the run ended."
 - If a scheduled job asks, the bot is marked unread. With notifications on, you get "<bot> has a question for you." or "<bot> wants to use <tool>."
+  - e2e builds never show it; they append `{title, body}` to `<KBOT_DATA_DIR>/notifications.jsonl` (E2E-002).
 
 ## How it works
 1. **Spawn with a stdio permission channel.** `claude::RunSpec::args` passes `--input-format stream-json --permission-prompt-tool stdio --permission-mode bypassPermissions`. `claude::run` writes the prompt to stdin as a JSON line and keeps stdin open. It forwards lines from the run's `Ticket.input` receiver until a `result` event arrives.
