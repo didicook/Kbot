@@ -2592,6 +2592,150 @@ mod tests {
         assert_eq!(pending("set"), [12], "at or before memory_from: onboarding");
         assert_eq!(pending("old"), [10, 11, 12], "no memory_from: nothing left out");
         assert_eq!(pending("new"), Vec::<i64>::new(), "being set up: onboarding");
+        // 0012 ran after 0010 in the same run and dropped the column.
+        assert!(!has_column(&store.conn, "bots", "memory_from"));
+    }
+
+    fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+        conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", params![table, column], |r| r.get::<_, i64>(0))
+            .unwrap()
+            > 0
+    }
+
+    /// Every bot as the app reads it, as JSON (`Bot` has no `PartialEq`).
+    fn bots_json(conn: &Connection) -> serde_json::Value {
+        let bots: Vec<Bot> = conn
+            .prepare(&format!("{BOTS} ORDER BY id"))
+            .unwrap()
+            .query_map([], bot_from_row)
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        serde_json::to_value(bots).unwrap()
+    }
+
+    /// Every row `sql` returns, as text, for before/after checks.
+    fn rows(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |r| {
+            (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"))).collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap()
+        .map(|r| r.unwrap().join("|"))
+        .collect()
+    }
+
+    /// Migration 0012 on a database from 0011 (TASK-017 AC-2): `bots.memory_from`
+    /// is dropped, set or not, and every bot keeps everything else.
+    #[test]
+    fn migration_0012_drops_memory_from_on_an_upgraded_db() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for m in migrate::MIGRATIONS.iter().filter(|m| m.version <= 11) {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, ?2, 0)", params![m.version, m.name]).unwrap();
+        }
+        assert!(has_column(&conn, "bots", "memory_from"), "0009 added it");
+        conn.execute_batch(
+            "INSERT INTO tags (id, name, color, created_at) VALUES ('work', 'Work', '#123456', 1);
+             INSERT INTO teams (id, name, color, lead_id, created_at, updated_at) VALUES ('crew', 'Crew', '#654321', 'lead', 1, 1);
+             INSERT INTO bots (id, name, kind, icon, shape, color, pinned, created_at, updated_at, preview, unread, setup_state, config,
+                               last_run_at, team_id, team_role, team_order, memory_from)
+             VALUES ('lead', 'Lead', 'icon', 'happy', NULL, '#ff8800', 1, 1, 5, 'hi', 0, 'done',
+                     '{\"memory\":true,\"extendedTools\":true,\"webAccess\":true}', 42, 'crew', '', 0, 11),
+                    ('mate', 'Mate', 'shape', NULL, 'circle', '#00ff00', 0, 2, 6, '', 1, 'skipped',
+                     '{\"memory\":false,\"extendedTools\":false}', NULL, 'crew', 'Writes the brief', 1, NULL);
+             INSERT INTO bot_tags (bot_id, tag_id, added_at) VALUES ('lead', 'work', 3);
+             INSERT INTO bot_memory (bot_id, summary, version, updated_at) VALUES ('lead', 'Likes tea', 1, 7);
+             INSERT INTO bot_memory_items (id, bot_id, kind, text, source, created_at, updated_at)
+             VALUES ('f1', 'lead', 'fact', 'Works in Hanoi', 'user', 7, 7);",
+        )
+        .unwrap();
+        for id in ["lead", "mate"] {
+            for (k, at) in [10, 11, 12].into_iter().enumerate() {
+                let body = serde_json::to_string(&MessageBody::User { text: format!("{id} {k}") }).unwrap();
+                // The lead's first message was posted during onboarding.
+                let onboarding = id == "lead" && k == 0;
+                conn.execute(
+                    "INSERT INTO messages (id, bot_id, created_at, body, onboarding) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![format!("{id}{k}"), id, at, body, onboarding],
+                )
+                .unwrap();
+            }
+        }
+        let bots_before = bots_json(&conn);
+        let others = [
+            "SELECT * FROM messages ORDER BY id",
+            "SELECT * FROM bot_tags ORDER BY bot_id, tag_id",
+            "SELECT * FROM tags ORDER BY id",
+            "SELECT * FROM teams ORDER BY id",
+            "SELECT * FROM bot_memory ORDER BY bot_id",
+            "SELECT * FROM bot_memory_items ORDER BY id",
+            "SELECT * FROM bot_memory_revisions ORDER BY rowid",
+        ];
+        let others_before: Vec<_> = others.iter().map(|sql| rows(&conn, sql)).collect();
+
+        let mut store = Store::init(conn).unwrap();
+        assert!(!has_column(&store.conn, "bots", "memory_from"));
+        let (applied, max): (i64, i64) =
+            store.conn.query_row("SELECT COUNT(*), MAX(version) FROM schema_migrations", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
+        let name: String = store.conn.query_row("SELECT name FROM schema_migrations WHERE version = 12", [], |r| r.get(0)).unwrap();
+        assert_eq!((max >= 12, name.as_str()), (true, "drop_memory_from"));
+
+        // Nothing else changed (R3).
+        assert_eq!(bots_json(&store.conn), bots_before);
+        let others_after: Vec<_> = others.iter().map(|sql| rows(&store.conn, sql)).collect();
+        assert_eq!(others_after, others_before);
+        let lead = store.bot("lead").unwrap();
+        assert!(lead.pinned && !lead.unread && lead.config.memory && lead.config.extended_tools && lead.config.web_access);
+        assert_eq!((lead.setup_state, lead.last_run_at, lead.preview.as_str()), (SetupState::Done, Some(42), "hi"));
+        assert_eq!((lead.tags, lead.team_id.as_deref()), (vec!["work".to_string()], Some("crew")));
+        let mate = store.bot("mate").unwrap();
+        assert!(!mate.pinned && mate.unread && !mate.config.memory && !mate.config.extended_tools);
+        assert_eq!((mate.setup_state, mate.team_role.as_str()), (SetupState::Skipped, "Writes the brief"));
+        assert_eq!(store.team("crew").unwrap().members, ["mate"]);
+        let memory = store.memory("lead").unwrap();
+        assert_eq!((memory.summary.as_str(), memory.items.len()), ("Likes tea", 1));
+        let pending = |store: &Store, id: &str| store.pending_messages(id).unwrap().iter().map(|m| m.created_at).collect::<Vec<_>>();
+        assert_eq!(pending(&store, "lead"), [11, 12], "onboarding flags kept");
+        assert_eq!(pending(&store, "mate"), [10, 11, 12]);
+
+        // Once only (R5): running again changes nothing and doesn't fail.
+        migrate::run(&mut store.conn).unwrap();
+        let applied: i64 = store.conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
+        assert_eq!(bots_json(&store.conn), bots_before);
+    }
+
+    /// A fresh database never has `bots.memory_from` (TASK-017 AC-1), and a
+    /// new bot's config (Memory and MCP servers & tools) still round-trips.
+    #[test]
+    fn fresh_db_has_no_memory_from() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(!has_column(&store.conn, "bots", "memory_from"));
+        let (applied, max): (i64, i64) =
+            store.conn.query_row("SELECT COUNT(*), MAX(version) FROM schema_migrations", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(applied, migrate::MIGRATIONS.len() as i64);
+        assert!(max >= 12);
+
+        store.insert_bot(Bot { config: AgentConfig::for_new_bot(), setup_state: SetupState::Done, ..bot("a", 1) }).unwrap();
+        let mut config = store.bot("a").unwrap().config;
+        assert!(config.memory && config.extended_tools);
+        config.memory = false;
+        config.extended_tools = false;
+        store.set_config("a", &config).unwrap();
+        assert_eq!(store.bot("a").unwrap().config, config);
+        config.memory = true;
+        store.set_config("a", &config).unwrap();
+        let a = store.bot("a").unwrap();
+        assert!(a.config.memory && !a.config.extended_tools);
+        assert_eq!(a.config, config);
     }
 
     /// TC-005-26 rows 4–5: a team chat never compacts (after-turn, idle tick,
