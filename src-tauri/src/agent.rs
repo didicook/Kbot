@@ -179,11 +179,26 @@ async fn structured(
     let provider = settings.provider_for(&bot.config);
     let bin = bot_binary(app, &settings, &bot.config).await?;
     let spec = json_spec(bot, &settings, system_prompt, prompt, schema, as_bot, workdir(app, &bot.id), opts);
-    match provider {
+    // Only the CLI's own failure: "isn't set up" errors (`bot_binary`) never get the hint.
+    let extended = spec.extended_tools;
+    let result = match provider {
         Provider::Claude => claude::ask_json(&bin, spec, cancel).await,
         Provider::Codex => codex::ask_json(app, &bin, spec, cancel).await,
         Provider::Antigravity => antigravity::ask_json(app, &bin, spec, cancel).await,
+    };
+    result.map_err(|err| as_bot_error(err, provider, extended))
+}
+
+/// The error of a structured call made as the bot (a team lead's plan, review
+/// or reply, TASK-016): on the user's own CLI setup (`extended`, which is only
+/// ever on for `ask_json_as_bot`) it says how to run isolated, like the bot's
+/// chat (`failure_text`). A stop stays "stopped" (teams.rs matches on it) and
+/// an API-key refusal gets no hint, as in chat.
+pub(crate) fn as_bot_error(err: String, provider: Provider, extended: bool) -> String {
+    if !extended || err == "stopped" || claude::is_not_subscription_error(&err) {
+        return err;
     }
+    failure_text(err, provider, extended)
 }
 
 /// The run of a structured call. The caller's system prompt and prompt go
@@ -1032,6 +1047,50 @@ mod tests {
         assert!(!agy.contains('\n'), "system messages are one line");
     }
 
+    /// TASK-016 AC-7: a team lead's failed structured call gets the same hint
+    /// as the bot's chat, only on its own setup and only for a CLI failure.
+    #[test]
+    fn as_bot_error_hints_only_cli_failures_on_own_setup() {
+        let hint = "Turn off MCP servers & tools in Edit \u{203a} Agent Info to run it isolated.";
+        let providers = [Provider::Claude, Provider::Codex, Provider::Antigravity];
+        let err = "Claude Code returned no answer. bad MCP config".to_string();
+
+        // Tools off: the error as it is, for every provider.
+        for p in providers {
+            assert_eq!(as_bot_error(err.clone(), p, false), err, "{p:?}");
+        }
+
+        // Tools on: the chat's hint, once, naming the lead's own CLI.
+        let claude = as_bot_error(err.clone(), Provider::Claude, true);
+        assert_eq!(claude, failure_text(err.clone(), Provider::Claude, true));
+        assert_eq!(claude, format!("{err}. This bot uses your own Claude Code setup. {hint}"));
+        assert_eq!(claude.matches("This bot uses your own Claude Code setup.").count(), 1);
+        assert!(claude.ends_with("to run it isolated."));
+        let codex = as_bot_error("Codex returned no answer. x".into(), Provider::Codex, true);
+        assert!(codex.contains("This bot uses your own Codex setup."), "{codex}");
+        let agy = as_bot_error("Antigravity returned no answer. x".into(), Provider::Antigravity, true);
+        assert!(agy.contains("This bot uses your own Antigravity setup."), "{agy}");
+
+        // A stop is never a failure (teams.rs compares to "stopped").
+        for p in providers {
+            assert_eq!(as_bot_error("stopped".into(), p, true), "stopped", "{p:?}");
+        }
+
+        // Kbot's own API-key refusal is not a setup failure.
+        let key = claude::not_subscription_error("ANTHROPIC_API_KEY");
+        assert_eq!(as_bot_error(key.clone(), Provider::Claude, true), key);
+
+        // Empty stderr ("… no answer. " trimmed): no "..".
+        let empty = as_bot_error("Claude Code returned no answer.".into(), Provider::Claude, true);
+        assert_eq!(empty, format!("Claude Code returned no answer. This bot uses your own Claude Code setup. {hint}"));
+        assert!(!empty.contains(".."));
+
+        // Multi-line stderr keeps its lines; the hint follows the last one, once.
+        let multi = as_bot_error("Claude Code returned no answer. line1\nline2".into(), Provider::Claude, true);
+        assert!(multi.starts_with("Claude Code returned no answer. line1\nline2. This bot uses your own"), "{multi}");
+        assert_eq!(multi.matches("This bot uses your own").count(), 1);
+    }
+
     #[test]
     fn hint_only_on_errors_not_stops_or_usage_limits() {
         const HINT: &str = "This bot uses your own";
@@ -1233,6 +1292,8 @@ mod tests {
             assert!(!spec.system_prompt.contains("What you remember from earlier conversations"));
             assert!(!spec.prompt.contains("<memory_update>"));
             assert_eq!(spec.session, Session::Ephemeral);
+            // This flag also drives `as_bot_error`: `ask_json` (onboarding,
+            // /setup) never gets the isolation hint, even with tools on.
             assert_eq!(spec.extended_tools, as_bot);
             // Nor anywhere in the CLI's arguments.
             let args = spec.args().join("\n");

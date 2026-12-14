@@ -140,6 +140,8 @@ pub fn spawn(app: AppHandle, ticket: Ticket, text: String) {
             Ok(run) => run.go(&ticket, receiver).await,
             Err(err) => Err(err),
         };
+        // A lead's planning error already carries the isolation hint when it
+        // runs on the user's own setup (`agent::as_bot_error`, TASK-016).
         if let Err(err) = result {
             post(&app, &team_id, MessageBody::System { text: err });
             mark_unread(&app, &team_id);
@@ -1096,7 +1098,9 @@ impl Run {
         events::teams_changed(&self.app);
     }
 
-    /// Has the lead pull the results together into one reply.
+    /// Has the lead pull the results together into one reply. Its error
+    /// already carries the isolation hint on the user's own setup
+    /// (`agent::as_bot_error`, TASK-016); a stop stays `STOPPED`.
     async fn conclude(&mut self, cancel: Arc<Notify>) -> Finish {
         let lead = self.lead.name.clone();
         let mut prompt = self.context();
@@ -1293,5 +1297,15 @@ mod tests {
             Message::new(MessageBody::User { text: "now".into() }),
         ];
         assert_eq!(history(&messages, "Lead"), "User: first\n\nLead: answer");
+    }
+
+    /// TASK-016: `go` and `conclude` tell a stop from a failure by comparing
+    /// the lead's error to `STOPPED`, so the isolation hint never touches it.
+    #[test]
+    fn lead_stop_is_never_hinted() {
+        use crate::models::Provider;
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            assert_eq!(agent::as_bot_error(STOPPED.to_string(), provider, true), STOPPED, "{provider:?}");
+        }
     }
 }

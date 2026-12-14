@@ -547,16 +547,34 @@ pub async fn ask_json(bin: &Path, spec: RunSpec, cancel: Arc<Notify>) -> Result<
     }))
 }
 
+/// How `not_subscription_error` starts, so `is_not_subscription_error` can tell it apart.
+const NOT_SUBSCRIPTION: &str = "Claude Code is using an API key (";
+
 pub fn not_subscription_error(api_key_source: &str) -> String {
     format!(
-        "Claude Code is using an API key ({api_key_source}) instead of your Claude subscription, so Kbot stopped the run. \
+        "{NOT_SUBSCRIPTION}{api_key_source}) instead of your Claude subscription, so Kbot stopped the run. \
          Remove the key and sign in with `claude auth login`."
     )
+}
+
+/// Whether `text` is `not_subscription_error`'s refusal: Kbot stopped the run,
+/// so it is not a failure of the user's own setup and gets no isolation hint.
+pub fn is_not_subscription_error(text: &str) -> bool {
+    text.starts_with(NOT_SUBSCRIPTION)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_subscription_error_is_recognised() {
+        let err = not_subscription_error("ANTHROPIC_API_KEY");
+        assert!(err.starts_with("Claude Code is using an API key (ANTHROPIC_API_KEY) instead of your Claude subscription"));
+        assert!(is_not_subscription_error(&err));
+        assert!(!is_not_subscription_error("Claude Code returned no answer."));
+        assert!(!is_not_subscription_error("stopped"));
+    }
 
     #[test]
     fn auth_status_states() {
