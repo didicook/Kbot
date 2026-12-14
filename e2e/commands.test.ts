@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
 import type { ChainablePromiseElement } from "webdriverio";
-import { type Browser, button, createBot, launch, send, sidebarRow, waitForText } from "./app.ts";
+import { type Browser, button, createBot, launch, noopSummarizer, send, sidebarRow, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -30,7 +30,7 @@ const selected = async (browser: Browser) => nameOf(browser.$(`${menu} [role="op
 const confirm = (label: string) => `//*[@role="alertdialog"]//button[normalize-space()="${label}"]`;
 
 test("the / menu filters commands, and /clear-history and /delete ask before acting", async () => {
-  const session = await launch(dataDir);
+  const session = await launch(dataDir, noopSummarizer(dataDir));
   try {
     const { browser } = session;
     await createBot(browser, "Keep Bot", "bot02");
@@ -43,10 +43,15 @@ test("the / menu filters commands, and /clear-history and /delete ask before act
     // "/" lists every command; more text narrows it; arrows move; Escape closes it.
     await browser.$(composer("Cmd Bot")).setValue("/");
     await browser.$(menu).waitForDisplayed();
-    assert.deepEqual(await options(browser), ["/setup", "/clear-history", "/delete"]);
+    assert.deepEqual(await options(browser), ["/setup", "/remember", "/memory", "/clear-history", "/delete"]);
     assert.equal(await selected(browser), "/setup");
     await browser.keys("ArrowDown");
+    assert.equal(await selected(browser), "/remember");
+    await browser.keys("ArrowDown");
+    await browser.keys("ArrowDown");
     assert.equal(await selected(browser), "/clear-history");
+    await browser.keys("ArrowUp");
+    await browser.keys("ArrowUp");
     await browser.keys("ArrowUp");
     await browser.keys("ArrowUp");
     assert.equal(await selected(browser), "/delete");
@@ -72,6 +77,8 @@ test("the / menu filters commands, and /clear-history and /delete ask before act
     await browser.$(composer("Cmd Bot")).setValue("/clear");
     await browser.$(`${menu} [role="option"]`).click();
     await browser.$(confirm("Clear History")).click();
+    // It saves memory first (TASK-006), then clears and closes.
+    await browser.$('[role="alertdialog"]').waitForExist({ reverse: true, timeout: 15_000 });
     await browser.$('//*[contains(text(), "Fake reply to: hello there")]').waitForExist({ reverse: true });
     await browser.$(`${sidebarRow("Cmd Bot")}//p[normalize-space()="No messages yet"]`).waitForExist();
 

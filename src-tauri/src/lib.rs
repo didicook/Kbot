@@ -3,7 +3,9 @@ mod antigravity;
 mod claude;
 mod codex;
 mod commands;
+mod e2e_window;
 mod events;
+mod memory;
 mod migrate;
 mod models;
 mod runs;
@@ -31,6 +33,8 @@ pub struct AppState {
     /// The bot or team whose chat is on screen in the focused window, if any; its
     /// job results aren't marked unread.
     pub viewing: Mutex<Option<String>>,
+    /// Memory compactions in flight and failures in a row (TASK-005).
+    pub memory: memory::Compactions,
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
@@ -43,9 +47,12 @@ pub fn run() {
     // WebDriver server on TAURI_WEBDRIVER_PORT, used by the e2e tests in `e2e/`.
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+    // An e2e build on macOS runs without a Dock icon, focus or a window in view.
+    let builder = e2e_window::builder(builder);
 
-    builder
+    let mut app = builder
         .setup(|app| {
+            e2e_window::setup(app)?;
             // Lets e2e tests run against a throwaway database. Honored in every
             // build, so the tests never open the real one even if they launch a
             // non-e2e binary; an e2e build refuses to start without it.
@@ -64,6 +71,7 @@ pub fn run() {
                 codex: codex::Codex::default(),
                 antigravity: antigravity::Antigravity::default(),
                 viewing: Mutex::new(None),
+                memory: memory::Compactions::default(),
             });
             // Restores the Dock badge for results left unread last time.
             events::bots_changed(app.handle());
@@ -140,7 +148,26 @@ pub fn run() {
             commands::export_team,
             commands::read_import,
             commands::import_kbot,
+            commands::bot_memory,
+            commands::add_memory_item,
+            commands::update_memory_item,
+            commands::delete_memory_item,
+            commands::set_memory_summary,
+            commands::forget_memory,
+            commands::flush_memory,
+            commands::undo_memory,
+            commands::remember,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    // An e2e build on macOS starts as an accessory app (no Dock icon).
+    e2e_window::before_run(&mut app);
+    app.run(|app, event| {
+        // A compaction cut short writes nothing; its messages stay pending.
+        if let tauri::RunEvent::Exit = event
+            && let Some(state) = app.try_state::<AppState>()
+        {
+            memory::quit(&state.memory);
+        }
+    });
 }

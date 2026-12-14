@@ -4,8 +4,50 @@
 // the Connect Claude screen, `?codex=loggedOut` (or notInstalled) the Connect
 // Codex one once Codex is picked in Settings, `?antigravity=loggedOut` (or
 // notInstalled) the Connect Antigravity one once Antigravity is picked.
+// `?saveConfig=fail` makes saving a bot fail when only its AI agent, model or
+// effort change (the chat box's AI chip, Edit > AI Provider); other saves work.
+// `?models=fail` makes the first Codex and the first Antigravity model list
+// load fail ("Couldn't load models"); "Try again" then loads it.
+// Memory (TASK-003) lives in `memories`, with undo snapshots (cap 10, cleared
+// by Forget everything) like `store.rs`. The UI is Edit › Memory, `/remember`
+// and `/memory` (TASK-006). A background change can be simulated from DevTools
+// (`const { backend } = await import('/src/lib/api.ts')`, then e.g.
+// `backend.setMemorySummary(id, "…")`), which emits `kbot://memory`.
+// `?seed=memory` starts with one ready bot "Memo" holding a summary and 5
+// facts (without it the mock starts empty). The mock never compacts chats
+// into memory (TASK-005): `flushMemory` resolves without changing anything,
+// except `?flush=fail` (rejects "Couldn't update memory: Fake summarizer
+// failed"; after 3 in a row `botMemory().error` is set until a success),
+// `?flush=timeout` (rejects with the 60-second reason at once) and
+// `?flush=slow` (resolves after 3 s). `?forget=fail` makes `forgetMemory`
+// reject "Fake forget failed" (Clear History's "Chat cleared, but couldn't
+// forget memory" path).
+// Long conversations (TASK-007): the mock keeps a per-bot session size that
+// grows by ceil(chars / 3) of each exchange; `?context=N` makes every reply
+// set it to N instead. A bot with memory on whose size is at or over Settings ›
+// AI Providers › "Refresh long conversations" first saves memory (the same
+// `?flush=` modes: fail / timeout skip the refresh silently, slow delays it
+// 3 s), then posts "Long conversation: started fresh and kept what {bot}
+// remembers." before the reply of the next message or Run now. There are no
+// CLI sessions or prompts here (`<recent_conversation>` is desktop-only).
 
 import type { Backend } from "./api";
+import {
+  blockChars,
+  cleanFact,
+  cleanSummary,
+  memoryOff,
+  NOTHING_TO_UNDO,
+  PIN_LIMIT,
+  remembered,
+  ROTATE_CHOICES,
+  ROTATE_INVALID,
+  rotated,
+  sortItems,
+  tooMany,
+  unknownItem,
+  UPDATE_FAILED_PREFIX,
+} from "./memory";
 import {
   type AgentConfig,
   type AgentFile,
@@ -14,6 +56,7 @@ import {
   type AppSettings,
   type Bot,
   type BotImage,
+  BOT_IMAGES,
   type ClaudeStatus,
   type CodexModels,
   type CodexStatus,
@@ -35,6 +78,14 @@ import {
   type Message,
   type MessageBody,
   type MessageEvent,
+  type Memory,
+  type MemoryEvent,
+  type MemoryItem,
+  type MemoryKind,
+  MEMORY_CHANGED,
+  MEMORY_KINDS,
+  MEMORY_LIMITS,
+  memoryTokens,
   type PermissionAnswer,
   type PlanCard,
   type PlanEdit,
@@ -128,12 +179,188 @@ const ANTIGRAVITY_MODELS: AntigravityModels = {
   ],
 };
 
+const query = new URLSearchParams(location.search);
+const failAiSaves = query.get("saveConfig") === "fail";
+/** `?models=fail`: model lists whose first load is still to fail. */
+const failModels = new Set(query.get("models") === "fail" ? ["codex", "antigravity"] : []);
+const failFirstModels = (provider: string) => {
+  if (failModels.delete(provider)) throw new Error("models unavailable (mock)");
+};
+
+/** A config without its AI agent, model and effort (`commands::update_bot_config`'s `ai`). */
+const withoutAi = (c: AgentConfig): AgentConfig => ({
+  ...c,
+  provider: null,
+  model: null,
+  codexModel: null,
+  antigravityModel: null,
+  effort: null,
+});
+
 const bot = (botId: string) => {
   const b = bots.find((b) => b.id === botId);
   if (!b) throw new Error(`unknown bot ${botId}`);
   return b;
 };
 const emitBots = () => botListeners.forEach((cb) => cb(structuredClone(bots)));
+
+// Memory (TASK-003), like the memory section of `store.rs`.
+/** An undo snapshot: the memory as it was before a change (`bot_memory_revisions`). */
+interface MockRevision {
+  id: number;
+  version: number;
+  summary: string;
+  items: MemoryItem[];
+  /** `undo` = the state before an Undo; never a target of the next Undo. */
+  reason: "user" | "undo";
+}
+interface MockMemory {
+  summary: string;
+  version: number;
+  watermarkAt: number | null;
+  updatedAt: number | null;
+  items: (MemoryItem & { archived: boolean })[];
+  revisions: MockRevision[];
+}
+const memories = new Map<string, MockMemory>();
+const memoryListeners = new Set<(e: MemoryEvent) => void>();
+let revisionSeq = 0;
+/** `?flush=fail|timeout|slow` (plan A.8). */
+const flushMode = query.get("flush");
+/** Failed flushes in a row, per bot (`Compactions` failure count). */
+const flushFailures = new Map<string, number>();
+const FLUSH_ERROR_AFTER = 3;
+
+/** `flush_memory` in the mock: changes nothing, except the `?flush=` modes. */
+async function mockFlush(botId: string) {
+  memoryOf(botId); // `unknown bot` like the other memory calls
+  const fail = (reason: string) => {
+    const failures = (flushFailures.get(botId) ?? 0) + 1;
+    flushFailures.set(botId, failures);
+    // Like `kbot://memory` when automatic updates stop: the tab shows the error line.
+    if (failures === FLUSH_ERROR_AFTER) memoryListeners.forEach((cb) => cb({ botId }));
+    throw new Error(`${UPDATE_FAILED_PREFIX}${reason}`);
+  };
+  if (flushMode === "fail") fail("Fake summarizer failed");
+  if (flushMode === "timeout") fail("it took longer than 60 seconds.");
+  if (flushMode === "slow") await new Promise((r) => setTimeout(r, 3000));
+  if (flushFailures.delete(botId)) memoryListeners.forEach((cb) => cb({ botId }));
+}
+
+// Long conversations (TASK-007), like `agent::run`'s rotation.
+/** `?context=N`: every reply sets the bot's session size to N tokens. */
+const contextParam = Number.parseInt(query.get("context") ?? "", 10);
+const contextOverride = Number.isFinite(contextParam) && contextParam >= 0 ? contextParam : null;
+/** The measured size of each bot's current session, in tokens (`bot_memory.context_tokens`). */
+const contextTokens = new Map<string, number>();
+
+/** After a reply: `?context=N`, else the size grows by ceil(chars / 3) of the exchange. */
+function measure(botId: string, chars: number) {
+  contextTokens.set(botId, contextOverride ?? (contextTokens.get(botId) ?? 0) + memoryTokens(chars));
+}
+
+/**
+ * Before a user message's or a job's reply: when the bot's session is at or
+ * over the setting and its memory is on (and automatic updates aren't paused
+ * after 3 failures), saves memory, then posts the note and starts the size
+ * from 0. A failed save skips it without a word; Stop while saving shows
+ * "Stopped" and no reply. `then` runs unless stopped.
+ */
+function maybeRotate(botId: string, then: () => void) {
+  const b = bot(botId);
+  const threshold = appSettings.memoryRotateTokens;
+  const size = contextTokens.get(botId) ?? 0;
+  const paused = (flushFailures.get(botId) ?? 0) >= FLUSH_ERROR_AFTER;
+  if (!(threshold > 0 && b.config.memory && !paused && size >= threshold)) return then();
+  let stopped = false;
+  setRunning(botId, () => {
+    stopped = true;
+    setRunning(botId, null);
+    push(botId, { type: "system", text: "Stopped" });
+  });
+  mockFlush(botId).then(
+    () => {
+      if (stopped) return;
+      contextTokens.set(botId, 0);
+      push(botId, { type: "system", text: rotated(b.name) });
+      then();
+    },
+    () => {
+      if (!stopped) then();
+    },
+  );
+}
+
+function memoryOf(botId: string): MockMemory {
+  bot(botId);
+  let m = memories.get(botId);
+  if (!m) memories.set(botId, (m = { summary: "", version: 0, watermarkAt: null, updatedAt: null, items: [], revisions: [] }));
+  return m;
+}
+
+const activeItems = (m: MockMemory): MemoryItem[] =>
+  sortItems(m.items.filter((i) => !i.archived).map(({ archived: _, ...i }) => i));
+
+/** The revision Undo goes back to: the newest one that isn't an `undo` one. */
+const undoTarget = (m: MockMemory) => [...m.revisions].reverse().find((r) => r.reason !== "undo");
+
+function memoryView(botId: string): Memory {
+  const m = memoryOf(botId);
+  const { summary, version, watermarkAt, updatedAt } = m;
+  const active = activeItems(m);
+  const failures = flushFailures.get(botId) ?? 0;
+  return structuredClone({
+    summary,
+    version,
+    watermarkAt,
+    updatedAt,
+    items: active,
+    blockChars: blockChars({ summary, items: active }),
+    error: failures >= FLUSH_ERROR_AFTER ? `${UPDATE_FAILED_PREFIX}Fake summarizer failed` : null,
+    canUndo: !!undoTarget(m),
+  });
+}
+
+/** `memory_snapshot`: saves the memory as it is now (before a change); keeps the newest 10. */
+function snapshotMemory(m: MockMemory, reason: MockRevision["reason"] = "user") {
+  m.revisions.push({ id: ++revisionSeq, version: m.version, summary: m.summary, items: structuredClone(activeItems(m)), reason });
+  // Like `store::purge_revisions`: the newest 10 steps (reason not "undo"),
+  // plus the "undo" rows since the oldest of them, at most 10.
+  const steps = m.revisions.filter((r) => r.reason !== "undo").slice(-MEMORY_REVISIONS);
+  const oldest = steps[0]?.id ?? -Infinity;
+  const undos = m.revisions.filter((r) => r.reason === "undo" && r.id > oldest).slice(-MEMORY_REVISIONS);
+  m.revisions = m.revisions.filter((r) => steps.includes(r) || undos.includes(r));
+}
+const MEMORY_REVISIONS = 10;
+
+function activeItem(botId: string, itemId: string) {
+  const item = memoryOf(botId).items.find((i) => i.id === itemId && !i.archived);
+  if (!item) throw new Error(unknownItem(itemId));
+  return item;
+}
+
+function checkMemoryKind(kind: MemoryKind) {
+  if (!MEMORY_KINDS.includes(kind)) throw new Error(`unknown memory kind ${kind}`);
+}
+
+function checkVersion(m: MockMemory, expected: number | undefined | null) {
+  if (expected != null && expected !== m.version) throw new Error(MEMORY_CHANGED);
+}
+
+/** R11: one more version; emits `kbot://memory`. */
+function memoryChanged(botId: string) {
+  const m = memoryOf(botId);
+  m.version++;
+  m.updatedAt = Date.now();
+  memoryListeners.forEach((cb) => cb({ botId }));
+}
+
+/** Keeps the newest 200 archived facts (R6). */
+function purgeArchived(m: MockMemory) {
+  const archived = m.items.filter((i) => i.archived);
+  const drop = new Set(archived.slice(0, Math.max(0, archived.length - 200)));
+  m.items = m.items.filter((i) => !drop.has(i));
+}
 
 const teams: Team[] = [];
 const teamListeners = new Set<(teams: Team[]) => void>();
@@ -262,8 +489,8 @@ function askPermission(botId: string, question: boolean) {
   });
 }
 
-/** Streams `text` into one agent bubble, like `agent::Reply`. */
-function reply(botId: string, text: string, then?: () => void) {
+/** Streams `text` into one agent bubble, like `agent::Reply`; a job's result is marked `job`. */
+function reply(botId: string, text: string, then?: () => void, job = false) {
   let timer = 0;
   const stop = () => {
     clearTimeout(timer);
@@ -278,7 +505,7 @@ function reply(botId: string, text: string, then?: () => void) {
   let message: Message | undefined;
   const tick = () => {
     shown += 2;
-    const body = { type: "agent" as const, text: words.slice(0, shown).join(" ") };
+    const body = { type: "agent" as const, text: words.slice(0, shown).join(" "), ...(job ? { job: true } : {}) };
     if (!message) message = push(botId, body);
     else {
       Object.assign(message, body);
@@ -415,8 +642,9 @@ function setupCommand(botId: string) {
   // Like `setup::has_setup`: team members and bots with instructions are set up too.
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
-    const { provider, model, codexModel, antigravityModel, effort } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort };
+    // Like `setup::restart`, which keeps the saved config: the switches stay as they are.
+    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory } = b.config;
+    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -429,14 +657,20 @@ function advance(botId: string, step: Step, input: string | Extract<Message, { t
   if (typeof input === "string") {
     if (step === "description") {
       config.description = input;
-      enter(botId, config.schedule ? "schedule" : "web");
+      enter(botId, config.schedule ? "schedule" : "workspace");
     } else if (step === "edit") {
       discardChanges(botId);
       think(botId, () => {
-        // "Rename yourself to …" renames; anything else is added to the instructions.
+        // "Rename yourself to …" renames; "Turn off web search" / "Turn off my MCP
+        // tools" flip the switches; anything else is added to the instructions.
         const name = input.match(/^rename (?:yourself )?to (.+)$/i)?.[1].trim() ?? null;
         const draft = structuredClone(config);
-        if (!name) draft.instructions = `${draft.instructions}\n\n${input}`;
+        const turn = input.match(/\bturn (off|on)\b/i)?.[1].toLowerCase();
+        const web = !!turn && /\bturn (?:off|on)\b.*\bweb\b/i.test(input);
+        const tools = !!turn && /\bturn (?:off|on)\b.*\b(?:mcp|tools)\b/i.test(input);
+        if (web) draft.webAccess = turn === "on";
+        if (tools) draft.extendedTools = turn === "on";
+        if (!name && !web && !tools) draft.instructions = `${draft.instructions}\n\n${input}`;
         push(botId, { type: "setupReview", config: draft, confirmed: false, previous: structuredClone(config), name, discarded: false });
       });
     } else if (step === "clarify") {
@@ -463,6 +697,7 @@ function advance(botId: string, step: Step, input: string | Extract<Message, { t
                 : null;
         enter(botId, "description");
       } else {
+        // A legacy "web" card (not asked any more), like `Step::Web`.
         config.webAccess = input.selected === "Yes";
         enter(botId, "workspace");
       }
@@ -477,7 +712,7 @@ function advance(botId: string, step: Step, input: string | Extract<Message, { t
         monthly: input.monthly,
         notify: input.notify,
       };
-      enter(botId, "web");
+      enter(botId, "workspace");
       break;
     case "setupFolders":
       config.workspaceFolders = input.folders;
@@ -525,7 +760,10 @@ const live = new Map<string, Live>();
 
 const isFinished = (s: TaskStatus) => s === "done" || s === "skipped" || s === "failed";
 
-/** `team_bot`: a bot that skips setup, with web access. */
+/** Like `AgentConfig::for_new_bot`: new bots search the web and use the user's own tools. */
+const newBotConfig = (): AgentConfig => ({ ...structuredClone(EMPTY_CONFIG), webAccess: true, extendedTools: true });
+
+/** `team_bot`: a bot that skips setup, with web access and the user's tools. */
 function teamBot(name: string, image: BotImage, description: string, instructions: string): Bot {
   const clean = name.trim();
   if (!clean) throw new Error("Bot name is required");
@@ -538,7 +776,7 @@ function teamBot(name: string, image: BotImage, description: string, instruction
     updatedAt: Date.now(),
     preview: "",
     setupState: "skipped",
-    config: { ...structuredClone(EMPTY_CONFIG), description: description.trim(), instructions: instructions.trim(), webAccess: true },
+    config: { ...newBotConfig(), description: description.trim(), instructions: instructions.trim() },
     lastRunAt: null,
     editing: false,
     unread: false,
@@ -1103,7 +1341,7 @@ export const mockBackend: Backend = {
       updatedAt: Date.now(),
       preview: "",
       setupState: "pending",
-      config: structuredClone(EMPTY_CONFIG),
+      config: newBotConfig(),
       lastRunAt: null,
       editing: false,
       unread: false,
@@ -1132,7 +1370,10 @@ export const mockBackend: Backend = {
     if (text.trim().toLowerCase() === SETUP_COMMAND) setupCommand(botId);
     else if (step && (bot(botId).setupState === "pending" || step === "edit")) advance(botId, step, text.trim());
     else if (/ask me|approval/i.test(text)) askPermission(botId, /ask me/i.test(text));
-    else reply(botId, `On it: “${text.trim()}”. (Browser mock, run \`npm run tauri dev\` for Claude.)`);
+    else {
+      const answer = `On it: “${text.trim()}”. (Browser mock, run \`npm run tauri dev\` for Claude.)`;
+      maybeRotate(botId, () => reply(botId, answer, () => measure(botId, [...text.trim()].length + [...answer].length)));
+    }
     return { ...message };
   },
   answerPermission: async (botId, messageId, answer) => {
@@ -1171,7 +1412,10 @@ export const mockBackend: Backend = {
     if (refresh) codex = codexReady;
     return codex;
   },
-  codexModels: async () => structuredClone(CODEX_MODELS),
+  codexModels: async () => {
+    failFirstModels("codex");
+    return structuredClone(CODEX_MODELS);
+  },
   antigravityStatus: async (refresh) => {
     await new Promise((r) => setTimeout(r, 300));
     if (refresh) antigravity = { state: "ready" };
@@ -1180,6 +1424,7 @@ export const mockBackend: Backend = {
   antigravityModels: async () => {
     // `agy models` asks Google's servers.
     await new Promise((r) => setTimeout(r, 600));
+    failFirstModels("antigravity");
     return structuredClone(ANTIGRAVITY_MODELS);
   },
   runningBots: async () => [...running.keys()],
@@ -1255,6 +1500,7 @@ export const mockBackend: Backend = {
     }
     if (running.has(botId)) throw new Error(BUSY);
     conversations.set(botId, []);
+    contextTokens.delete(botId); // the sessions are forgotten (`RESET_SESSIONS`)
     bot(botId).preview = "";
     clearedListeners.forEach((cb) => cb(botId));
     if (bot(botId).setupState === "pending") enter(botId, "kind");
@@ -1272,6 +1518,7 @@ export const mockBackend: Backend = {
     bots.splice(bots.indexOf(bot(botId)), 1);
     conversations.delete(botId);
     steps.delete(botId);
+    memories.delete(botId);
     emitBots();
   },
   renameBot: async (botId, name) => {
@@ -1290,6 +1537,10 @@ export const mockBackend: Backend = {
       const s = config.schedule;
       if (!old || old.date !== s.date || old.time !== s.time || old.monthly !== s.monthly) checkDate(s);
     }
+    const onlyAi =
+      JSON.stringify(withoutAi(b.config)) === JSON.stringify(withoutAi(config)) &&
+      JSON.stringify(b.config) !== JSON.stringify(config);
+    if (failAiSaves && onlyAi) throw new Error("The bot's settings couldn't be written (mock)");
     b.config = structuredClone(config);
     emitBots();
     return structuredClone(b);
@@ -1302,11 +1553,20 @@ export const mockBackend: Backend = {
     const s = b.config.schedule;
     const job = s.everyMinutes !== null ? `Every ${describeEvery(s.everyMinutes)}` : s.date !== null ? "Scheduled task" : "Daily job";
     push(botId, { type: "system", text: `${job} · Run now` });
-    reply(botId, `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`, () => {
-      if (viewing === botId) return;
-      b.unread = true;
-      emitBots();
-    });
+    const result = `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`;
+    maybeRotate(botId, () =>
+      reply(
+        botId,
+        result,
+        () => {
+          measure(botId, [...result].length);
+          if (viewing === botId) return;
+          b.unread = true;
+          emitBots();
+        },
+        true,
+      ),
+    );
   },
   listTags: async () => sortedTags(),
   createTag: async (name, botId) => {
@@ -1364,7 +1624,9 @@ export const mockBackend: Backend = {
     if (!defaultModel) throw new Error("Choose a model");
     const codexModel = settings.codexModel?.trim() || null;
     const antigravityModel = settings.antigravityModel?.trim() || null;
-    appSettings = { ...settings, defaultModel, codexModel, antigravityModel };
+    const memoryRotateTokens = settings.memoryRotateTokens ?? DEFAULT_APP_SETTINGS.memoryRotateTokens;
+    if (!ROTATE_CHOICES.some((c) => c.tokens === memoryRotateTokens)) throw new Error(ROTATE_INVALID);
+    appSettings = { ...settings, defaultModel, codexModel, antigravityModel, memoryRotateTokens };
     settingsListeners.forEach((cb) => cb({ ...appSettings }));
     return { ...appSettings };
   },
@@ -1618,5 +1880,172 @@ export const mockBackend: Backend = {
     settingsListeners.add(cb);
     return () => settingsListeners.delete(cb);
   },
+  botMemory: async (botId) => memoryView(botId),
+  addMemoryItem: async (botId, kind, text, pinned) => {
+    const b = bot(botId);
+    checkMemoryKind(kind);
+    const clean = cleanFact(text);
+    const m = memoryOf(botId);
+    const active = m.items.filter((i) => !i.archived);
+    if (active.length >= MEMORY_LIMITS.items) throw new Error(tooMany(b.name));
+    if (pinned && active.filter((i) => i.pinned).length >= MEMORY_LIMITS.pinned) throw new Error(PIN_LIMIT);
+    const now = Date.now();
+    const item: MemoryItem = {
+      id: crypto.randomUUID(),
+      kind,
+      text: clean,
+      source: "user",
+      pinned: !!pinned,
+      importance: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+    snapshotMemory(m);
+    m.items.push({ ...item, archived: false });
+    memoryChanged(botId);
+    return structuredClone(item);
+  },
+  updateMemoryItem: async (botId, itemId, patch, expectedVersion) => {
+    const m = memoryOf(botId);
+    const item = activeItem(botId, itemId);
+    checkVersion(m, expectedVersion);
+    if (patch.kind !== undefined) checkMemoryKind(patch.kind);
+    const text = patch.text !== undefined ? cleanFact(patch.text) : item.text;
+    const kind = patch.kind ?? item.kind;
+    const pinned = patch.pinned ?? item.pinned;
+    const { archived: _, ...current } = item;
+    if (text === item.text && kind === item.kind && pinned === item.pinned) return structuredClone(current);
+    if (pinned && !item.pinned && m.items.filter((i) => !i.archived && i.pinned).length >= MEMORY_LIMITS.pinned) {
+      throw new Error(PIN_LIMIT);
+    }
+    snapshotMemory(m);
+    if (text !== item.text) item.source = "user";
+    Object.assign(item, { text, kind, pinned, updatedAt: Date.now() });
+    memoryChanged(botId);
+    const { archived: __, ...updated } = item;
+    return structuredClone(updated);
+  },
+  deleteMemoryItem: async (botId, itemId) => {
+    const item = activeItem(botId, itemId);
+    // Archived ones move to the end, so the oldest archived are purged first.
+    const m = memoryOf(botId);
+    snapshotMemory(m);
+    m.items.splice(m.items.indexOf(item), 1);
+    m.items.push(Object.assign(item, { archived: true, updatedAt: Date.now() }));
+    purgeArchived(m);
+    memoryChanged(botId);
+  },
+  setMemorySummary: async (botId, summary, expectedVersion) => {
+    const m = memoryOf(botId);
+    checkVersion(m, expectedVersion);
+    const clean = cleanSummary(summary);
+    if (clean !== m.summary) {
+      snapshotMemory(m);
+      m.summary = clean;
+      memoryChanged(botId);
+    }
+    return memoryView(botId);
+  },
+  forgetMemory: async (botId) => {
+    const m = memoryOf(botId);
+    if (query.get("forget") === "fail") throw new Error("Fake forget failed");
+    m.summary = "";
+    m.items = [];
+    m.revisions = []; // Forget is for good: nothing to undo.
+    const said = (conversations.get(botId) ?? []).filter((msg) => msg.type === "user" || msg.type === "agent");
+    if (said.length) m.watermarkAt = Math.max(...said.map((msg) => msg.createdAt));
+    memoryChanged(botId);
+  },
+  flushMemory: async (botId) => mockFlush(botId),
+  undoMemory: async (botId, expectedVersion) => {
+    const m = memoryOf(botId);
+    checkVersion(m, expectedVersion);
+    const target = undoTarget(m);
+    if (!target) throw new Error(NOTHING_TO_UNDO);
+    m.revisions.splice(m.revisions.indexOf(target), 1);
+    snapshotMemory(m, "undo");
+    const now = Date.now();
+    m.summary = target.summary;
+    for (const item of m.items) {
+      if (!item.archived && !target.items.some((i) => i.id === item.id)) Object.assign(item, { archived: true, updatedAt: now });
+    }
+    for (const saved of target.items) {
+      const at = m.items.findIndex((i) => i.id === saved.id);
+      const back = { ...structuredClone(saved), archived: false };
+      if (at >= 0) m.items[at] = back;
+      else m.items.push(back);
+    }
+    purgeArchived(m);
+    memoryChanged(botId);
+    return memoryView(botId);
+  },
+  remember: async (botId, text) => {
+    const b = bot(botId);
+    if (!b.config.memory) throw new Error(memoryOff(b.name));
+    const item = await mockBackend.addMemoryItem(botId, "fact", text);
+    push(botId, { type: "system", text: remembered(item.text) });
+    return item;
+  },
+  onMemory: (cb) => {
+    memoryListeners.add(cb);
+    return () => memoryListeners.delete(cb);
+  },
   onOpenSettings: () => () => {},
 };
+
+/**
+ * `?seed=memory` (TASK-006, plan A.8): one ready chat bot "Memo" with memory
+ * on, two messages and a summary plus 5 facts (version 5, updated 5 min ago,
+ * nothing to undo).
+ */
+function seedMemory() {
+  const now = Date.now();
+  const at = now - 5 * 60_000;
+  const memo: Bot = {
+    id: crypto.randomUUID(),
+    name: "Memo",
+    avatar: { kind: "image", image: BOT_IMAGES[0] },
+    pinned: false,
+    updatedAt: at,
+    preview: "",
+    setupState: "done",
+    config: { ...newBotConfig(), description: "Helps with the Q1 delivery plan." },
+    lastRunAt: null,
+    editing: false,
+    unread: false,
+    tags: [],
+    teamId: null,
+    teamRole: "",
+  };
+  addBot(memo);
+  push(memo.id, { type: "user", text: "What should I work on today?" });
+  push(memo.id, { type: "agent", text: "Start with the Q1 budget figures: they're due Friday." });
+  const fact = (kind: MemoryKind, text: string, source: "user" | "auto", pinned: boolean, importance: 1 | 2 | 3, k: number) => ({
+    id: crypto.randomUUID(),
+    kind,
+    text,
+    source,
+    pinned,
+    importance,
+    createdAt: at - k * 1000,
+    updatedAt: at - k * 1000,
+    archived: false,
+  });
+  memories.set(memo.id, {
+    summary: "User is preparing the Q1 delivery plan for project X. Last session: agreed on 3 milestones, waiting on budget figures.",
+    version: 5,
+    watermarkAt: at,
+    updatedAt: at,
+    items: [
+      fact("preference", "Answer in Vietnamese, keep it short.", "user", true, 2, 1),
+      fact("profile", "Works on project X with a team of 5.", "user", false, 2, 2),
+      fact("fact", "Team lead is An.", "auto", false, 2, 3),
+      fact("decision", "Use Postgres for the reporting DB.", "auto", false, 2, 4),
+      fact("task", "Send the Q1 budget figures by Friday.", "auto", false, 3, 5),
+    ],
+    revisions: [],
+  });
+  emitBots();
+}
+
+if (query.get("seed") === "memory") seedMemory();

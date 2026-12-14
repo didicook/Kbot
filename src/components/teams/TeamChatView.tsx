@@ -2,12 +2,15 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { backend, errorText } from "../../lib/api";
+import { aiHeading, teamLead } from "../../lib/botAi";
 import { useMessages, useTags } from "../../lib/hooks";
 import type { Bot, Message, Team } from "../../lib/types";
+import { AiChip } from "../AiChip";
 import { BotAvatar } from "../avatars/BotAvatar";
 import { MessageItem } from "../ChatView";
 import { Composer, type Mention } from "../Composer";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { EditBotDialog } from "../EditBotDialog";
 import { secondaryButton } from "../fields";
 import { TagPills, tagsOf } from "../tags";
 import { CheckNote, LeadAvatar, Speaker, TeamAvatar } from "./parts";
@@ -42,7 +45,10 @@ export function TeamChatView({
   const scroller = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string>();
   const [clearing, setClearing] = useState(false);
-  const lead = bots.find((b) => b.id === team.leadId);
+  // "More settings…" in the AI chip: the lead's Edit › AI Provider.
+  const [editAi, setEditAi] = useState(false);
+  // The orchestrator: the team chat's AI chip is bound to it.
+  const lead = teamLead(team, bots);
   const leadName = lead?.name ?? "Orchestrator";
   const members = team.members.map((id) => bots.find((b) => b.id === id)).filter((b): b is Bot => !!b);
   const busy = running.has(team.id) || !!team.activity;
@@ -53,6 +59,7 @@ export function TeamChatView({
   useEffect(() => {
     setError(undefined);
     setClearing(false);
+    setEditAi(false);
   }, [team.id]);
 
   useLayoutEffect(() => {
@@ -157,6 +164,22 @@ export function TeamChatView({
           onSend={send}
           onStop={() => void backend.cancelRun(team.id)}
           onCommand={(name) => (name === "clear-history" ? setClearing(true) : undefined)}
+          toolbar={
+            lead
+              ? ({ focusInput }) => (
+                  // Keyed by the lead: a new orchestrator gets a fresh picker, so
+                  // nothing picked for the old lead can save to the new one.
+                  <AiChip
+                    key={lead.id}
+                    bot={lead}
+                    heading={aiHeading(lead.name, true)}
+                    running={busy || running.has(lead.id)}
+                    focusInput={focusInput}
+                    onMoreSettings={() => setEditAi(true)}
+                  />
+                )
+              : undefined
+          }
         />
       </main>
       {clearing && (
@@ -168,6 +191,7 @@ export function TeamChatView({
           onClose={() => setClearing(false)}
         />
       )}
+      {editAi && lead && <EditBotDialog bot={lead} initialTab="ai" onClose={() => setEditAi(false)} />}
     </div>
   );
 }

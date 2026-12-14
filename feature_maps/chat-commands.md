@@ -1,30 +1,35 @@
 # Chat commands
 
-> Released in v1.0.3 · Type / in the chat box for /setup (change the bot), /clear-history (clear the chat) and /delete (remove the bot).
+> Released in v1.0.3 · Type / in the chat box for /setup (change the bot), /clear-history (clear the chat) and /delete (remove the bot). Unreleased (TASK-006): /remember <text> and /memory.
 
 ## What it does
 - Typing `/` in a bot's chat box opens a **Commands** list:
   - `/setup`: "Set up or change this bot".
+  - `/remember`: "Remember something for next time" (TASK-006). Takes text: `/remember My manager is Lan`.
+  - `/memory`: "See what this bot remembers" (TASK-006). Opens Edit on the Memory tab.
   - `/clear-history`: "Clear chat history".
   - `/delete`: "Delete this bot".
-- More letters filter the list (`/c` → `/clear-history`). Arrow keys move and wrap around. **Tab** completes the name. **Enter** or a click runs it. **Escape** hides the list until the text changes.
+- More letters filter the list (`/c` → `/clear-history`, `/m` → `/memory`, `/re` → `/remember`). Arrow keys move and wrap around. **Tab** completes the name. **Enter** or a click runs it. **Escape** hides the list until the text changes.
 - A command typed out in full and sent with Enter or the Send button also runs.
 - `/setup` is hidden while the bot is replying.
+- **Commands with an argument** (TASK-006). Picking `/remember` from the list (Enter or click) types `/remember ` and shows the hint "Type what to remember after /remember" at once; nothing is added until the user writes the text and sends. Sending `/remember <text>` (the text may span lines) adds a fact of kind `fact`, tagged `you`, and posts the note "Remembered: {text}" with the text as stored (whitespace collapsed, secrets redacted). It works while the bot is replying. It refuses, keeping the text and showing why on the line above the chat box: nothing after it ("Type what to remember after /remember", the box keeps `/remember `), over 300 chars ("A memory can be 1–300 characters."), 60 facts ("{bot} remembers 60 things at most. …"), memory off in the saved config ("{bot} has memory turned off. Turn it on in Edit › Memory."), during onboarding or a `/setup` change ("Finish or skip setup first."; it isn't listed then). The other commands still run only when the whole text is `/{name}`; `/setup foo` is a message.
+- `/memory` works in any state, also while replying and during setup.
 - `/setup` is sent to the bot like a message. See [edit-any-time.md](edit-any-time.md) and [setup-in-chat.md](setup-in-chat.md).
 - `/clear-history` and `/delete` first ask in a confirm dialog, the same one as the right-click menu items **Clear History** and **Delete Chat**.
-- **Clear History** deletes the chat's messages and starts a new CLI session. Settings, tags and setup are kept. A bot still in onboarding starts setup over. An open `/setup` change is dropped.
+- **Clear History** deletes the chat's messages and starts a new CLI session. Settings, tags and setup are kept. For a bot (TASK-006) the dialog has a checkbox "Also forget what {bot} remembers", unchecked: Kbot first saves the chat into memory ("Saving memory…", up to 60 s; Cancel stays available and clears nothing), then clears. If saving fails it shows "Couldn't save memory: {reason}" with **Clear anyway** and **Cancel**. Checked: it clears, then forgets everything (no save). See [memory.md](memory.md). A bot still in onboarding starts setup over. An open `/setup` change is dropped.
 - **Delete Chat** removes the bot, its messages, its settings, its working folder and its Claude Code state (`claude purge`). Then another chat opens.
-- In a team chat only `/clear-history` is offered. See [agent-teams.md](agent-teams.md).
+- In a team chat only `/clear-history` is offered; `/remember` typed there is sent as a message. The team chat's Clear History has no memory checkbox. See [agent-teams.md](agent-teams.md).
 
 ## How it works
 1. **Menu.** `Composer` keeps `text`.
    - `COMMANDS` is filtered by the `commands` prop and by `running` (no `/setup` while running).
    - When the text matches `/^\/\S*$/`, `matches` are the commands whose name starts with the query. They render as a `role="listbox"` labelled "Commands".
    - `onKeyDown` handles ArrowUp/Down, Enter, Tab and Escape. `send()` also catches a fully typed command.
-   - `run(command)` clears the box and calls `onCommand(name)`. If that resolves `false`, the text is put back.
-2. **Dispatch.** `ChatView.runCommand`: `"setup"` → `send("/setup")` (see step 3). The other two set `dialog` to `"clear-history"` or `"delete"`, which renders `ClearHistoryDialog` or `DeleteBotDialog` from `ConfirmDialog.tsx`. The sidebar `BotRow` / `TeamMemberRow` context menu opens the same two dialogs. `ConfirmDialog` shows the backend error if the action fails.
+   - `run(command)` clears the box and calls `onCommand(name)`. If that resolves `false`, the text is put back. A command with `arg: true` (`remember`) is typed as `/{name} ` instead and run with no text (`menuPick` in `src/lib/memory.ts`), which shows its hint.
+   - `send()` first tries `parseRemember` (`src/lib/memory.ts`) when `remember` is allowed, then the exact `/{name}` match. `unlisted` hides a command from the list while it still runs when typed (`ChatView` passes `["remember"]` during setup, so the refusal shows).
+2. **Dispatch.** `ChatView.runCommand(name, arg)`: `"setup"` → `send("/setup")` (see step 3). `"remember"` → `backend.remember(botId, arg)` (`commands::remember` → `memory::remember_with` + a `System` note; errors on the chat's error line). `"memory"` → `EditBotDialog` with `initialTab="memory"`. The other two set `dialog` to `"clear-history"` or `"delete"`, which renders `ClearHistoryDialog` or `DeleteBotDialog` from `ConfirmDialog.tsx`. The sidebar `BotRow` / `TeamMemberRow` context menu opens the same two dialogs. `ConfirmDialog` shows the backend error if the action fails.
 3. **/setup.** `backend.sendMessage(id, "/setup")` → `send_message` → `setup::command`. The command is matched without regard to case, and it refuses while the bot is running.
-4. **Clear.** `ClearHistoryDialog` → `backend.clearChat(botId)` → `commands::clear_chat`:
+4. **Clear.** `ClearHistoryDialog` (TASK-006: unchecked → `backend.flushMemory` then `clearChat`; checked → `clearChat` then `forgetMemory`) → `backend.clearChat(botId)` → `commands::clear_chat`:
    - It refuses while a run is active (`BUSY`).
    - For a team id it clears the team chat and emits `kbot://cleared` and `kbot://teams`.
    - For a bot it calls `Store::clear_messages`, which deletes the `messages` rows, empties `preview`, and sets `claude_session_id` and `codex_session_id` to `NULL` in one transaction.
@@ -44,9 +49,10 @@
 ## Core files
 | File | What to look at |
 |---|---|
-| `src/components/Composer.tsx` | `CommandName`, `COMMANDS`, `commands` filter, `run`, `send`, `onKeyDown` |
-| `src/components/ChatView.tsx` | `runCommand`, `dialog` state, renders `ClearHistoryDialog` / `DeleteBotDialog` |
-| `src/components/ConfirmDialog.tsx` | `ConfirmDialog`, `ClearHistoryDialog`, `DeleteBotDialog` |
+| `src/components/Composer.tsx` | `CommandName`, `COMMANDS` (`arg`), `commands` / `unlisted` filters, `run`, `remember`, `send`, `onKeyDown` |
+| `src/components/ChatView.tsx` | `runCommand`, `remember`, `editTab`, `dialog` state, renders `ClearHistoryDialog` / `DeleteBotDialog` / `EditBotDialog` |
+| `src/components/ConfirmDialog.tsx` | `DialogShell`, `ConfirmDialog`, `ClearHistoryDialog` (memory checkbox, save first, Clear anyway), `DeleteBotDialog` |
+| `src/lib/memory.ts` | `parseRemember`, `REMEMBER_HINT`, `FINISH_SETUP`, `saveMemoryError` |
 | `src/components/Sidebar.tsx` | `BotRow`, `TeamMemberRow`, `TeamGroup` context menus ("Clear History", "Delete Chat") |
 | `src/components/teams/TeamChatView.tsx` | `Composer commands={["clear-history"]}` for team chats |
 | `src/App.tsx` | selection effect that opens another chat after a delete |
@@ -73,6 +79,9 @@
 | `chat-menu.test.ts` | clearing a chat deletes its messages and starts a new Claude session | Right-click Clear History: rows deleted, new `--session-id`, a pending bot restarts setup |
 | `chat-menu.test.ts` | deleting a chat removes the bot, its Claude Code state, and opens another one | Right-click Delete Chat: Cancel keeps it, bot and messages deleted, working folder removed, `claude purge --yes <dir>` run, another bot selected |
 | `setup-command.test.ts` | /setup shows the current setup and saves a change made in words | Sends `/setup` and `/SETUP` as commands (case-insensitive) |
+| `memory-ui.test.ts` | /remember adds a `you` fact with a note, the live session hears about it, and errors keep the text | `/remember <text>`, the note, the > 300 refusal keeping the text |
+| `memory-ui.test.ts` | the switch is saved only with Save …; /remember refuses while it is off | `/remember` with memory off |
+| `memory-ui-cases.test.ts` | TC-006-03, 09, 35, 36, 38, 41 | The empty `/remember` hint (typed, and picked from the menu), `/memory` (typed, picked, during setup), Clear History keep / Also forget / save failed → Clear anyway / Cancel / Cancel while saving, the next session's `# Memory` |
 
 Run only these:
 ```sh

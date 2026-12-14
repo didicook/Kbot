@@ -331,6 +331,24 @@ pub enum Event {
     /// The subscription's usage limit was hit. Unix seconds.
     RateLimited { resets_at: Option<i64> },
     Result { is_error: bool, text: Option<String>, errors: Vec<String>, structured: Option<Value> },
+    /// How big the session's context was for one model call (TASK-007):
+    /// an `assistant` line's `message.usage`, input + cache read + cache
+    /// creation tokens. The last one of a turn is the session's size; the
+    /// `result` line's `usage` is a sum over every call of the turn, so it is
+    /// never read.
+    Usage { context_tokens: u64 },
+    /// Output a tool produced that went back into the session (a Codex
+    /// command's output), in chars; counted into the size estimate.
+    Output { chars: usize },
+}
+
+/// The context size of an `assistant` line's model call (TASK-007):
+/// `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` of
+/// its `message.usage` (a missing field counts 0); `None` without `usage`.
+fn usage(line: &Value) -> Option<u64> {
+    let usage = line.pointer("/message/usage").filter(|u| u.is_object())?;
+    let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    Some(field("input_tokens") + field("cache_read_input_tokens") + field("cache_creation_input_tokens"))
 }
 
 /// Parses one stdout line into the events it carries (an `assistant` line can
@@ -356,7 +374,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         },
         "assistant" => {
             let blocks = v.pointer("/message/content").and_then(Value::as_array);
-            blocks
+            let mut events: Vec<Event> = blocks
                 .into_iter()
                 .flatten()
                 .filter_map(|block| match block.get("type").and_then(Value::as_str)? {
@@ -367,7 +385,10 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                     }),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            // After the line's content, so the last `Usage` of a turn is its last call's.
+            events.extend(usage(&v).map(|context_tokens| Event::Usage { context_tokens }));
+            events
         }
         "control_request" if str_at(&v, "/request/subtype").as_deref() == Some("can_use_tool") => {
             vec![Event::PermissionRequest {
@@ -602,6 +623,41 @@ mod tests {
     }
 
     #[test]
+    fn usage_comes_from_the_last_assistant_event() {
+        // Real run: three assistant calls, then a result whose usage is the sum of all.
+        let events: Vec<Event> =
+            include_str!("fixtures/stream_read_files.jsonl").lines().flat_map(parse_line).collect();
+        let usages: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Usage { context_tokens } => Some(*context_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages, [3_541, 3_541, 3_875], "one per assistant line");
+        assert_eq!(usages.last(), Some(&3_875), "2 + 3,539 + 334, not the result's 7,416");
+        // `Usage` comes after the line's content events.
+        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"},{"type":"tool_use","name":"Read","input":{"file_path":"/a"}}],
+            "usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"output_tokens":9}}}"#;
+        assert_eq!(parse_line(text), [
+            Event::Text("Hi".into()),
+            Event::ToolUse { name: "Read".into(), input: serde_json::json!({"file_path": "/a"}) },
+            Event::Usage { context_tokens: 125 },
+        ]);
+        // Missing sub-fields count as 0.
+        let partial = r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":7}}}"#;
+        assert_eq!(parse_line(partial), [Event::Usage { context_tokens: 7 }]);
+        // No usage: no `Usage`.
+        let none = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}]}}"#;
+        assert_eq!(parse_line(none), [Event::Text("Hi".into())]);
+        let null = r#"{"type":"assistant","message":{"content":[],"usage":null}}"#;
+        assert!(parse_line(null).is_empty());
+        // The result's usage is never read.
+        let result = r#"{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":4,"cache_read_input_tokens":6150}}"#;
+        assert!(parse_line(result).iter().all(|e| matches!(e, Event::Result { .. })));
+    }
+
+    #[test]
     fn parses_permission_requests_and_builds_replies() {
         // Captured from Claude Code 2.1.310 (`--permission-prompt-tool stdio`).
         let bash = r#"{"type":"control_request","request_id":"a842","request":{"subtype":"can_use_tool",
@@ -691,5 +747,29 @@ mod tests {
         assert!(args.contains("|--setting-sources|user,project,local|--chrome|"));
         assert!(!args.contains("--strict-mcp-config"));
         assert!(args.contains("|--permission-mode|bypassPermissions|"));
+    }
+    #[test]
+    fn memory_reaches_the_system_prompt_flag() {
+        let system_prompt = "You are Bot.\n\n# Memory\nWhat you remember from earlier conversations with this user. It can be out of date: if the user says otherwise, the user is right.\n\n## Facts\n- (preference) Always answer in Vietnamese.\n\n# Access\n\nAll tools.".to_string();
+        let mut spec = RunSpec {
+            prompt: "<memory_update>\nx\n</memory_update>\n\n[time]\n\nhi".into(),
+            system_prompt: system_prompt.clone(),
+            session: Session::New("s1".into()),
+            tools: Tools::AllExcept(Vec::new()),
+            add_dirs: Vec::new(),
+            model: None,
+            effort: None,
+            json_schema: None,
+            cwd: PathBuf::from("/tmp"),
+            extended_tools: false,
+        };
+        for session in [Session::New("s1".into()), Session::Resume("s1".into())] {
+            spec.session = session;
+            let args = spec.args();
+            let at = args.iter().position(|a| a == "--system-prompt").unwrap();
+            assert_eq!(args[at + 1], system_prompt);
+            assert!(args[at + 1].contains("\n# Memory\n") && args[at + 1].contains("- (preference) Always answer in Vietnamese."));
+            assert!(!args.iter().any(|a| a.contains("<memory_update>")), "the update goes to stdin with the prompt");
+        }
     }
 }

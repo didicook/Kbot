@@ -201,6 +201,28 @@ export const TagIcon = ({ color = "var(--color-icon)", className }: IconProps) =
   </svg>
 );
 
+/** Edit bot dialog: "Memory" nav item and the `/remember`, `/memory` commands (14px bookmark). */
+export const MemoryIcon = ({ color = "var(--color-icon)", className }: IconProps) => (
+  <svg width={14} height={14} viewBox="0 0 14 14" fill="none" aria-hidden className={`block shrink-0 ${className ?? ""}`}>
+    <path d="M3 1.5H11V12.8L7 10L3 12.8V1.5Z" stroke={color} strokeWidth={1.3} strokeLinejoin="round" />
+    <path d="M5.3 5H8.7" stroke={color} strokeWidth={1.3} strokeLinecap="round" />
+  </svg>
+);
+
+/** Memory tab: a fact's pin toggle (12px pushpin; filled when pinned). */
+export const PinIcon = ({ color = "currentColor", filled = false, className }: IconProps & { filled?: boolean }) => (
+  <svg width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden className={`block shrink-0 ${className ?? ""}`}>
+    <path
+      d="M4 1H8L7.4 4.6L9.5 6.6V7.4H2.5V6.6L4.6 4.6L4 1Z"
+      stroke={color}
+      strokeWidth={1.1}
+      strokeLinejoin="round"
+      fill={filled ? color : "none"}
+    />
+    <path d="M6 7.4V11" stroke={color} strokeWidth={1.1} strokeLinecap="round" />
+  </svg>
+);
+
 /** Tag menu: "Rename" (10px pencil). */
 export const PencilIcon = ({ color = "var(--color-ink)", className }: IconProps) => (
   <Stroke w={9.5} h={9.5} d="M0 9.5L0 7.5L7.5 0L9.5 2L2 9.5L0 9.5Z" color={color} width={1.3} round className={className} />

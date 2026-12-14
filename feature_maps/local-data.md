@@ -45,6 +45,8 @@ Migrations, in order:
 - `0004_codex_session`: `bots.codex_session_id`.
 - `0005_tags`: `tags`, `bot_tags`, index `bot_tags_tag`.
 - `0006_teams`: `teams`; `bots.team_id`, `team_role`, `team_order`. It rebuilds `messages` without its foreign key, because `bot_id` can now be a team id, and adds triggers `bots_delete_messages` and `teams_delete_messages`.
+- `0007_antigravity_session`: `bots.antigravity_session_id`.
+- `0008_bot_memory`: `bot_memory`, `bot_memory_items` (index `bot_memory_items_bot`), `bot_memory_revisions`: each bot's summary, facts and undo snapshots (see `memory.md`). They reference `bots(id)` with `ON DELETE CASCADE`, so deleting a bot deletes its memory. Memory is never exported.
 
 `app_settings` keys: `provider`, `default_model`, `codex_model`, `effort`, `theme`, `sidebar_tag` (uncommitted work in progress), and `claude_path` / `codex_path` (read only if present).
 
@@ -71,5 +73,6 @@ node --test --test-concurrency=1 --test-name-pattern="saved to SQLite|deleting a
 - Deleting a bot doesn't remove Codex's thread history. `claude purge` is the only CLI cleanup.
 - `0001` limits `bots.kind` to `icon`/`shape`, so a picture avatar is saved as `kind = 'icon'` with an empty `color` (see `insert_bot`, and `bot-pictures-resizable-sidebar.md`).
 - `config` and `body` are JSON so new fields don't need a migration. Add `#[serde(default)]` instead.
+- `foreign_keys` is ON while migrations run. A migration that drops and recreates `bots` would cascade-delete every bot's memory (`0008`): copy those rows aside first.
 - A Codex run also writes a temp `kbot-schema-*.json` for structured calls and deletes it afterwards.
 - Related: `personal-agents.md`, `claude-or-codex-dark-mode.md`, `chat-commands.md`, `ai-model-per-bot.md`, `mcp-servers-and-tools.md`.
