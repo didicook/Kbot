@@ -6,6 +6,8 @@
 // notInstalled) the Connect Antigravity one once Antigravity is picked.
 // `?saveConfig=fail` makes saving a bot fail when only its AI agent, model or
 // effort change (the chat box's AI chip, Edit > AI Provider); other saves work.
+// `?saveConfig=slow` makes those AI-only saves take about 1.5 s instead, so a
+// queued chip save can be held open on purpose (e.g. switch bots mid-save).
 // `?models=fail` makes the first Codex and the first Antigravity model list
 // load fail ("Couldn't load models"); "Try again" then loads it.
 // Memory (TASK-003) lives in `memories`, with undo snapshots (cap 10, cleared
@@ -181,6 +183,7 @@ const ANTIGRAVITY_MODELS: AntigravityModels = {
 
 const query = new URLSearchParams(location.search);
 const failAiSaves = query.get("saveConfig") === "fail";
+const slowAiSaves = query.get("saveConfig") === "slow";
 /** `?models=fail`: model lists whose first load is still to fail. */
 const failModels = new Set(query.get("models") === "fail" ? ["codex", "antigravity"] : []);
 const failFirstModels = (provider: string) => {
@@ -1541,6 +1544,7 @@ export const mockBackend: Backend = {
       JSON.stringify(withoutAi(b.config)) === JSON.stringify(withoutAi(config)) &&
       JSON.stringify(b.config) !== JSON.stringify(config);
     if (failAiSaves && onlyAi) throw new Error("The bot's settings couldn't be written (mock)");
+    if (slowAiSaves && onlyAi) await new Promise((r) => setTimeout(r, 1500));
     b.config = structuredClone(config);
     emitBots();
     return structuredClone(b);

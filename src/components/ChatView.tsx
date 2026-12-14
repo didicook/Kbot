@@ -208,7 +208,14 @@ export function ChatView({
           onStop={() => void backend.cancelRun(bot.id)}
           onCommand={runCommand}
           toolbar={({ focusInput }) => (
-            <AiChip bot={bot} running={running} focusInput={focusInput} onMoreSettings={() => setEditTab("ai")} />
+            // Keyed by the bot: a pick queued for one bot can never save to another.
+            <AiChip
+              key={bot.id}
+              bot={bot}
+              running={running}
+              focusInput={focusInput}
+              onMoreSettings={() => setEditTab("ai")}
+            />
           )}
         />
       </main>

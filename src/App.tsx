@@ -139,6 +139,7 @@ export default function App() {
         />
       ) : selected ? (
         <ChatView
+          key={selected.id}
           bot={selected}
           running={running.has(selected.id)}
           team={teamOf(selected)}
