@@ -4,7 +4,9 @@
 //
 // - `usage`: the account's quotas, or "Please sign in" (exit 1) when the
 //   file FAKE_AGY_STATE_FILE holds "loggedOut".
-// - `models`: a few models, with effort variants like the real list.
+// - `models`: a few models, with effort variants like the real list. While the
+//   file FAKE_AGY_MODELS_FAIL_FILE exists, the next `models` call removes it
+//   and fails (exit 1, an error on stderr), so a test can fail one load.
 // - `... -p=` (print mode, `--output-format stream-json --input-format
 //   stream-json`): the prompt arrives on stdin as one
 //   `{"event":"user","message":{"content":…}}` line.
@@ -19,7 +21,7 @@
 //
 // Every call is appended to FAKE_AGY_LOG (JSON lines of {args, prompt}) if set.
 
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
@@ -49,6 +51,12 @@ if (args[0] === "usage") {
 
 if (args[0] === "models") {
   log();
+  const failFile = process.env.FAKE_AGY_MODELS_FAIL_FILE;
+  if (failFile && existsSync(failFile)) {
+    rmSync(failFile, { force: true });
+    process.stderr.write("Error: couldn't fetch the model list\n");
+    process.exit(1);
+  }
   process.stdout.write(
     [
       "Fetching available models...",
