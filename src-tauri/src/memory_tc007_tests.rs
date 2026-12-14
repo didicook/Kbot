@@ -1,7 +1,8 @@
 //! TASK-007 (session rotation) unit tests: the pure rules (`rotation_due`,
 //! `recent_conversation`, `with_recent`, `context_after_turn`, the note) and
 //! the Tauri-free rotation core (`rotation_check`, `rotate_with` driven with
-//! the real `flush_with` on an in-memory `Store` and a fake summarizer).
+//! the real `flush_with` on an in-memory `Store` and a fake summarizer), and
+//! TASK-012's pending rotation (`commit_rotation` on the new session's Init).
 
 use super::*;
 use crate::models::{AgentConfig, Avatar, BotIcon, Control, PermissionStatus};
@@ -282,7 +283,8 @@ async fn rotation_flush_failure_keeps_the_session() {
     // Still due on the next turn.
     assert_eq!(rotation_check(&store, &c, &test_bot("a"), Provider::Claude, 100_000).unwrap(), Some(110_000));
 
-    // The next turn's flush works: rotate revision, Claude session forgotten, Codex kept.
+    // The next turn's flush works: rotate revision and the block. The session
+    // is forgotten only when the new one starts (TASK-012), so nothing changed yet.
     let flush = flush_with(&store, &c, "a", Why::Rotate, || Some(2_000), "t", FLUSH_TIMEOUT, |_| fake(&calls, || Ok(canned())));
     let r = rotate_with(&store, "a", Provider::Claude, Some(2_000), flush, &notify).await;
     let recent = format!("<recent_conversation>\n{RECENT_HEADER}\nUser: I like short answers\nBot: Noted.\n</recent_conversation>");
@@ -293,9 +295,11 @@ async fn rotation_flush_failure_keeps_the_session() {
     let s = store.lock().unwrap();
     let m = s.memory("a").unwrap();
     assert_eq!((m.summary.as_str(), m.watermark_at), ("Rotated summary.", Some(1_001)), "folded only what came before the turn");
-    assert_eq!(s.session_id("a", Provider::Claude).unwrap(), None);
+    assert_eq!(s.session_id("a", Provider::Claude).unwrap().as_deref(), Some("old-claude"), "pending until Init");
     assert_eq!(s.session_id("a", Provider::Codex).unwrap().as_deref(), Some("old-codex"));
-    assert_eq!(s.context("a").unwrap(), (0, None));
+    assert_eq!(s.context("a").unwrap(), (110_000, Some(Provider::Claude)), "old size kept until Init");
+    drop(s);
+    assert_eq!(rotation_check(&store, &c, &test_bot("a"), Provider::Claude, 100_000).unwrap(), Some(110_000));
 }
 
 #[tokio::test]
@@ -309,7 +313,11 @@ async fn rotation_with_nothing_pending_makes_no_call_and_no_revision() {
     assert_eq!(r, Rotation::Rotated(None), "no messages: no block");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(revisions(&store, "a").is_empty());
-    assert_eq!(store.lock().unwrap().session_id("a", Provider::Claude).unwrap(), None);
+    assert_eq!(
+        store.lock().unwrap().session_id("a", Provider::Claude).unwrap().as_deref(),
+        Some("old-claude"),
+        "forgotten only when the new session starts (TASK-012)"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -373,6 +381,113 @@ async fn stop_pressed_before_the_rotation_still_stops_it() {
     let flush = flush_with(&store, &c, "a", Why::Rotate, || None, "t", FLUSH_TIMEOUT, ask);
     assert_eq!(rotate_with(&store, "a", Provider::Claude, None, flush, &stop).await, Rotation::Stopped);
     assert!(c.try_begin("a").is_some());
+}
+
+// TASK-012: a rotation stays pending until the new session starts.
+
+/// U1: a rotated turn whose CLI failed before Init commits nothing, so the
+/// next turn is still due and rotates again, its block ending with the
+/// failed turn's message.
+#[tokio::test]
+async fn rotation_stays_pending_until_the_new_session_starts() {
+    let store = store_of(&["a"]);
+    let c = Compactions::default();
+    push(&store, "a", vec![user(1_000, "I like short answers"), reply(1_001, "Noted.")]);
+    long_session(&store, 110_000);
+    let calls = AtomicU64::new(0);
+    let notify = Notify::new();
+
+    // mA's turn: memory saved, the block read, then the CLI fails before Init
+    // (no `commit_rotation`).
+    let flush = flush_with(&store, &c, "a", Why::Rotate, || Some(2_000), "t", FLUSH_TIMEOUT, |_| fake(&calls, || Ok(canned())));
+    let r = rotate_with(&store, "a", Provider::Claude, Some(2_000), flush, &notify).await;
+    assert!(matches!(r, Rotation::Rotated(Some(_))), "{r:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rotation_check(&store, &c, &test_bot("a"), Provider::Claude, 100_000).unwrap(), Some(110_000), "still due");
+
+    // mB's turn: mA is pending, so the flush folds it and the block ends with it.
+    push(&store, "a", vec![user(2_000, "mA")]);
+    let flush = flush_with(&store, &c, "a", Why::Rotate, || Some(3_000), "t", FLUSH_TIMEOUT, |_| fake(&calls, || Ok(canned())));
+    let r = rotate_with(&store, "a", Provider::Claude, Some(3_000), flush, &notify).await;
+    let Rotation::Rotated(Some(block)) = r else { panic!("{r:?}") };
+    let lines: Vec<&str> = block.lines().collect();
+    assert_eq!(lines[lines.len() - 2], "User: mA", "{block}");
+    assert_eq!(lines.last(), Some(&"</recent_conversation>"));
+    assert!(block.contains("User: I like short answers\nBot: Noted.\nUser: mA"), "{block}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the second flush folded mA");
+    assert_eq!(store.lock().unwrap().memory("a").unwrap().watermark_at, Some(2_000));
+}
+
+/// U2: committing forgets only that provider's old session and its size,
+/// and stores the new session id; the rotation is then no longer due.
+#[test]
+fn commit_rotation_forgets_the_old_session_and_stores_the_new() {
+    let store = store_of(&["a"]);
+    let c = Compactions::default();
+    long_session(&store, 120_000);
+    commit_rotation(&store.lock().unwrap(), "a", Provider::Claude, "new-1").unwrap();
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(s.session_id("a", Provider::Claude).unwrap().as_deref(), Some("new-1"));
+        assert_eq!(s.session_id("a", Provider::Codex).unwrap().as_deref(), Some("old-codex"));
+        assert_eq!(s.context("a").unwrap(), (0, None));
+    }
+    assert_eq!(rotation_check(&store, &c, &test_bot("a"), Provider::Claude, 100_000).unwrap(), None);
+}
+
+/// U3: Init commits first, then records what the new session saw, so the
+/// new record survives; other providers' records are untouched.
+#[test]
+fn commit_then_injected_keeps_the_new_record() {
+    let store = store_of(&["a"]);
+    long_session(&store, 120_000);
+    let s = store.lock().unwrap();
+    s.set_memory_injected("a", Provider::Claude, 3).unwrap();
+    s.set_memory_injected("a", Provider::Codex, 4).unwrap();
+    commit_rotation(&s, "a", Provider::Claude, "new-1").unwrap();
+    s.set_memory_injected("a", Provider::Claude, 5).unwrap();
+    let injected = s.memory_injected("a").unwrap();
+    assert_eq!(injected.get("claude"), Some(&5));
+    assert_eq!(injected.get("codex"), Some(&4));
+    assert!(commit_rotation(&s, "nope", Provider::Claude, "new-2").is_err(), "unknown bot");
+}
+
+/// U4: a prepared rotation keeps the old session id, so `run` starts a new
+/// session only because the turn rotates, never by reading `None`.
+#[tokio::test]
+async fn pending_rotation_keeps_the_old_session_id() {
+    let store = store_of(&["a"]);
+    let c = Compactions::default();
+    push(&store, "a", vec![user(1_000, "hi"), reply(1_001, "hello")]);
+    long_session(&store, 120_000);
+    let calls = AtomicU64::new(0);
+    let flush = flush_with(&store, &c, "a", Why::Rotate, || None, "t", FLUSH_TIMEOUT, |_| fake(&calls, || Ok(canned())));
+    let r = rotate_with(&store, "a", Provider::Claude, None, flush, &Notify::new()).await;
+    assert!(matches!(r, Rotation::Rotated(Some(_))), "{r:?}");
+    let s = store.lock().unwrap();
+    assert_eq!(s.session_id("a", Provider::Claude).unwrap().as_deref(), Some("old-claude"));
+    assert_eq!(s.context("a").unwrap(), (120_000, Some(Provider::Claude)));
+}
+
+/// U6: the note is posted only on the new session's Init, once, and the
+/// rotation core forgets no session (TASK-012).
+#[test]
+fn source_guard_rotation_commits_on_init() {
+    let agent = include_str!("agent.rs");
+    assert_eq!(agent.matches("memory::rotated(").count(), 1, "posted in one place");
+    let init = agent.split("Event::Init { session_id, api_key_source } => {").nth(1).unwrap();
+    let init = init.split("Event::TextStart").next().unwrap();
+    assert!(init.contains("memory::rotated("), "{init}");
+    assert!(init.contains("std::mem::take(&mut self.rotation_pending)"), "cleared on the first Init");
+    let commit = init.find("commit_rotation(").unwrap();
+    assert!(commit < init.find("set_memory_injected(").unwrap(), "commit before recording what the session saw");
+    assert!(init.find("memory::rotated(").unwrap() > init.find("committed\n                };").unwrap(), "store guard dropped before posting");
+    let rotate_if_due = agent.split("async fn rotate_if_due(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(!rotate_if_due.contains("rotated(") && !rotate_if_due.contains("post("), "{rotate_if_due}");
+    assert_eq!(agent.matches("rotate_if_due(").count(), 2, "defined once, called once");
+    let memory = include_str!("memory.rs");
+    let rotate_with = memory.split("pub async fn rotate_with(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(!rotate_with.contains("rotate_session(") && !rotate_with.contains("set_session_id("), "{rotate_with}");
 }
 
 /// Regression guard on the source text (plan B.7.1): team turns

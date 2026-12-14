@@ -11,7 +11,10 @@
 //! - Session rotation (TASK-007, after compaction): measuring how big a
 //!   bot's CLI session is, and replacing a long one by a fresh session seeded
 //!   with `# Memory` and the last few messages. Pure rules plus a Tauri-free
-//!   core (`rotation_check`, `rotate_with`); `agent::run` drives it.
+//!   core (`rotation_check`, `rotate_with`, `commit_rotation`); `agent::run`
+//!   drives it. The old session is forgotten only when the new one starts
+//!   (its Init, TASK-012), so a turn that fails before that keeps the
+//!   rotation pending and the next turn redoes it.
 //!
 //! All lengths are Unicode code points (`chars()`), the same as SQLite's
 //! `length()` on text and `[...text].length` in TS.
@@ -1437,11 +1440,13 @@ pub fn rotation_check(
 /// How a rotation attempt ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rotation {
-    /// Not rotated: the flush failed or timed out (or the session couldn't
-    /// be forgotten). The old session continues; the next turn tries again.
+    /// Not rotated: the flush failed or timed out. The old session
+    /// continues; the next turn tries again.
     Kept,
-    /// The provider's session was forgotten; the turn starts a new one with
-    /// this `<recent_conversation>` (if any) in front of its prompt.
+    /// Due and memory saved: the turn starts a new session with this
+    /// `<recent_conversation>` (if any) in front of its prompt. The old
+    /// session is forgotten only when that session starts
+    /// (`commit_rotation`, TASK-012); until then the rotation stays pending.
     Rotated(Option<String>),
     /// Stop was pressed while memory was being saved: the flush was dropped
     /// (nothing written, nothing counted) and the old session is kept.
@@ -1449,10 +1454,11 @@ pub enum Rotation {
 }
 
 /// The rotation core, without Tauri (plan B.3 steps 2-4): saves memory with
-/// `flush` unless `cancel` fires first, then forgets `provider`'s session and
-/// reads the `<recent_conversation>` from messages before `cutoff` (the run's
-/// start). The store lock is never held across the flush. The caller posts
-/// the note.
+/// `flush` unless `cancel` fires first, then reads the
+/// `<recent_conversation>` from messages before `cutoff` (the run's start).
+/// It changes no session: the caller commits the rotation once the new
+/// session starts (`commit_rotation`) and posts the note then (TASK-012).
+/// The store lock is never held across the flush.
 pub async fn rotate_with(
     store: &Mutex<Store>,
     bot_id: &str,
@@ -1469,19 +1475,23 @@ pub async fn rotate_with(
         }
     };
     if let Err(e) = flushed {
-        log(format!("memory {bot_id}: rotation skipped, flush failed: {}", failure_reason(&e)));
+        log(format!("memory {bot_id}: rotation of the {} session skipped, flush failed: {}", provider.name(), failure_reason(&e)));
         return Rotation::Kept;
     }
-    let store = store.lock().unwrap();
-    if let Err(e) = store.rotate_session(bot_id, provider) {
-        log(format!("memory {bot_id}: rotation skipped, couldn't forget the session: {e}"));
-        return Rotation::Kept;
-    }
-    let recent = store.recent_messages(bot_id, cutoff, RECENT_MESSAGES).unwrap_or_else(|e| {
+    let recent = store.lock().unwrap().recent_messages(bot_id, cutoff, RECENT_MESSAGES).unwrap_or_else(|e| {
         log(format!("memory {bot_id}: couldn't read the recent conversation: {e}"));
         Vec::new()
     });
     Rotation::Rotated(recent_conversation(&recent))
+}
+
+/// Commits a pending rotation once the new session started (its Init,
+/// TASK-012): forgets `provider`'s old session (id, memory-injected record,
+/// size), then stores `new_session_id`. Called with the store lock held,
+/// before the turn's `set_memory_injected` (forgetting drops that record).
+pub fn commit_rotation(store: &Store, bot_id: &str, provider: Provider, new_session_id: &str) -> Result<(), String> {
+    store.rotate_session(bot_id, provider)?;
+    store.set_session_id(bot_id, provider, Some(new_session_id))
 }
 
 #[cfg(test)]
