@@ -2,13 +2,21 @@
 // conversations. The switch is part of the Edit dialog's draft (saved with
 // Save); everything else writes to the database at once and never waits for
 // the dialog's Save or for the bot's reply.
+//
+// TASK-011: the tab's own writes run one after another and each applies the
+// memory it returns at once, without waiting for the `kbot://memory` reload.
+// An edit, summary draft or Undo click that started from the version just
+// before such a write moves on to the version after it, so the user's own
+// writes are never refused as "Memory changed"; a background change still is.
 
 import { type FocusEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
 import {
+  afterOwnWrite,
   chars,
   cleanFact,
   groupByKind,
+  isFresher,
   ITEM_LENGTH,
   keepEdited,
   KIND_LABELS,
@@ -80,12 +88,18 @@ export function MemoryTab({
   const summaryStart = useRef<number | undefined>(undefined);
   const [edit, setEditState] = useState<FactEdit>();
   const editRef = useRef<FactEdit | undefined>(undefined);
-  const saving = useRef(false);
+  // The edit whose save is running (Enter then blur saves it once).
+  const saving = useRef<FactEdit | undefined>(undefined);
   const [addText, setAddText] = useState("");
   const [addKind, setAddKind] = useState<MemoryKind>("fact");
   const [addError, setAddError] = useState<string>();
   const alive = useRef(true);
+  // The memory the tab shows, set at once (not after the render).
   const loaded = useRef<Memory | undefined>(undefined);
+  // The tab's own writes run in this order (TASK-011).
+  const lastWrite = useRef<Promise<unknown>>(Promise.resolve());
+  // Undo clicks whose write hasn't run yet, with the version each was made on.
+  const undoClicks = useRef(new Set<{ start: number }>());
   const botId = bot.id;
 
   const setSummaryDraft = (value: string | null) => {
@@ -97,20 +111,28 @@ export function MemoryTab({
     setEditState(value);
   };
 
+  /** Shows a loaded memory unless the tab already shows a newer one (TASK-011). */
+  const show = useCallback((m: Memory) => {
+    if (!isFresher(loaded.current, m)) return;
+    loaded.current = m;
+    if (alive.current) setMemory(m);
+  }, []);
+
   const reload = useCallback(async () => {
     try {
       const m = await backend.botMemory(botId);
-      if (alive.current) setMemory(m);
+      if (alive.current) show(m);
     } catch (e) {
       if (alive.current) setFailure(errorText(e));
     }
-  }, [botId]);
+  }, [botId, show]);
 
   // Load, then follow every change of this bot's memory (compaction, another
   // window, our own writes). Local edits live in their own state, so a
   // refresh never drops them.
   useEffect(() => {
     alive.current = true;
+    loaded.current = undefined;
     void reload();
     const off = backend.onMemory((e) => e.botId === botId && void reload());
     const tick = setInterval(() => setNow(Date.now()), 30_000);
@@ -121,20 +143,20 @@ export function MemoryTab({
     };
   }, [botId, reload]);
 
-  useEffect(() => {
-    loaded.current = memory;
-  }, [memory]);
-
   // R-5: a changed, valid summary still being typed when the dialog closes is
-  // saved once. The tab is gone, so a refusal (a conflict, a failure) can only
-  // be logged (review r1 m2).
+  // saved once, after the tab's own writes still running (TASK-011). The tab
+  // is gone, so a refusal (a conflict, a failure) can only be logged (review
+  // r1 m2).
   useEffect(
     () => () => {
       const draft = summaryRef.current;
       if (draft === null || chars(draft) > MEMORY_LIMITS.summary) return;
-      if (loaded.current && draft.trim() === loaded.current.summary) return;
-      backend
-        .setMemorySummary(botId, draft, summaryStart.current)
+      lastWrite.current
+        .catch(() => {})
+        .then(() => {
+          if (loaded.current && draft.trim() === loaded.current.summary) return;
+          return backend.setMemorySummary(botId, draft, summaryStart.current);
+        })
         .catch((e) => console.warn(`Couldn't save the memory summary when the dialog closed: ${errorText(e)}`));
     },
     [botId],
@@ -153,6 +175,42 @@ export function MemoryTab({
       else setFailure(text);
       return undefined;
     }
+  };
+
+  /**
+   * The tab's own write took memory from `base` to `m`: show it, and move every
+   * edit, summary draft and Undo click that started at `base` on to `m`
+   * (`afterOwnWrite`), so they aren't refused for this write (TASK-011).
+   */
+  const adopt = (m: Memory, base: number) => {
+    show(m);
+    const e = editRef.current;
+    if (e && alive.current) {
+      const start = afterOwnWrite(e.start, base, m.version);
+      if (start !== e.start) setEdit({ ...e, start });
+    }
+    if (summaryRef.current !== null && summaryStart.current !== undefined) {
+      summaryStart.current = afterOwnWrite(summaryStart.current, base, m.version);
+    }
+    for (const click of undoClicks.current) click.start = afterOwnWrite(click.start, base, m.version);
+  };
+
+  /**
+   * Runs one of the tab's own writes after the previous one (so `base` is
+   * exact) and applies the memory it returns at once. Errors show as `run`
+   * shows them; nothing is applied then (TASK-011).
+   */
+  const write = (call: () => Promise<Memory | undefined>): Promise<Memory | undefined> => {
+    const next = lastWrite.current
+      .catch(() => {})
+      .then(async () => {
+        const base = loaded.current?.version;
+        const m = await run(call);
+        if (m && base !== undefined) adopt(m, base);
+        return m;
+      });
+    lastWrite.current = next;
+    return next;
   };
 
   const reloadAfterConflict = () => {
@@ -178,18 +236,16 @@ export function MemoryTab({
   const saveSummary = async () => {
     const draft = summaryRef.current;
     if (draft === null || chars(draft) > MEMORY_LIMITS.summary) return;
-    if (draft.trim() === memory.summary) {
+    if (draft.trim() === (loaded.current ?? memory).summary) {
       setSummaryDraft(null);
       return;
     }
-    const m = await run(() => backend.setMemorySummary(botId, draft, summaryStart.current));
-    if (m && alive.current) {
-      // Only drop the draft if it wasn't changed again while saving. If it
-      // was, the next save starts from this write, not a conflict (review r1 m3).
-      if (summaryRef.current === draft) setSummaryDraft(null);
-      else summaryStart.current = m.version;
-      setMemory(m);
-    }
+    // The start is read when the write runs: an earlier own write may have moved it.
+    const m = await write(() => backend.setMemorySummary(botId, draft, summaryStart.current));
+    // Only drop the draft if it wasn't changed again while saving. If it was,
+    // `adopt` moved its start to this write, so the next save isn't a
+    // conflict (review r1 m3).
+    if (m && alive.current && summaryRef.current === draft) setSummaryDraft(null);
   };
 
   // Facts
@@ -201,7 +257,8 @@ export function MemoryTab({
       id: item.id,
       text: item.text,
       kind: item.kind,
-      start: memory.version,
+      // What the tab has applied, which can be newer than this render (TASK-011).
+      start: (loaded.current ?? memory).version,
       item,
       index: memory.items.findIndex((i) => i.id === item.id),
     });
@@ -209,8 +266,8 @@ export function MemoryTab({
   const listed = keepEdited(memory.items, edit);
   const finishEdit = async () => {
     const current = editRef.current;
-    if (!current || saving.current) return;
-    const item = memory.items.find((i) => i.id === current.id);
+    if (!current || saving.current === current) return;
+    const item = (loaded.current ?? memory).items.find((i) => i.id === current.id);
     if (!item) {
       // A background change removed (or merged) it while it was being edited:
       // a changed edit can't be saved, so keep it and show the conflict (M1).
@@ -230,10 +287,19 @@ export function MemoryTab({
       setEdit(undefined);
       return;
     }
-    saving.current = true;
-    const saved = await run(() => backend.updateMemoryItem(botId, item.id, patch, current.start));
-    saving.current = false;
-    if (saved && alive.current && editRef.current?.id === current.id) setEdit(undefined);
+    saving.current = current;
+    const saved = await write(() => {
+      // Read the start when the write runs: an earlier own write may have
+      // moved it (TASK-011). The edit may be closed or replaced by then.
+      const now = editRef.current;
+      return backend.updateMemoryItem(botId, item.id, patch, now?.id === current.id ? now.start : current.start);
+    });
+    if (saving.current === current) saving.current = undefined;
+    // Close it only if it is still this edit, unchanged since the save started.
+    const open = editRef.current;
+    if (saved && alive.current && open?.id === current.id && open.text === current.text && open.kind === current.kind) {
+      setEdit(undefined);
+    }
   };
 
   const add = async () => {
@@ -245,8 +311,15 @@ export function MemoryTab({
       return;
     }
     setAddError(undefined);
-    const item = await run(() => backend.addMemoryItem(botId, addKind, text));
-    if (item && alive.current) setAddText("");
+    let added = false;
+    await write(async () => {
+      await backend.addMemoryItem(botId, addKind, text);
+      added = true;
+      // An add always moves the version by one, so memory read right after
+      // it is exact for `adopt`; a background change in between makes it +2.
+      return backend.botMemory(botId).catch(() => undefined);
+    });
+    if (added && alive.current) setAddText("");
   };
 
   // Buttons
@@ -261,7 +334,7 @@ export function MemoryTab({
       await backend.flushMemory(botId);
       const m = await backend.botMemory(botId);
       if (!alive.current) return;
-      setMemory(m);
+      show(m);
       setNotice(m.version !== before ? "Memory updated." : "Nothing new to remember.");
     } catch (e) {
       if (!alive.current) return;
@@ -272,11 +345,15 @@ export function MemoryTab({
     }
   };
   const undo = async () => {
-    const m = await run(() => backend.undoMemory(botId, memory.version));
-    if (m && alive.current) {
-      setMemory(m);
-      setNotice("Undid the last change.");
-    }
+    // The version the click was made on; an own write still running (an edit
+    // saved by this same click's blur) moves it on (TASK-011).
+    const click = { start: (loaded.current ?? memory).version };
+    undoClicks.current.add(click);
+    const m = await write(() => {
+      undoClicks.current.delete(click);
+      return backend.undoMemory(botId, click.start);
+    });
+    if (m && alive.current) setNotice("Undid the last change.");
   };
 
   return (
@@ -341,8 +418,9 @@ export function MemoryTab({
             placeholder="Nothing summarized yet."
             onFocus={() => {
               if (summaryRef.current === null) {
-                summaryStart.current = memory.version;
-                setSummaryDraft(memory.summary);
+                const shown = loaded.current ?? memory;
+                summaryStart.current = shown.version;
+                setSummaryDraft(shown.summary);
               }
             }}
             onChange={(e) => setSummaryDraft(e.target.value)}
@@ -382,8 +460,8 @@ export function MemoryTab({
                       onEditChange={(patch) => editRef.current && setEdit({ ...editRef.current, ...patch, error: undefined })}
                       onEditDone={() => void finishEdit()}
                       onEditCancel={() => setEdit(undefined)}
-                      onPin={() => void run(() => backend.updateMemoryItem(botId, item.id, { pinned: !item.pinned }))}
-                      onDelete={() => void run(() => backend.deleteMemoryItem(botId, item.id))}
+                      onPin={() => void write(() => backend.updateMemoryItem(botId, item.id, { pinned: !item.pinned }))}
+                      onDelete={() => void write(() => backend.deleteMemoryItem(botId, item.id))}
                     />
                   ))}
                 </ul>

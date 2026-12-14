@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { formatListTime } from "../src/lib/format.ts";
 import {
+  afterOwnWrite,
   FINISH_SETUP,
   forgetFailed,
   groupByKind,
+  isFresher,
   keepEdited,
   KIND_LABELS,
   lastUpdatedText,
@@ -159,4 +161,42 @@ test("texts match memory.rs", () => {
   assert.equal(remembered("a b"), "Remembered: a b");
   assert.equal(REMEMBER_HINT, "Type what to remember after /remember");
   assert.equal(FINISH_SETUP, "Finish or skip setup first.");
+});
+
+// TASK-011: no false "Memory changed" after the tab's own write.
+describe("afterOwnWrite", () => {
+  test("started at the write's base and nothing else changed: moves to the saved version", () => {
+    assert.equal(afterOwnWrite(5, 5, 6), 6);
+  });
+  test("a background change landed too (+2): stays, so the save is refused", () => {
+    assert.equal(afterOwnWrite(5, 5, 7), 5);
+  });
+  test("the edit started before an earlier change: stays", () => {
+    assert.equal(afterOwnWrite(4, 5, 6), 4);
+  });
+  test("a no-op write (same version): stays", () => {
+    assert.equal(afterOwnWrite(5, 5, 5), 5);
+  });
+  test("chained own writes move it each time", () => {
+    let start = 5;
+    start = afterOwnWrite(start, 5, 6);
+    assert.equal(start, 6);
+    start = afterOwnWrite(start, 6, 7);
+    assert.equal(start, 7);
+  });
+});
+
+describe("isFresher", () => {
+  test("nothing shown yet: take it", () => {
+    assert.equal(isFresher(undefined, { version: 3 }), true);
+  });
+  test("an older reload is dropped", () => {
+    assert.equal(isFresher({ version: 6 }, { version: 5 }), false);
+  });
+  test("the same version is taken", () => {
+    assert.equal(isFresher({ version: 6 }, { version: 6 }), true);
+  });
+  test("a newer one is taken", () => {
+    assert.equal(isFresher({ version: 6 }, { version: 7 }), true);
+  });
 });

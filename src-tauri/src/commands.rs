@@ -1023,7 +1023,9 @@ pub fn add_memory_item(
     Ok(item)
 }
 
-/// Changes a fact's text, kind and/or pin.
+/// Changes a fact's text, kind and/or pin; returns memory after the change
+/// (TASK-011), so the tab knows the new version without waiting for the
+/// `kbot://memory` reload.
 #[tauri::command]
 pub fn update_memory_item(
     app: AppHandle,
@@ -1032,26 +1034,43 @@ pub fn update_memory_item(
     item_id: String,
     patch: MemoryItemPatch,
     expected_version: Option<i64>,
-) -> CmdResult<MemoryItem> {
-    let changed = |store: &Store| store.memory(&bot_id).map(|m| m.version);
-    let (item, before, after) = {
-        let mut store = state.store.lock().unwrap();
-        let before = changed(&store)?;
-        let item = store.update_memory_item(&bot_id, &item_id, &patch, expected_version)?;
-        (item, before, changed(&store)?)
-    };
-    if before != after {
+) -> CmdResult<Memory> {
+    let (memory, changed) = update_item_read(&mut state.store.lock().unwrap(), &bot_id, &item_id, &patch, expected_version)?;
+    if changed {
         events::memory_changed(&app, &bot_id);
     }
-    Ok(item)
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
 }
 
-/// Removes a fact from memory (archived for undo).
+/// `update_memory_item`'s write and read under one lock: memory after it,
+/// and whether the version moved (a no-op patch doesn't move it).
+fn update_item_read(
+    store: &mut Store,
+    bot_id: &str,
+    item_id: &str,
+    patch: &MemoryItemPatch,
+    expected: Option<i64>,
+) -> Result<(Memory, bool), String> {
+    let before = store.memory(bot_id)?.version;
+    store.update_memory_item(bot_id, item_id, patch, expected)?;
+    let after = store.memory(bot_id)?;
+    let changed = after.version != before;
+    Ok((after, changed))
+}
+
+/// Removes a fact from memory (archived for undo); returns memory after it
+/// (TASK-011).
 #[tauri::command]
-pub fn delete_memory_item(app: AppHandle, state: State<AppState>, bot_id: String, item_id: String) -> CmdResult<()> {
-    state.store.lock().unwrap().delete_memory_item(&bot_id, &item_id)?;
+pub fn delete_memory_item(app: AppHandle, state: State<AppState>, bot_id: String, item_id: String) -> CmdResult<Memory> {
+    let memory = delete_item_read(&mut state.store.lock().unwrap(), &bot_id, &item_id)?;
     events::memory_changed(&app, &bot_id);
-    Ok(())
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
+}
+
+/// `delete_memory_item`'s write and read under one lock.
+fn delete_item_read(store: &mut Store, bot_id: &str, item_id: &str) -> Result<Memory, String> {
+    store.delete_memory_item(bot_id, item_id)?;
+    store.memory(bot_id)
 }
 
 /// Replaces the summary (`""` clears it).
@@ -1071,7 +1090,9 @@ pub fn set_memory_summary(
     if memory.version != before {
         events::memory_changed(&app, &bot_id);
     }
-    Ok(memory)
+    // TASK-011: `error` as `bot_memory` has it, so the tab's paused line
+    // doesn't blink off when it applies this result.
+    Ok(Memory { error: state.memory.stopped(&bot_id), ..memory })
 }
 
 /// Undo (TASK-006): memory as it was before the latest change, one step
@@ -1211,5 +1232,97 @@ mod tests {
     fn new_bots_have_memory_on() {
         assert!(new_bot("A", BotImage::Bot01).unwrap().config.memory);
         assert!(team_bot("Lead", BotImage::Bot01, "", "").unwrap().config.memory);
+    }
+
+    /// TASK-011: a store with one bot holding two facts; returns the bot id and fact ids.
+    fn memory_store() -> (Store, String, String, String) {
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mem", BotImage::Bot01).unwrap();
+        store.insert_bot(bot.clone()).unwrap();
+        let a = store.add_memory_item(&bot.id, MemoryKind::Fact, "Team lead is An.", false).unwrap();
+        let b = store.add_memory_item(&bot.id, MemoryKind::Fact, "Use Postgres.", false).unwrap();
+        (store, bot.id, a.id, b.id)
+    }
+
+    fn text(text: &str) -> MemoryItemPatch {
+        MemoryItemPatch { text: Some(text.into()), ..Default::default() }
+    }
+
+    fn fact<'a>(m: &'a Memory, id: &str) -> &'a MemoryItem {
+        m.items.iter().find(|i| i.id == id).expect("fact listed")
+    }
+
+    /// TASK-011 B.5: an update returns memory after it, one version on.
+    #[test]
+    fn update_returns_memory_after_the_change() {
+        let (mut store, bot, a, _) = memory_store();
+        let v = store.memory(&bot).unwrap().version;
+        let (m, changed) = update_item_read(&mut store, &bot, &a, &text("Team lead is Binh."), Some(v)).unwrap();
+        assert!(changed);
+        assert_eq!(m.version, v + 1);
+        assert_eq!(fact(&m, &a).text, "Team lead is Binh.");
+        assert_eq!(fact(&m, &a).source, crate::models::MemorySource::User);
+        assert_eq!(m.version, store.memory(&bot).unwrap().version, "what the store has now");
+    }
+
+    /// A patch equal to the fact changes nothing: same version, no event.
+    #[test]
+    fn noop_update_keeps_the_version() {
+        let (mut store, bot, a, _) = memory_store();
+        let v = store.memory(&bot).unwrap().version;
+        let (m, changed) = update_item_read(&mut store, &bot, &a, &text("Team lead is An."), Some(v)).unwrap();
+        assert!(!changed);
+        assert_eq!(m.version, v);
+    }
+
+    /// A stale version is still refused (AC-2 at the backend level).
+    #[test]
+    fn stale_update_is_refused() {
+        let (mut store, bot, a, _) = memory_store();
+        let v = store.memory(&bot).unwrap().version;
+        store.set_memory_summary(&bot, "Changed in the background", None).unwrap();
+        let err = update_item_read(&mut store, &bot, &a, &text("Team lead is Binh."), Some(v)).unwrap_err();
+        assert_eq!(err, memory::MEMORY_CHANGED);
+        let m = store.memory(&bot).unwrap();
+        assert_eq!(m.version, v + 1, "only the background change");
+        assert_eq!(fact(&m, &a).text, "Team lead is An.");
+    }
+
+    /// AC-1 at the backend level: two edits in a row, each passing the
+    /// version the previous one returned, both save.
+    #[test]
+    fn two_edits_in_a_row_with_returned_versions() {
+        let (mut store, bot, a, b) = memory_store();
+        let v = store.memory(&bot).unwrap().version;
+        let (m1, _) = update_item_read(&mut store, &bot, &a, &text("Team lead is Binh."), Some(v)).unwrap();
+        let (m2, _) = update_item_read(&mut store, &bot, &b, &text("Use MySQL."), Some(m1.version)).unwrap();
+        assert_eq!(m2.version, v + 2);
+        assert_eq!(fact(&m2, &a).text, "Team lead is Binh.");
+        assert_eq!(fact(&m2, &b).text, "Use MySQL.");
+    }
+
+    /// Delete returns memory without the fact, one version on.
+    #[test]
+    fn delete_returns_memory_after_it() {
+        let (mut store, bot, a, b) = memory_store();
+        let v = store.memory(&bot).unwrap().version;
+        let m = delete_item_read(&mut store, &bot, &a).unwrap();
+        assert_eq!(m.version, v + 1);
+        assert!(m.items.iter().all(|i| i.id != a));
+        assert!(m.items.iter().any(|i| i.id == b));
+        assert!(m.can_undo);
+        let (m2, _) = update_item_read(&mut store, &bot, &b, &text("Use MySQL."), Some(m.version)).unwrap();
+        assert_eq!(m2.version, v + 2, "an edit right after the delete saves");
+    }
+
+    /// AC-3 at the backend level: Undo with the version the edit returned.
+    #[test]
+    fn undo_right_after_an_edit() {
+        let (mut store, bot, a, _) = memory_store();
+        let v = store.memory(&bot).unwrap().version;
+        let (m, _) = update_item_read(&mut store, &bot, &a, &text("Team lead is Binh."), Some(v)).unwrap();
+        let undone = store.undo_memory(&bot, Some(m.version)).unwrap();
+        assert_eq!(fact(&undone, &a).text, "Team lead is An.");
+        assert!(store.undo_memory(&bot, Some(v)).is_err(), "the pre-edit version is stale");
     }
 }

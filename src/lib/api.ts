@@ -118,10 +118,13 @@ export interface Backend {
   botMemory(botId: string): Promise<Memory>;
   /** Adds a fact the user typed (`source: "user"`). */
   addMemoryItem(botId: string, kind: MemoryKind, text: string, pinned?: boolean): Promise<MemoryItem>;
-  /** Changes a fact's text, kind and/or pin; rejects with `MEMORY_CHANGED` if `expectedVersion` is stale. */
-  updateMemoryItem(botId: string, itemId: string, patch: MemoryItemPatch, expectedVersion?: number): Promise<MemoryItem>;
-  /** Removes a fact from memory (archived for undo). */
-  deleteMemoryItem(botId: string, itemId: string): Promise<void>;
+  /**
+   * Changes a fact's text, kind and/or pin; returns memory after the change
+   * (TASK-011). Rejects with `MEMORY_CHANGED` if `expectedVersion` is stale.
+   */
+  updateMemoryItem(botId: string, itemId: string, patch: MemoryItemPatch, expectedVersion?: number): Promise<Memory>;
+  /** Removes a fact from memory (archived for undo); returns memory after it (TASK-011). */
+  deleteMemoryItem(botId: string, itemId: string): Promise<Memory>;
   /** Replaces the summary (`""` clears it); rejects with `MEMORY_CHANGED` if `expectedVersion` is stale. */
   setMemorySummary(botId: string, summary: string, expectedVersion?: number): Promise<Memory>;
   /** Empties the memory (summary and all facts) for good: no undo. */

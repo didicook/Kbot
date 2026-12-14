@@ -23,7 +23,11 @@
 // `?flush=timeout` (rejects with the 60-second reason at once) and
 // `?flush=slow` (resolves after 3 s). `?forget=fail` makes `forgetMemory`
 // reject "Fake forget failed" (Clear History's "Chat cleared, but couldn't
-// forget memory" path).
+// forget memory" path). `?memwrite=slow` (TASK-011) makes every Memory-tab
+// write (add, update, delete, summary, undo; `/remember` too) wait 1 s before
+// it is checked and applied, like a slow IPC call, so the "own write still in
+// flight" window can be hit by hand. `updateMemoryItem` and `deleteMemoryItem`
+// return the whole memory after the write, like `set_memory_summary`.
 // Long conversations (TASK-007): the mock keeps a per-bot session size that
 // grows by ceil(chars / 3) of each exchange; `?context=N` makes every reply
 // set it to N instead. A bot with memory on whose size is at or over Settings ›
@@ -184,6 +188,9 @@ const ANTIGRAVITY_MODELS: AntigravityModels = {
 const query = new URLSearchParams(location.search);
 const failAiSaves = query.get("saveConfig") === "fail";
 const slowAiSaves = query.get("saveConfig") === "slow";
+/** `?memwrite=slow` (TASK-011): Memory-tab writes wait 1 s, then check and apply. */
+const slowMemoryWrites = query.get("memwrite") === "slow";
+const memoryWriteDelay = () => (slowMemoryWrites ? new Promise((r) => setTimeout(r, 1000)) : Promise.resolve());
 /** `?models=fail`: model lists whose first load is still to fail. */
 const failModels = new Set(query.get("models") === "fail" ? ["codex", "antigravity"] : []);
 const failFirstModels = (provider: string) => {
@@ -1886,6 +1893,7 @@ export const mockBackend: Backend = {
   },
   botMemory: async (botId) => memoryView(botId),
   addMemoryItem: async (botId, kind, text, pinned) => {
+    await memoryWriteDelay();
     const b = bot(botId);
     checkMemoryKind(kind);
     const clean = cleanFact(text);
@@ -1910,6 +1918,7 @@ export const mockBackend: Backend = {
     return structuredClone(item);
   },
   updateMemoryItem: async (botId, itemId, patch, expectedVersion) => {
+    await memoryWriteDelay();
     const m = memoryOf(botId);
     const item = activeItem(botId, itemId);
     checkVersion(m, expectedVersion);
@@ -1917,8 +1926,7 @@ export const mockBackend: Backend = {
     const text = patch.text !== undefined ? cleanFact(patch.text) : item.text;
     const kind = patch.kind ?? item.kind;
     const pinned = patch.pinned ?? item.pinned;
-    const { archived: _, ...current } = item;
-    if (text === item.text && kind === item.kind && pinned === item.pinned) return structuredClone(current);
+    if (text === item.text && kind === item.kind && pinned === item.pinned) return memoryView(botId);
     if (pinned && !item.pinned && m.items.filter((i) => !i.archived && i.pinned).length >= MEMORY_LIMITS.pinned) {
       throw new Error(PIN_LIMIT);
     }
@@ -1926,10 +1934,10 @@ export const mockBackend: Backend = {
     if (text !== item.text) item.source = "user";
     Object.assign(item, { text, kind, pinned, updatedAt: Date.now() });
     memoryChanged(botId);
-    const { archived: __, ...updated } = item;
-    return structuredClone(updated);
+    return memoryView(botId);
   },
   deleteMemoryItem: async (botId, itemId) => {
+    await memoryWriteDelay();
     const item = activeItem(botId, itemId);
     // Archived ones move to the end, so the oldest archived are purged first.
     const m = memoryOf(botId);
@@ -1938,8 +1946,10 @@ export const mockBackend: Backend = {
     m.items.push(Object.assign(item, { archived: true, updatedAt: Date.now() }));
     purgeArchived(m);
     memoryChanged(botId);
+    return memoryView(botId);
   },
   setMemorySummary: async (botId, summary, expectedVersion) => {
+    await memoryWriteDelay();
     const m = memoryOf(botId);
     checkVersion(m, expectedVersion);
     const clean = cleanSummary(summary);
@@ -1962,6 +1972,7 @@ export const mockBackend: Backend = {
   },
   flushMemory: async (botId) => mockFlush(botId),
   undoMemory: async (botId, expectedVersion) => {
+    await memoryWriteDelay();
     const m = memoryOf(botId);
     checkVersion(m, expectedVersion);
     const target = undoTarget(m);
