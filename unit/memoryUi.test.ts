@@ -5,9 +5,12 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { formatListTime } from "../src/lib/format.ts";
 import {
+  afterOwnWrite,
   FINISH_SETUP,
   forgetFailed,
   groupByKind,
+  isFresher,
+  isSavingEdit,
   keepEdited,
   KIND_LABELS,
   lastUpdatedText,
@@ -159,4 +162,68 @@ test("texts match memory.rs", () => {
   assert.equal(remembered("a b"), "Remembered: a b");
   assert.equal(REMEMBER_HINT, "Type what to remember after /remember");
   assert.equal(FINISH_SETUP, "Finish or skip setup first.");
+});
+
+// TASK-011: no false "Memory changed" after the tab's own write.
+describe("afterOwnWrite", () => {
+  test("started at the write's base and nothing else changed: moves to the saved version", () => {
+    assert.equal(afterOwnWrite(5, 5, 6), 6);
+  });
+  test("a background change landed too (+2): stays, so the save is refused", () => {
+    assert.equal(afterOwnWrite(5, 5, 7), 5);
+  });
+  test("the edit started before an earlier change: stays", () => {
+    assert.equal(afterOwnWrite(4, 5, 6), 4);
+  });
+  test("a no-op write (same version): stays", () => {
+    assert.equal(afterOwnWrite(5, 5, 5), 5);
+  });
+  test("chained own writes move it each time", () => {
+    let start = 5;
+    start = afterOwnWrite(start, 5, 6);
+    assert.equal(start, 6);
+    start = afterOwnWrite(start, 6, 7);
+    assert.equal(start, 7);
+  });
+});
+
+// Review r1 Major: a queued edit rebased by `adopt` is still the edit being saved.
+describe("isSavingEdit", () => {
+  const b = { id: "b", text: "new text", kind: "fact", start: 5 };
+  test("nothing is saving, or no edit is open: not saving", () => {
+    assert.equal(isSavingEdit(undefined, b), false);
+    assert.equal(isSavingEdit(b, undefined), false);
+  });
+  test("the same edit object: saving", () => {
+    assert.equal(isSavingEdit(b, b), true);
+  });
+  test("the open edit was rebased by an own write (new object, new start): still saving, so a blur doesn't save it twice", () => {
+    // What `adopt` does when another of the tab's writes lands while B's save is queued.
+    const rebased = { ...b, start: afterOwnWrite(b.start, 5, 6) };
+    assert.notEqual(rebased, b);
+    assert.equal(rebased.start, 6);
+    assert.equal(isSavingEdit(b, rebased), true);
+  });
+  test("the text or kind changed since the save started: a new save", () => {
+    assert.equal(isSavingEdit(b, { ...b, text: "newer text" }), false);
+    assert.equal(isSavingEdit(b, { ...b, kind: "preference" }), false);
+  });
+  test("another fact: not saving", () => {
+    assert.equal(isSavingEdit(b, { ...b, id: "c" }), false);
+  });
+});
+
+describe("isFresher", () => {
+  test("nothing shown yet: take it", () => {
+    assert.equal(isFresher(undefined, { version: 3 }), true);
+  });
+  test("an older reload is dropped", () => {
+    assert.equal(isFresher({ version: 6 }, { version: 5 }), false);
+  });
+  test("the same version is taken", () => {
+    assert.equal(isFresher({ version: 6 }, { version: 6 }), true);
+  });
+  test("a newer one is taken", () => {
+    assert.equal(isFresher({ version: 6 }, { version: 7 }), true);
+  });
 });

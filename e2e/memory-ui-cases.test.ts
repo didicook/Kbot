@@ -309,6 +309,7 @@ async function open(env: Record<string, string>) {
 
   const c = {
     browser,
+    dataDir,
     query,
     get botId() {
       return botId;
@@ -1024,8 +1025,14 @@ for (const [n, edit] of [
         await c.fill(editInput, "Team lead is Binh.");
         await c.addItem("fact", "Bg fact");
         await browser.$(row("Bg fact")).waitForDisplayed();
+        const vBg = (await c.memory()).version;
         await browser.keys("Enter");
         await browser.$(conflict).waitForDisplayed();
+        // Checks moved here from TC-011-07 (TASK-011 AC-2, review r1).
+        assert.equal((await c.snap()).editing?.value, "Team lead is Binh.", "the input keeps the typed text");
+        const mRefused = await c.memory();
+        assert.equal(mRefused.version, vBg, "the refused save writes nothing: version unchanged");
+        assert.ok(!mRefused.items.some((i) => i.text === "Team lead is Binh."), "the typed text is not stored");
         await browser.$(panelButton("Reload")).click();
         await browser.$(conflict).waitForExist({ reverse: true });
         const s = await c.snap();
@@ -1315,5 +1322,390 @@ for (const [n, expect] of [
       assert.ok(ok, `the block ${expect}: ${JSON.stringify(blk || short(next.prompt))}`);
       await c.SEND("after");
       assert.ok(!c.chatRuns().at(-1)!.prompt.includes("<memory_update>"), "no <memory_update> on the next turn");
+    }));
+}
+
+// =====================================================================
+// TASK-011: no false CHANGED after the user's own edit (AC-1, AC-3, AC-4).
+// AC-2 (a real background change still conflicts) is TC-006-34 row 2 and
+// TC-006-44. Desktop writes take ms, so the in-flight window is made real by
+// holding SQLite's write lock (`heldBurst`) or by delaying the tab's memory
+// IPC (`slowMemoryWrites`, the desktop form of the mock's ?memwrite=slow).
+// A MutationObserver in the page records every CHANGED banner and red error
+// line for the whole case, so a banner that shows and goes again still fails.
+// =====================================================================
+
+const A11 = "Team lead is An.";
+const B11 = "Use Postgres for the reporting DB.";
+const A11_NEW = "Team lead is Binh.";
+const B11_NEW = "Use MySQL for the reporting DB.";
+/** The open edit input of the row that was showing `text`. */
+const editingInput = (text: string) => `${panel}//li[@aria-label=${JSON.stringify(`Editing ${text}`)}]//input[@aria-label="Memory text"]`;
+
+/** Starts watching the Memory tab; the returned function stops and returns what was seen. */
+async function watchConflicts(c: Case) {
+  await c.browser.execute((changed: string) => {
+    const seen = { banner: 0, danger: [] as string[] };
+    const check = () => {
+      const p = document.querySelector('[role="dialog"] [role="tabpanel"][aria-label="Memory"]');
+      if (!p) return;
+      if ([...p.querySelectorAll("[role=alert]")].some((a) => (a.textContent ?? "").includes(changed))) seen.banner++;
+      for (const d of p.querySelectorAll("p.text-danger, :scope > p[role=alert]")) {
+        const t = (d.textContent ?? "").trim();
+        if (t && !seen.danger.includes(t)) seen.danger.push(t);
+      }
+    };
+    const mo = new MutationObserver(check);
+    mo.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    const iv = setInterval(check, 20);
+    check();
+    (window as unknown as { __kbotStopWatch: () => typeof seen }).__kbotStopWatch = () => {
+      mo.disconnect();
+      clearInterval(iv);
+      check();
+      return seen;
+    };
+  }, CHANGED);
+  return async () =>
+    (await c.browser.execute(() => (window as unknown as { __kbotStopWatch: () => unknown }).__kbotStopWatch())) as { banner: number; danger: string[] };
+}
+
+/** Clicks a fact's pencil and types `value` into that row's input (focus stays there). */
+async function editFact(c: Case, text: string, value: string) {
+  await c.browser.$(rowButton("Edit", text)).click();
+  await c.fill(editingInput(text), value);
+}
+
+/** The tag ("you" / "auto") of the listed row with `text`, if any. */
+const tagOf = (s: Snap, text: string) => s.rows.find((r) => r.split("|")[1] === text)?.split("|")[2];
+
+/** Waits until both rows show their new texts with tag `you` and no row is in edit mode. */
+async function waitSavedAsYou(c: Case, texts: string[]) {
+  await c.poll(async () => {
+    const s = await c.snap();
+    return s.editing === null && texts.every((t) => tagOf(s, t) === "you");
+  }, `${JSON.stringify(texts)} saved with tag you`, 5_000, 50).catch(async (err) => {
+    throw new Error(`${err.message}: ${JSON.stringify((await c.snap()).rows)}`);
+  });
+}
+
+test("TC-011-02 (TC-2): fact A saves on blur when B's pencil is clicked, then B + Enter: both save, no CHANGED", () =>
+  withApp(async (c) => {
+    const { browser } = c;
+    await c.seedD();
+    await c.openMem();
+    const v = (await c.memory()).version;
+    const stop = await watchConflicts(c);
+    await editFact(c, A11, A11_NEW); // no Enter
+    // A mouse click on B's pencil: mousedown moves focus off A's input (A saves on blur), then click.
+    await browser.execute((el: HTMLElement) => {
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      (document.activeElement as HTMLElement | null)?.blur();
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      el.click();
+    }, await browser.$(rowButton("Edit", B11)));
+    await c.fill(editingInput(B11), B11_NEW);
+    await browser.keys("Enter");
+    await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
+    await sleep(500);
+    const seen = await stop();
+    assert.deepEqual(seen, { banner: 0, danger: [] }, "no CHANGED banner and no error line at any point");
+    const m = await c.memory();
+    assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+    assert.ok(m.items.some((i) => i.text === A11_NEW) && m.items.some((i) => i.text === B11_NEW), JSON.stringify(items(m)));
+    await c.cancelDialog();
+  }));
+
+/**
+ * Holds SQLite's write lock so the tab's fact edit waits (busy_timeout is 5 s).
+ * The app's command then blocks its main thread, but the page keeps running, so
+ * the second action happens while the first write is still in flight, as with
+ * the mock's `?memwrite=slow`. `release` commits, which lets the held write run.
+ */
+function holdWrites(dataDir: string) {
+  const db = new DatabaseSync(join(dataDir, "kbot.db"));
+  db.exec("BEGIN IMMEDIATE");
+  return {
+    release: () => db.exec("COMMIT"),
+    close: () => db.close(),
+  };
+}
+
+type Then = "edit" | "undo";
+
+/**
+ * With the database held: edits fact A + Enter, then at once `then` (edit fact
+ * B + Enter, or click Undo), all in one page script with real clicks, input and
+ * keydown events. Releases the lock after 1 s and returns when (in the page's
+ * clock) each step ran, and when the lock went.
+ */
+async function heldBurst(c: Case, then: Then) {
+  const hold = holdWrites(c.dataDir);
+  try {
+    const burst = c.browser.execute(
+      async (then: Then, a: string, a2: string, b: string, b2: string) => {
+        const panel = () => document.querySelector('[role="dialog"] [role="tabpanel"][aria-label="Memory"]') as HTMLElement;
+        const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const byLabel = (label: string) => panel().querySelector(`button[aria-label="${CSS.escape(label)}"]`) as HTMLButtonElement;
+        const byText = (text: string) => [...panel().querySelectorAll("button")].find((x) => (x.textContent ?? "").trim() === text) as HTMLButtonElement;
+        // A mouse click: mousedown moves focus (an open input blurs), then click.
+        const click = (el: HTMLElement) => {
+          el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+          el.focus();
+          el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+          el.click();
+        };
+        const type = async (el: HTMLInputElement, value: string) => {
+          el.focus();
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, value);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          await sleep(30); // let React render the typed value before the key
+        };
+        const enter = (el: HTMLElement) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
+        const editRow = async (text: string, value: string) => {
+          click(byLabel(`Edit ${text}`));
+          const sel = `li[aria-label="${CSS.escape(`Editing ${text}`)}"] input[aria-label="Memory text"]`;
+          const end = performance.now() + 3_000;
+          let input: HTMLInputElement | null = null;
+          while (!(input = panel().querySelector(sel)) && performance.now() < end) await sleep(10);
+          if (!input) throw new Error(`no edit input for ${text}`);
+          await type(input, value);
+          enter(input);
+        };
+        await editRow(a, a2);
+        const firstAt = Date.now();
+        let undoDisabled: boolean | null = null;
+        if (then === "edit") await editRow(b, b2);
+        else {
+          const undo = byText("Undo last update");
+          undoDisabled = undo.disabled;
+          click(undo);
+        }
+        return { firstAt, thenAt: Date.now(), undoDisabled };
+      },
+      then,
+      A11,
+      A11_NEW,
+      B11,
+      B11_NEW,
+    );
+    // The page's answer only comes back once the app's main thread is free.
+    await sleep(1_000);
+    const releasedAt = Date.now();
+    hold.release();
+    const r = { ...(await burst), releasedAt };
+    assert.ok(r.thenAt < releasedAt, `the second action ran while the first write was held: ${JSON.stringify(r)}`);
+    return r;
+  } finally {
+    hold.close();
+  }
+}
+
+for (const [id, tc, then, step] of [
+  ["TC-011-01", "TC-1", "edit", "edit fact B + Enter"],
+  ["TC-011-03", "TC-3", "undo", "click Undo"],
+] as const) {
+  test(`${id} held (${tc}): Enter on fact A, then while A's write is in flight ${step}: no CHANGED`, () =>
+    withApp(async (c) => {
+      await c.seedD();
+      await c.openMem();
+      const v = (await c.memory()).version;
+      assert.equal((await c.snap()).ctl.undo?.disabled, false, "Undo enabled (SEED-D steps)");
+      const stop = await watchConflicts(c);
+      const r = await heldBurst(c, then);
+      if (then === "edit") await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
+      else {
+        assert.equal(r.undoDisabled, false, "Undo was enabled when clicked");
+        await c.status(UNDID);
+        await c.poll(async () => tagOf(await c.snap(), A11) !== undefined, `"${A11}" listed again`, 5_000, 50);
+      }
+      await sleep(500);
+      const seen = await stop();
+      assert.deepEqual(seen, { banner: 0, danger: [] }, `no CHANGED banner and no error line at any point: ${JSON.stringify(r)}`);
+      const m = await c.memory();
+      assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+      if (then === "edit") {
+        assert.deepEqual(
+          m.items.filter((i) => [A11_NEW, B11_NEW].includes(i.text)).map((i) => `${i.text}|${i.source}`).sort(),
+          [`${B11_NEW}|user`, `${A11_NEW}|user`].sort(),
+        );
+      } else {
+        const s = await c.snap();
+        assert.equal(s.status, UNDID);
+        assert.ok(!s.rows.some((x) => x.includes(A11_NEW)), JSON.stringify(s.rows));
+        assert.ok(m.items.some((i) => i.text === A11) && !m.items.some((i) => i.text === A11_NEW), JSON.stringify(items(m)));
+      }
+      await c.cancelDialog();
+    }));
+}
+
+// TC-4 on desktop uses plain WebDriver steps: the held lock above can't hold
+// a pin or an add (their transaction reads before it writes, so a lock taken
+// from outside fails them at once with "database is locked"; the app itself
+// has one connection). So these rows are a UI smoke test of the new return
+// path, not the AC-4 guard: the in-flight race is proven on Mock-slow.
+for (const [n, action] of [
+  [1, "pin fact A"],
+  [2, "delete fact A"],
+  [3, 'add "Deploy Friday"'],
+] as const) {
+  test(`TC-011-04 row ${n} (TC-4, desktop smoke; race proven on Mock-slow): ${action}, then at once edit fact B: both save, no CHANGED`, () =>
+    withApp(async (c) => {
+      const { browser } = c;
+      await c.seedD();
+      await c.openMem();
+      const v = (await c.memory()).version;
+      const stop = await watchConflicts(c);
+      if (n === 1) await browser.$(rowButton("Pin", A11)).click();
+      else if (n === 2) await browser.$(rowButton("Delete", A11)).click();
+      else {
+        await c.fill("#memory-add", "Deploy Friday");
+        await browser.$(panelButton("Add")).click();
+      }
+      await editFact(c, B11, B11_NEW); // no wait for the first write
+      await browser.keys("Enter");
+      await waitSavedAsYou(c, [B11_NEW]);
+      if (n === 1) await browser.$(`${rowButton("Unpin", A11)}[@aria-pressed="true"]`).waitForDisplayed();
+      else if (n === 2) await browser.$(row(A11)).waitForExist({ reverse: true });
+      else await browser.$(row("Deploy Friday")).waitForDisplayed();
+      await sleep(500);
+      const seen = await stop();
+      assert.deepEqual(seen, { banner: 0, danger: [] }, "no CHANGED banner and no error line at any point");
+      const m = await c.memory();
+      assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+      assert.equal(m.items.find((i) => i.text === B11_NEW)?.source, "user");
+      if (n === 1) assert.equal(m.items.find((i) => i.text === A11)?.pinned, true);
+      if (n === 2) assert.ok(!m.items.some((i) => i.text === A11));
+      if (n === 3) assert.ok(m.items.some((i) => i.text === "Deploy Friday"));
+      await c.cancelDialog();
+    }));
+}
+
+/**
+ * Delays every memory write the tab sends by `ms` before it reaches the app,
+ * the desktop form of the mock's `?memwrite=slow`. invoke() is read-only on
+ * __TAURI_INTERNALS__, but its IPC goes through fetch, so fetch is wrapped.
+ * Each call is logged in `window.__memCalls` (command, start, end, error).
+ */
+async function slowMemoryWrites(c: Case, ms: number) {
+  await c.browser.execute((ms: number) => {
+    const w = window as unknown as { __memCalls: { cmd: string; start: number; end: number; error: boolean }[] };
+    w.__memCalls = [];
+    const fetch0 = window.fetch.bind(window);
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const cmd = /(add_memory_item|update_memory_item|delete_memory_item|set_memory_summary|undo_memory)/.exec(url)?.[1];
+      if (!cmd) return fetch0(input, init);
+      const call = { cmd, start: Date.now(), end: 0, error: false };
+      w.__memCalls.push(call);
+      return new Promise((r) => setTimeout(r, ms))
+        .then(() => fetch0(input, init))
+        .then((r) => {
+          call.end = Date.now();
+          // A command error comes back as a response marked "Tauri-Response: error".
+          call.error = !r.ok || r.headers.get("Tauri-Response") === "error";
+          return r;
+        });
+    };
+  }, ms);
+}
+
+// Review r1 Major: B's save is queued behind A's; when A lands, `adopt` rebases
+// the open edit B. A blur or a second Enter on B while B's own save is still in
+// flight must not send a second save (it would carry the old start and be
+// refused with a false CHANGED).
+for (const [n, how] of [
+  [1, "click outside B"],
+  [2, "press Enter in B again"],
+] as const) {
+  test(`TC-011-01 slow IPC row ${n} (TC-1, review r1 Major): A + Enter, B + Enter (queued), then ${how} after A is saved and before B is: B saved, no CHANGED`, () =>
+    withApp(async (c) => {
+      const { browser } = c;
+      await c.seedD();
+      await c.openMem();
+      const v = (await c.memory()).version;
+      await slowMemoryWrites(c, 1_000);
+      const stop = await watchConflicts(c);
+      const r = (await browser.execute(
+        async (how: number, a: string, a2: string, b: string, b2: string) => {
+          const panel = () => document.querySelector('[role="dialog"] [role="tabpanel"][aria-label="Memory"]') as HTMLElement;
+          const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+          const calls = () => (window as unknown as { __memCalls: { cmd: string; end: number }[] }).__memCalls;
+          const click = (el: HTMLElement) => {
+            el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+            el.focus();
+            el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+            el.click();
+          };
+          const enter = (el: HTMLElement) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
+          const until = async (ok: () => unknown, what: string, ms = 4_000) => {
+            const end = performance.now() + ms;
+            let v: unknown;
+            while (!(v = ok()) && performance.now() < end) await sleep(5);
+            if (!v) throw new Error(`timed out waiting for ${what}`);
+            return v;
+          };
+          const inputOf = (text: string) =>
+            panel().querySelector(`li[aria-label="${CSS.escape(`Editing ${text}`)}"] input[aria-label="Memory text"]`) as HTMLInputElement | null;
+          const editRow = async (text: string, value: string) => {
+            click(panel().querySelector(`button[aria-label="${CSS.escape(`Edit ${text}`)}"]`) as HTMLElement);
+            const input = (await until(() => inputOf(text), `the edit input of ${text}`)) as HTMLInputElement;
+            input.focus();
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            await sleep(30); // let React render the typed value before the key
+            enter(input);
+            return input;
+          };
+          /** A listed (not editing) row showing `text` with tag `tag`. */
+          const listed = (text: string, tag: string) =>
+            [...panel().querySelectorAll("ul[aria-label] > li")].some(
+              (li) =>
+                !(li.getAttribute("aria-label") ?? "").startsWith("Editing ") &&
+                ((li.querySelector("p") as HTMLElement | null)?.innerText ?? "").trim() === text &&
+                ((li.querySelector("span[title]") as HTMLElement | null)?.innerText ?? "").trim() === tag,
+            );
+          const t0 = Date.now();
+          await editRow(a, a2);
+          const inputB = await editRow(b, b2); // queued behind A's write
+          await until(() => listed(a2, "you"), "A saved with tag you");
+          const aSavedAt = Date.now() - t0;
+          await sleep(100);
+          const bOpen = inputB.isConnected && inputB.value === b2;
+          const bPending = calls().filter((x) => x.cmd === "update_memory_item").length === 2 && calls()[1].end === 0;
+          if (how === 1) {
+            const title = panel().querySelector("p") as HTMLElement;
+            title.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+            (document.activeElement as HTMLElement | null)?.blur();
+            title.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+            title.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          } else enter(inputB);
+          const actedAt = Date.now() - t0;
+          return { aSavedAt, actedAt, bOpen, bPending };
+        },
+        n,
+        A11,
+        A11_NEW,
+        B11,
+        B11_NEW,
+      )) as { aSavedAt: number; actedAt: number; bOpen: boolean; bPending: boolean };
+      assert.ok(r.bOpen && r.bPending, `acted on B after A was saved and while B's own save was in flight: ${JSON.stringify(r)}`);
+      await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
+      await sleep(1_500); // a second save of B would come back within its 1 s delay
+      const seen = await stop();
+      const calls = (await browser.execute(() => (window as unknown as { __memCalls: unknown }).__memCalls)) as { cmd: string; error: boolean }[];
+      assert.deepEqual(seen, { banner: 0, danger: [] }, `no CHANGED banner and no error line at any point: ${JSON.stringify({ r, calls })}`);
+      assert.deepEqual(
+        calls.map((x) => `${x.cmd}${x.error ? " (error)" : ""}`),
+        ["update_memory_item", "update_memory_item"],
+        "one save for A and one for B, no second (stale) save of B",
+      );
+      const m = await c.memory();
+      assert.equal(m.version, v + 2, "both writes stored: version V + 2");
+      assert.deepEqual(
+        m.items.filter((i) => [A11_NEW, B11_NEW].includes(i.text)).map((i) => `${i.text}|${i.source}`).sort(),
+        [`${B11_NEW}|user`, `${A11_NEW}|user`].sort(),
+      );
+      await c.cancelDialog();
     }));
 }

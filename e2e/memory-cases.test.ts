@@ -133,9 +133,11 @@ const memory = (botId: string) => invoke<Memory>("bot_memory", { botId });
 const ids = (m: Memory) => m.items.map((i) => i.id);
 const add = (botId: string, kind: string, text: string, pinned = false) =>
   invoke<Item>("add_memory_item", { botId, kind, text, pinned });
+/** Returns the whole memory after the change (TASK-011). */
 const update = (botId: string, itemId: string, patch: object, expectedVersion: number | null = null) =>
-  invoke<Item>("update_memory_item", { botId, itemId, patch, expectedVersion });
-const remove = (botId: string, itemId: string) => invoke<null>("delete_memory_item", { botId, itemId });
+  invoke<Memory>("update_memory_item", { botId, itemId, patch, expectedVersion });
+/** Returns the whole memory after the delete (TASK-011). */
+const remove = (botId: string, itemId: string) => invoke<Memory>("delete_memory_item", { botId, itemId });
 const setSummary = (botId: string, summary: string, expectedVersion: number | null = null) =>
   invoke<Memory>("set_memory_summary", { botId, summary, expectedVersion });
 const forget = (botId: string) => invoke<null>("forget_memory", { botId });
@@ -248,7 +250,9 @@ describe("memory cases (TASK-003 P1, desktop)", () => {
         const start = await setupEnd(bot.id);
         assert.deepEqual([start.version, ids(start)], [2, [b.id, a.id]]);
 
-        const e = await update(bot.id, a.id, patch);
+        const r = await update(bot.id, a.id, patch);
+        assert.equal(r.version, 3);
+        const e = r.items.find((i) => i.id === a.id)!;
         assert.deepEqual({ text: e.text, kind: e.kind, pinned: e.pinned, source: e.source }, expected);
         assert.equal(e.id, a.id);
         assert.equal(e.importance, 2);
@@ -257,6 +261,7 @@ describe("memory cases (TASK-003 P1, desktop)", () => {
         assert.deepEqual(ids(m), [a.id, b.id]);
         assert.deepEqual(m.items[0], e);
         assert.equal(m.version, 3);
+        assert.deepEqual(r, m, "update_memory_item returns the same memory bot_memory reads");
         assert.deepEqual(await takeEvents(), one(bot.id));
 
         if (pinnedRow) {
@@ -278,10 +283,14 @@ describe("memory cases (TASK-003 P1, desktop)", () => {
     const b = await add(bot.id, "fact", "Fact B");
     assert.equal((await setupEnd(bot.id)).version, 2);
 
-    assert.equal(await remove(bot.id, a.id), null); // `undefined` in the JS API
+    const r = await remove(bot.id, a.id); // the whole memory after the delete (TASK-011)
+    assert.notEqual(r, null);
+    assert.equal(r.version, 3);
+    assert.deepEqual(r.items, [b]);
     let m = await memory(bot.id);
     assert.deepEqual(m.items, [b]);
     assert.equal(m.version, 3);
+    assert.deepEqual(r, m, "delete_memory_item returns the same memory bot_memory reads");
     assert.deepEqual(await takeEvents(), one(bot.id));
 
     const mid = await memory(bot.id);

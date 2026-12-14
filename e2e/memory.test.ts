@@ -106,8 +106,10 @@ test("a new bot has memory on and empty; facts and the summary round-trip within
 
     const key = await invoke<Item>(browser, "add_memory_item", { botId: bot.id, kind: "fact", text: "Key is sk-abcdefghijklmnopqrstuvwx" });
     assert.equal(key.text, "Key is [redacted]");
-    const pinned = await invoke<Item>(browser, "update_memory_item", { botId: bot.id, itemId: key.id, patch: { pinned: true } });
-    assert.equal(pinned.pinned, true);
+    // update_memory_item returns the whole memory after the change (TASK-011).
+    const afterPin = await invoke<Memory>(browser, "update_memory_item", { botId: bot.id, itemId: key.id, patch: { pinned: true } });
+    assert.equal(afterPin.version, 4);
+    assert.equal(afterPin.items.find((i) => i.id === key.id)?.pinned, true);
     let memory = await invoke<Memory>(browser, "bot_memory", { botId: bot.id });
     assert.deepEqual(memory.items.map((i) => i.id), [key.id, fact.id]);
     assert.equal(memory.version, 4);
