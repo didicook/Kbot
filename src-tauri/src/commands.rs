@@ -324,6 +324,11 @@ pub fn clear_chat(app: AppHandle, state: State<AppState>, bot_id: String) -> Cmd
 /// Saves the Settings panel.
 #[tauri::command]
 pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String, config: AgentConfig) -> CmdResult<Bot> {
+    // e2e builds only: a test can make this save fail (TASK-015). First, so a
+    // failed call writes nothing and emits no `kbot://bots`.
+    if let Some(e) = crate::e2e_faults::config_save_failure() {
+        return Err(e);
+    }
     let mut config = config;
     config.workspace_folders = setup::dedupe(config.workspace_folders);
     let clean = |model: Option<String>| model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());

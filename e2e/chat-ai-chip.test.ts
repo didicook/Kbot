@@ -5,7 +5,7 @@
 // Run with `npm run test:e2e`.
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -249,6 +249,38 @@ function assertFits(l: Layout, where: string) {
   assert.ok(l.chip.left >= l.form.left && l.chip.right <= l.form.right, `chip outside the chat box, ${at}`);
 }
 
+/** Whether `assertFits` passes for `l`. */
+function fits(l: Layout) {
+  try {
+    assertFits(l, "");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The toolbar's layout once the chat box has reflowed after the settings panel
+ * opened or closed: two reads in a row agree, it fits, and a long label is
+ * clipped. Gives up after 5 s and returns the last layout, so `assertFits`
+ * reports what was wrong.
+ */
+async function settledLayout(browser: Browser, long: boolean) {
+  let last = await toolbarLayout(browser);
+  await browser
+    .waitUntil(
+      async () => {
+        const now = await toolbarLayout(browser);
+        const same = JSON.stringify(now) === JSON.stringify(last);
+        last = now;
+        return same && fits(now) && (!long || now.textClipped);
+      },
+      { timeout: 5_000, interval: 50 },
+    )
+    .catch(() => {});
+  return last;
+}
+
 test("the chip shrinks to fit the chat box at narrow widths, with and without the settings panel", async () => {
   const name = "Narrow Bot";
   const longModel = "claude-custom-model-with-a-very-long-identifier-for-truncation";
@@ -287,8 +319,7 @@ test("the chip shrinks to fit the chat box at narrow widths, with and without th
         await chipReads(browser, label);
         for (const open of [true, false]) {
           await togglePanel(open);
-          await browser.pause(100);
-          const layout = await toolbarLayout(browser);
+          const layout = await settledLayout(browser, label.includes(longModel));
           assertFits(layout, `${label}, panel ${open ? "open" : "closed"}`);
           // The tooltip keeps the whole label; a long one is cut with an ellipsis.
           assert.equal(await browser.$(chip).getAttribute("title"), label);
@@ -345,6 +376,408 @@ test("a chip pick made while the settings panel has unsaved edits survives the p
     });
     assert.equal(await field("Claude model", "input").getValue(), "claude-opus-5-5");
     assert.equal(await field("Description", "textarea").getValue(), "Triage bug tickets");
+  } finally {
+    await session.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Error paths (TASK-015): a failed model list, picks that change nothing, and
+// a failed save. Two one-shot switches make the failures:
+// - FAKE_AGY_MODELS_FAIL_FILE (fake-agy.ts): the next `agy models` fails while
+//   the file exists.
+// - KBOT_E2E_FAIL_CONFIG_SAVE (e2e feature only): the next update_bot_config
+//   fails with the file's text while the file exists.
+// Both are set at launch; each test writes the file only at its arming step,
+// so nothing earlier (create, Skip, a seed) uses the failure up.
+// ---------------------------------------------------------------------------
+
+const ERR_BOT = "QA Bot";
+const errPopover = `[role="dialog"][aria-label="AI for ${ERR_BOT}"]`;
+const errAlert = `${errPopover} [role="alert"]`;
+const modelsFailed = `${errPopover} [data-testid="models-failed"]`;
+const radioGroup = (group: string) => `//*[@role="radiogroup"][@aria-label="${group}"]`;
+const OWN_MODEL = "gemini-4-neon-high";
+
+/** The bot's `config` exactly as stored, for byte-for-byte comparisons. */
+const rawConfig = () => {
+  const db = new DatabaseSync(join(dataDir, "kbot.db"), { readOnly: true });
+  try {
+    return (db.prepare("SELECT config FROM bots").get() as { config: string }).config;
+  } finally {
+    db.close();
+  }
+};
+
+/** How many `agy models` calls fake-agy logged in `log`. */
+const agyModelsCalls = (log: string) =>
+  existsSync(log)
+    ? readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .filter((l) => (JSON.parse(l) as { args: string[] }).args[0] === "models").length
+    : 0;
+
+type Row = { name: string; desc: string; badge: string | null; checked: string | null };
+
+/** The rows of a popover radiogroup, top to bottom. */
+const rowsOf = (browser: Browser, group: string) =>
+  browser.execute((xp: string) => {
+    const found = document.evaluate(`${xp}/*[@role="radio"]`, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const rows = [];
+    for (let i = 0; i < found.snapshotLength; i++) {
+      const el = found.snapshotItem(i) as HTMLElement;
+      const texts = el.querySelectorAll("span.truncate");
+      rows.push({
+        name: texts[0]?.textContent ?? "",
+        desc: texts[1]?.textContent ?? "",
+        badge: el.querySelector("span.shrink-0.rounded-md")?.textContent ?? null,
+        checked: el.getAttribute("aria-checked"),
+      });
+    }
+    return rows;
+  }, radioGroup(group)) as Promise<Row[]>;
+
+const isOwnModel = (r: Row) => r.name.includes(OWN_MODEL) || r.desc.includes(OWN_MODEL);
+
+type ErrHooks = {
+  __TAURI_INTERNALS__: {
+    invoke: (cmd: string, args: object) => Promise<unknown>;
+    transformCallback: (cb: (e: { payload: unknown }) => void) => number;
+  };
+  __e2eChip: { saves: Save[]; events: number; barrier: number; seq: number };
+};
+type Save = { body: string; status: number; tauriResponse: string | null; text: string | null };
+
+async function invoke<T>(browser: Browser, cmd: string, args: object = {}): Promise<T> {
+  const out = (await browser.execute(
+    (cmd: string, args: object) =>
+      (window as unknown as ErrHooks).__TAURI_INTERNALS__.invoke(cmd, args).then(
+        (value) => ({ value }),
+        (e: unknown) => ({ error: String(e) }),
+      ),
+    cmd,
+    args,
+  )) as { value?: T; error?: string };
+  if (out.error !== undefined) throw new Error(out.error);
+  return out.value as T;
+}
+
+/**
+ * Starts recording `update_bot_config` requests (IPC goes through
+ * window.fetch; a failed one answers `Tauri-Response: error`) and
+ * `kbot://bots` events. Installed after any seeding, so only the picks count.
+ */
+async function recordSaves(browser: Browser) {
+  await browser.execute(async () => {
+    const w = window as unknown as ErrHooks & Window;
+    const tauri = w.__TAURI_INTERNALS__;
+    w.__e2eChip = { saves: [], events: 0, barrier: 0, seq: 0 };
+    const fetch0 = window.fetch.bind(window);
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.includes("update_bot_config")) return fetch0(input, init);
+      const save: Save = { body: String(init?.body ?? ""), status: 0, tauriResponse: null, text: null };
+      w.__e2eChip.saves.push(save);
+      return fetch0(input, init).then(async (r) => {
+        save.status = r.status;
+        save.tauriResponse = r.headers.get("Tauri-Response");
+        save.text = (await r.clone().text()).slice(0, 300);
+        return r;
+      });
+    };
+    await tauri.invoke("plugin:event|listen", {
+      event: "kbot://bots",
+      target: { kind: "Any" },
+      handler: tauri.transformCallback(() => {
+        w.__e2eChip.events++;
+      }),
+    });
+    await tauri.invoke("plugin:event|listen", {
+      event: "e2e://barrier",
+      target: { kind: "Any" },
+      handler: tauri.transformCallback((e) => {
+        w.__e2eChip.barrier = e.payload as number;
+      }),
+    });
+  });
+}
+
+/**
+ * The recorded saves and `kbot://bots` count, read after an `e2e://barrier`
+ * round trip so every event the app emitted before it has arrived.
+ */
+async function savesAfterBarrier(browser: Browser) {
+  return (await browser.execute(async () => {
+    const w = window as unknown as ErrHooks;
+    const seq = ++w.__e2eChip.seq;
+    await w.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event: "e2e://barrier", payload: seq });
+    const deadline = Date.now() + 5_000;
+    while (w.__e2eChip.barrier !== seq) {
+      if (Date.now() > deadline) throw new Error("e2e barrier event never arrived");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return { saves: w.__e2eChip.saves, events: w.__e2eChip.events };
+  })) as { saves: Save[]; events: number };
+}
+
+/** Creates the bot and skips setup: it follows Kbot Settings (Claude · Sonnet 5.5 Medium). */
+async function startBot(env: Record<string, string> = {}) {
+  const session = await launch(dataDir, env);
+  const { browser } = session;
+  await createBot(browser, ERR_BOT);
+  await waitForText(browser, `Hi, I'm ${ERR_BOT}!`);
+  await browser.$(button("Skip setup")).click();
+  await chipReads(browser, "Claude · Sonnet 5.5 Medium");
+  return session;
+}
+
+async function openErrPopover(browser: Browser) {
+  await browser.$(chip).click();
+  await browser.$(errPopover).waitForDisplayed({ timeout: 5_000 });
+}
+
+const textInPopover = (browser: Browser, re: string) =>
+  browser.execute((sel: string, re: string) => new RegExp(re).test(document.querySelector(sel)?.textContent ?? ""), errPopover, re);
+
+/**
+ * FX-A: the bot moves to Antigravity on its own model while `agy models`
+ * fails once. The settings panel stays closed (it lists models too). Returns
+ * fake-agy's log and the fail file, which the failed load used up.
+ */
+async function modelsListFailed() {
+  const log = join(dataDir, "agy-calls.jsonl");
+  const failFile = join(dataDir, "agy-models-fail");
+  const session = await startBot({ FAKE_AGY_LOG: log, FAKE_AGY_MODELS_FAIL_FILE: failFile });
+  const { browser } = session;
+  assert.equal(agyModelsCalls(log), 0, "no model list was loaded before arming");
+  // Armed before the switch: the chip loads Antigravity's list as soon as the bot runs on it.
+  writeFileSync(failFile, "fail\n");
+  const bots = await invoke<{ id: string; name: string; config: Record<string, unknown> }[]>(browser, "list_bots");
+  const bot = bots.find((b) => b.name === ERR_BOT);
+  assert.ok(bot, "the bot is listed");
+  await invoke(browser, "update_bot_config", {
+    botId: bot.id,
+    config: { ...bot.config, provider: "antigravity", antigravityModel: OWN_MODEL },
+  });
+  await browser.waitUntil(
+    async () => (await browser.$(chip).getAttribute("aria-label"))?.startsWith("AI: Antigravity · ") && !existsSync(failFile),
+    {
+      timeout: 10_000,
+      timeoutMsg: `the failing model list load never happened (chip: ${await browser.$(chip).getAttribute("aria-label")}, fail file left: ${existsSync(failFile)})`,
+    },
+  );
+  assert.equal(await browser.$(`aside[aria-label="${ERR_BOT} settings"]`).isExisting(), false, "the settings panel stayed closed");
+  return { session, log, failFile };
+}
+
+test("when the model list fails to load, the chip shows Couldn't load models, the fallback and the bot's own model (TASK-015 TC-1)", async () => {
+  const { session, log } = await modelsListFailed();
+  try {
+    const { browser } = session;
+    await openErrPopover(browser);
+    await browser.$(modelsFailed).waitForDisplayed({ timeout: 5_000 });
+    assert.match(await browser.$(modelsFailed).getText(), /Couldn't load models/);
+    assert.equal(await browser.$(`${modelsFailed} button`).getText(), "Try again");
+    // The box comes before the model rows, on screen and in the DOM.
+    const place = await browser.execute((p: string) => {
+      const box = document.querySelector(`${p} [data-testid="models-failed"]`);
+      const rows = document.querySelector(`${p} [role="radiogroup"][aria-label="Antigravity model"]`);
+      if (!box || !rows) return null;
+      return {
+        boxBottom: box.getBoundingClientRect().bottom,
+        rowsTop: rows.getBoundingClientRect().top,
+        before: Boolean(box.compareDocumentPosition(rows) & Node.DOCUMENT_POSITION_FOLLOWING),
+      };
+    }, errPopover);
+    assert.ok(place && place.before && place.boxBottom <= place.rowsTop, `failure box not above the rows: ${JSON.stringify(place)}`);
+
+    const rows = await rowsOf(browser, "Antigravity model");
+    // The first row is the fallback. Its name comes from the machine's Antigravity settings, so only its badge is checked.
+    assert.equal(rows[0]?.badge, "Kbot default", `first row is not the fallback: ${JSON.stringify(rows)}`);
+    assert.equal(isOwnModel(rows[0]), false);
+    const own = rows.filter(isOwnModel);
+    assert.equal(own.length, 1, `the bot's own model is listed once: ${JSON.stringify(rows)}`);
+    assert.deepEqual(
+      rows.filter((r) => r.checked === "true"),
+      own,
+      "the bot's own model is the only checked row",
+    );
+    assert.equal(agyModelsCalls(log), 1);
+  } finally {
+    await session.close();
+  }
+});
+
+test("the fallback row can be picked while the model list has failed (TASK-015 TC-2)", async () => {
+  const { session } = await modelsListFailed();
+  try {
+    const { browser } = session;
+    await openErrPopover(browser);
+    await browser.$(modelsFailed).waitForDisplayed({ timeout: 5_000 });
+    const fallback = (await rowsOf(browser, "Antigravity model"))[0].name;
+    assert.ok(fallback, "the fallback row has a name");
+
+    await browser.$(`(${radioGroup("Antigravity model")}/*[@role="radio"])[1]`).click();
+    await chipReads(browser, `Antigravity · ${fallback} Medium`);
+    await browser.waitUntil(async () => (await rowsOf(browser, "Antigravity model"))[0]?.checked === "true", {
+      timeout: 5_000,
+      timeoutMsg: "the fallback row never became checked",
+    });
+    const rows = await rowsOf(browser, "Antigravity model");
+    // The own model may leave the list once the bot no longer uses it; it is never still checked.
+    assert.deepEqual(
+      rows.filter((r) => r.checked === "true").map((r) => r.name),
+      [fallback],
+      `only the fallback is checked: ${JSON.stringify(rows)}`,
+    );
+    assert.equal(rows.some((r) => r.checked === "true" && isOwnModel(r)), false);
+    assert.equal(await browser.$$(errAlert).length, 0);
+    assert.equal(await textInPopover(browser, "Couldn't save"), false);
+    assert.equal(readConfig().antigravityModel ?? null, null);
+  } finally {
+    await session.close();
+  }
+});
+
+test("Try again after a failed model list loads the real list with one more agy models call (TASK-015 TC-3)", async () => {
+  const { session, log, failFile } = await modelsListFailed();
+  try {
+    const { browser } = session;
+    await openErrPopover(browser);
+    await browser.$(modelsFailed).waitForDisplayed({ timeout: 5_000 });
+    assert.equal(existsSync(failFile), false);
+
+    await browser.$(`${modelsFailed} button`).click();
+    for (const model of ["Gemini 4 Neon", "Orchestrator (Carbon)", "Claude Opus 5.5"]) {
+      await browser.$(radio("Antigravity model", model)).waitForDisplayed({ timeout: 10_000 });
+    }
+    await browser.$(modelsFailed).waitForExist({ reverse: true, timeout: 5_000 });
+    assert.equal(agyModelsCalls(log), 2, "the failed load and the retry");
+  } finally {
+    await session.close();
+  }
+});
+
+test("picking the AI agent, model and effort already in effect saves nothing; a different pick saves once (TASK-015 TC-4, TC-5)", async () => {
+  const session = await startBot();
+  try {
+    const { browser } = session;
+    const cfg0 = rawConfig();
+    await recordSaves(browser);
+    await openErrPopover(browser);
+
+    // TC-4: the checked values, clicked again.
+    await browser.$(radio("AI agent", "Claude")).click();
+    await browser.$(radio("Claude model", "Sonnet 5.5")).click();
+    await browser.$(radio("Reasoning effort", "Medium")).click();
+    const same = await savesAfterBarrier(browser);
+    assert.equal(same.saves.length, 0, `update_bot_config calls: ${JSON.stringify(same.saves)}`);
+    assert.equal(same.events, 0, "kbot://bots events");
+    assert.equal(await browser.$(errPopover).isDisplayed(), true);
+    assert.equal(await browser.$$(errAlert).length, 0);
+    assert.equal(await browser.$(chip).getAttribute("aria-label"), "AI: Claude · Sonnet 5.5 Medium");
+    for (const [group, label] of [
+      ["AI agent", "Claude"],
+      ["Claude model", "Sonnet 5.5"],
+      ["Reasoning effort", "Medium"],
+    ]) {
+      assert.equal(await browser.$(radio(group, label)).getAttribute("aria-checked"), "true", `${label} still checked`);
+    }
+    assert.equal(rawConfig(), cfg0);
+
+    // TC-5, the control: the same recorder counts a real pick.
+    await browser.$(radio("Reasoning effort", "High")).click();
+    await chipReads(browser, "Claude · Sonnet 5.5 High");
+    const changed = await savesAfterBarrier(browser);
+    assert.equal(changed.saves.length, 1, `update_bot_config calls: ${JSON.stringify(changed.saves)}`);
+    assert.notEqual(changed.saves[0].tauriResponse, "error");
+    assert.ok(changed.events >= 1, "at least one kbot://bots event");
+    assert.equal(await browser.$(chip).getAttribute("aria-label"), "AI: Claude · Sonnet 5.5 High");
+  } finally {
+    await session.close();
+  }
+});
+
+/**
+ * FX-S: the bot at Claude · Sonnet 5.5 Medium, the recorder on, the popover
+ * open, then the save hook armed with "e2e: disk is full" (last, so create,
+ * Skip and the popover use nothing up). Returns the stored config and the hook file.
+ */
+async function saveWillFail() {
+  const failFile = join(dataDir, "config-save-fail");
+  const session = await startBot({ KBOT_E2E_FAIL_CONFIG_SAVE: failFile });
+  const { browser } = session;
+  assert.equal(existsSync(failFile), false);
+  const cfg0 = rawConfig();
+  await recordSaves(browser);
+  await openErrPopover(browser);
+  writeFileSync(failFile, "e2e: disk is full");
+  return { session, cfg0, failFile };
+}
+
+/** Picks Opus 5.5, whose save fails, and returns the alert's text. */
+async function failedOpusPick(browser: Browser) {
+  await browser.$(radio("Claude model", "Opus 5.5")).click();
+  await browser.$(errAlert).waitForDisplayed({ timeout: 5_000 });
+  return browser.$(errAlert).getText();
+}
+
+test("a failed save shows Couldn't save, reverts the pick and keeps the popover open (TASK-015 TC-6)", async () => {
+  const { session, cfg0, failFile } = await saveWillFail();
+  try {
+    const { browser } = session;
+    assert.equal(await failedOpusPick(browser), "Couldn't save: e2e: disk is full");
+    await chipReads(browser, "Claude · Sonnet 5.5 Medium");
+    await browser.waitUntil(async () => (await browser.$(radio("Claude model", "Sonnet 5.5")).getAttribute("aria-checked")) === "true", {
+      timeout: 5_000,
+      timeoutMsg: "the pick was never undone in the popover",
+    });
+    assert.equal(await browser.$(errPopover).isDisplayed(), true);
+    assert.equal(await browser.$(radio("Claude model", "Opus 5.5")).getAttribute("aria-checked"), "false");
+    assert.equal(rawConfig(), cfg0);
+    const after = await savesAfterBarrier(browser);
+    assert.equal(after.saves.length, 1, `update_bot_config calls: ${JSON.stringify(after.saves)}`);
+    assert.equal(after.saves[0].tauriResponse, "error");
+    assert.equal(after.events, 0, "kbot://bots events after the failed save");
+    assert.equal(existsSync(failFile), false, "the hook is used up");
+  } finally {
+    await session.close();
+  }
+});
+
+test("after a failed save the next pick saves and clears the error (TASK-015 TC-7)", async () => {
+  const { session, failFile } = await saveWillFail();
+  try {
+    const { browser } = session;
+    // The next pick clears the alert, so it is checked first.
+    assert.equal(await failedOpusPick(browser), "Couldn't save: e2e: disk is full");
+    assert.equal(existsSync(failFile), false);
+
+    await browser.$(radio("Claude model", "Opus 5.5")).click();
+    await chipReads(browser, "Claude · Opus 5.5 Medium");
+    await browser.$(errAlert).waitForExist({ reverse: true, timeout: 5_000 });
+    assert.equal(await browser.$(radio("Claude model", "Opus 5.5")).getAttribute("aria-checked"), "true");
+    assert.equal(readConfig().model, "claude-opus-5-5");
+  } finally {
+    await session.close();
+  }
+});
+
+test("closing the popover clears a save error (TASK-015 TC-8)", async () => {
+  const { session, cfg0 } = await saveWillFail();
+  try {
+    const { browser } = session;
+    assert.equal(await failedOpusPick(browser), "Couldn't save: e2e: disk is full");
+
+    await browser.keys("Escape");
+    await browser.$(errPopover).waitForExist({ reverse: true, timeout: 5_000 });
+    await openErrPopover(browser);
+    assert.equal(await browser.$$(errAlert).length, 0);
+    assert.equal(await textInPopover(browser, "Couldn't save"), false);
+    assert.equal(await browser.$(chip).getAttribute("aria-label"), "AI: Claude · Sonnet 5.5 Medium");
+    assert.equal(rawConfig(), cfg0);
   } finally {
     await session.close();
   }
