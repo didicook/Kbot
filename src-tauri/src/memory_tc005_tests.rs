@@ -12,10 +12,10 @@ use std::sync::atomic::AtomicUsize;
 const MIN: i64 = 60_000;
 const NOW: i64 = 1_000 * MIN;
 
-fn msg(at: i64, body: MessageBody) -> Message {
+pub(super) fn msg(at: i64, body: MessageBody) -> Message {
     Message { created_at: at, ..Message::new(body) }
 }
-fn user(at: i64, text: &str) -> Message {
+pub(super) fn user(at: i64, text: &str) -> Message {
     msg(at, MessageBody::User { text: text.into() })
 }
 fn reply(at: i64, text: &str) -> Message {
@@ -25,7 +25,7 @@ fn job(at: i64, text: &str) -> Message {
     msg(at, MessageBody::Agent { text: text.into(), job: true })
 }
 
-fn test_bot(id: &str) -> Bot {
+pub(super) fn test_bot(id: &str) -> Bot {
     Bot {
         id: id.into(),
         name: format!("Bot {id}"),
@@ -45,7 +45,7 @@ fn test_bot(id: &str) -> Bot {
 }
 
 /// A store with set-up chat bots `ids` and no messages.
-fn store_of(ids: &[&str]) -> Mutex<Store> {
+pub(super) fn store_of(ids: &[&str]) -> Mutex<Store> {
     let mut store = Store::open_in_memory().unwrap();
     for id in ids {
         store.insert_bot(test_bot(id)).unwrap();
@@ -54,7 +54,7 @@ fn store_of(ids: &[&str]) -> Mutex<Store> {
     Mutex::new(store)
 }
 
-fn push(store: &Mutex<Store>, bot_id: &str, messages: Vec<Message>) {
+pub(super) fn push(store: &Mutex<Store>, bot_id: &str, messages: Vec<Message>) {
     let mut s = store.lock().unwrap();
     for m in messages {
         s.push_message(bot_id, m).unwrap();
@@ -62,30 +62,30 @@ fn push(store: &Mutex<Store>, bot_id: &str, messages: Vec<Message>) {
 }
 
 /// `n` messages (user, bot, user, …) at `from`, `from + 1`, …
-fn exchanges(from: i64, n: usize) -> Vec<Message> {
+pub(super) fn exchanges(from: i64, n: usize) -> Vec<Message> {
     (0..n as i64).map(|k| if k % 2 == 0 { user(from + k, &format!("m{k}")) } else { reply(from + k, &format!("r{k}")) }).collect()
 }
 
 /// Moves the watermark so the backfill cap of 40 doesn't apply.
-fn set_watermark(store: &Mutex<Store>, bot_id: &str, at: i64) {
+pub(super) fn set_watermark(store: &Mutex<Store>, bot_id: &str, at: i64) {
     let mut s = store.lock().unwrap();
     let v = s.memory(bot_id).unwrap().version;
     s.apply_memory_ops(bot_id, v, &MemoryOps { watermark_at: Some(at), ..MemoryOps::default() }, RevisionReason::Auto).unwrap();
 }
 
-fn memory(store: &Mutex<Store>, bot_id: &str) -> Memory {
+pub(super) fn memory(store: &Mutex<Store>, bot_id: &str) -> Memory {
     store.lock().unwrap().memory(bot_id).unwrap()
 }
 
-fn revisions(store: &Mutex<Store>, bot_id: &str) -> usize {
+pub(super) fn revisions(store: &Mutex<Store>, bot_id: &str) -> usize {
     store.lock().unwrap().memory_revisions(bot_id).unwrap().len()
 }
 
-fn reply_json(summary: &str) -> Value {
+pub(super) fn reply_json(summary: &str) -> Value {
     json!({"summary": summary, "add": [], "update": [], "remove": []})
 }
 
-fn canned() -> Value {
+pub(super) fn canned() -> Value {
     json!({"summary": "Canned summary.", "add": [{"kind": "fact", "text": "Canned fact", "importance": 2}], "update": [], "remove": []})
 }
 

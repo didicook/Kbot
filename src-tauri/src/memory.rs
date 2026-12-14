@@ -305,6 +305,11 @@ pub const SUMMARIZER_MODEL: &str = "claude-haiku-5-5";
 /// First line of the summarizer's system prompt (fake-claude looks for it).
 pub const SUMMARIZER_MARKER: &str = "You keep the long-term memory of a bot in Kbot.";
 pub const FLUSH_TIMED_OUT: &str = "it took longer than 60 seconds.";
+/// How long one background summarizer call (T1 after a turn, T2 idle) may
+/// take before it is stopped and counted as a failure (TASK-010).
+pub const BACKGROUND_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The failure reason for it: "Couldn't update memory: it took too long."
+pub const BACKGROUND_TIMED_OUT: &str = "it took too long.";
 pub const INVALID_REPLY: &str = "the summarizer's reply wasn't valid.";
 /// What a cancelled CLI call returns (`claude::ask_json` and the others).
 const STOPPED: &str = "stopped";
@@ -640,7 +645,9 @@ impl Why {
 }
 
 /// Compactions in flight and failures in a row, per bot (in `AppState`;
-/// nothing of it is saved, so a restart clears a stop).
+/// nothing of it is saved, so a restart clears a stop). A background
+/// compaction holds its bot for at most `BACKGROUND_CALL_TIMEOUT` per call
+/// (TASK-010), so a hung summarizer can't keep the idle gate shut.
 #[derive(Default, Clone)]
 pub struct Compactions {
     inner: Arc<Inner>,
@@ -787,7 +794,8 @@ pub enum End {
     GaveUp,
     /// Stopped (bot deleted, app quit, flush timed out).
     Cancelled,
-    /// The call or the write failed; counts toward the stop.
+    /// The call or the write failed, or a background call ran past
+    /// `BACKGROUND_CALL_TIMEOUT` (TASK-010); counts toward the stop.
     Failed(String),
 }
 
@@ -952,6 +960,15 @@ fn idle_after() -> Duration {
     IDLE_AFTER
 }
 
+/// `BACKGROUND_CALL_TIMEOUT`, or `KBOT_MEMORY_CALL_SECS` in an e2e build.
+fn call_timeout() -> Duration {
+    #[cfg(feature = "e2e")]
+    if let Some(secs) = std::env::var("KBOT_MEMORY_CALL_SECS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_secs(secs);
+    }
+    BACKGROUND_CALL_TIMEOUT
+}
+
 /// Logs a compaction decision to stderr (ids, counts and reasons only: never
 /// message or fact text). Captured in tests.
 fn log(line: String) {
@@ -1035,6 +1052,49 @@ fn settle(compactions: &Compactions, bot_id: &str, why: Why, out: &Outcome) -> O
     }
 }
 
+/// The T1/T2 core, without Tauri: runs one background compaction with
+/// `guard` held, each summarizer call limited to `limit` (TASK-010), then
+/// frees the bot and counts the result (`settle`). A call over the limit is
+/// dropped (its CLI child is spawned with `kill_on_drop`, so it is killed),
+/// writes nothing and ends the run as `Failed(BACKGROUND_TIMED_OUT)`; it
+/// never marks the run cancelled, so it counts as one failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn background_with<F, Fut>(
+    store: &Mutex<Store>,
+    compactions: &Compactions,
+    guard: Guard,
+    snap: Snapshot,
+    why: Why,
+    cutoff: Option<i64>,
+    today: &str,
+    limit: Duration,
+    mut ask: F,
+) -> Outcome
+where
+    F: FnMut(Bot, String, String) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let bot_id = snap.bot.id.clone();
+    let timed = |bot: Bot, system: String, prompt: String| {
+        let call = ask(bot, system, prompt);
+        let bot_id = bot_id.clone();
+        async move {
+            match tokio::time::timeout(limit, call).await {
+                Ok(reply) => reply,
+                // Dropping `call` drops the CLI child: kill_on_drop stops it.
+                Err(_) => {
+                    log(format!("memory {bot_id}: summarizer call timed out after {} s", limit.as_secs()));
+                    Err(BACKGROUND_TIMED_OUT.to_string())
+                }
+            }
+        }
+    };
+    let out = compact_with(store, snap, why, cutoff, today, &guard.cancelled, timed).await;
+    drop(guard);
+    settle(compactions, &bot_id, why, &out);
+    out
+}
+
 /// T1's decision, without Tauri: claims the bot and returns what to send
 /// when an after-turn compaction is due; `None` (no call) when auto
 /// compaction is off or stopped, one of the bot's is running, the bot isn't
@@ -1073,14 +1133,14 @@ pub fn after_turn(app: &AppHandle, bot_id: &str) {
     });
 }
 
-/// Runs one compaction with `guard` held and tells the UI.
+/// Runs one background compaction (T1/T2) with `guard` held, each call
+/// limited to `call_timeout()` (`background_with`), and tells the UI.
 async fn run(app: &AppHandle, guard: Guard, snap: Snapshot, why: Why, cutoff: Option<i64>) {
     let state = app.state::<AppState>();
     let bot_id = snap.bot.id.clone();
     let before = seen(app, &bot_id);
-    let out = compact_with(&state.store, snap, why, cutoff, &today(), &guard.cancelled, ask(app, guard.cancel.clone())).await;
-    drop(guard);
-    settle(&state.memory, &bot_id, why, &out);
+    let ask = ask(app, guard.cancel.clone());
+    background_with(&state.store, &state.memory, guard, snap, why, cutoff, &today(), call_timeout(), ask).await;
     if seen(app, &bot_id) != before {
         events::memory_changed(app, &bot_id);
     }
@@ -2501,3 +2561,7 @@ mod tc006_tests;
 #[cfg(test)]
 #[path = "memory_tc007_tests.rs"]
 mod tc007_tests;
+
+#[cfg(test)]
+#[path = "memory_tc010_tests.rs"]
+mod tc010_tests;
