@@ -3,6 +3,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod commands;
+mod e2e_faults;
 mod e2e_window;
 mod events;
 mod memory;
