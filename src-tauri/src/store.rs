@@ -3076,7 +3076,7 @@ mod tests {
                 ..MemoryOps::default()
             },
         );
-        assert_eq!(m.summary, "User shared password: [redacted] and [redacted]");
+        assert_eq!(m.summary, "User shared password: [redacted]");
         assert_eq!(m.items.iter().find(|i| i.id == auto.id).unwrap().text, "Deploy key is [redacted]");
         assert!(m.items.iter().any(|i| i.text == "password: [redacted]" && i.source == MemorySource::Auto));
         let stored: String =

@@ -505,12 +505,15 @@ describe("memory cases (TASK-003 P1, desktop)", () => {
       ["AWS id", fact("AWS id AKIAABCDEFGHIJKLMNOP here"), "AWS id [redacted] here", ["AKIAABCDEFGHIJKLMNOP"]],
       ["GitHub token", fact("token ghp_abcdefghijklmnopqrstuvwxyz0123 ok"), "token [redacted] ok", ["ghp_abcdefghijklmnopqrstuvwxyz0123"]],
       ["password:", fact("My password: hunter2!"), "My password: [redacted]", ["hunter2"]],
-      ["API_KEY=", fact("Set API_KEY=abc123 then run"), "Set API_KEY=[redacted] then run", ["abc123"]],
+      ["API_KEY=", fact("Set API_KEY=abc123 then run"), "Set API_KEY=[redacted]", ["abc123", "then run"]],
       ["sk-learn", fact("Use sk-learn for the model"), "Use sk-learn for the model", []],
       ["password reset flow", fact("Fix the password reset flow"), "Fix the password reset flow", []],
-      ["edit to pwd=", (id, seed) => update(id, seed, { text: "pwd=Secret123 is old" }), "pwd=[redacted] is old", ["Secret123"]],
+      ["edit to pwd=", (id, seed) => update(id, seed, { text: "pwd=Secret123 is old" }), "pwd=[redacted]", ["Secret123", "is old"]],
       ["summary with a private key", (id) => setSummary(id, key), "SUMMARY", ["BEGIN", "MIIEabc", "END PRIVATE KEY"]],
-      ["300 typed, over 300 after redaction", fact(`password: a ${s(288)}`), "REFUSED", []],
+      // TASK-014: the whole labeled value is redacted, so 300 typed shrinks and is accepted…
+      ["300 typed, shorter after redaction", fact(`password: a ${s(288)}`), "password: [redacted]", ["aaaa"]],
+      // …and the refused case is one that is still over 300 after redaction (294 typed, 301 after).
+      ["294 typed, over 300 after redaction", fact(`${s(280)} password: abc`), "REFUSED", []],
     ];
     for (const [i, [label, call, expected, secrets]] of rows.entries()) {
       await t.test(`row ${i + 1}: ${label}`, async () => {
@@ -521,13 +524,15 @@ describe("memory cases (TASK-003 P1, desktop)", () => {
         const outcome = await err(call(bot.id, seed?.id ?? ""));
         const m = await memory(bot.id);
         if (expected === "REFUSED") {
-          assert.equal(`password: a ${s(288)}`.length, 300);
+          assert.equal(`${s(280)} password: abc`.length, 294);
+          assert.equal(`${s(280)} password: [redacted]`.length, 301);
           assert.equal(outcome, MSG_LENGTH);
           assert.deepEqual(m, start);
           assert.deepEqual(await takeEvents(), []);
           return;
         }
         assert.equal(outcome, "RESOLVED");
+        if (i === 9) assert.equal(`password: a ${s(288)}`.length, 300);
         if (expected === "SUMMARY") {
           assert.ok(m.summary.startsWith("Key:") && m.summary.endsWith("Thanks") && m.summary.includes("[redacted]"), m.summary);
         } else {

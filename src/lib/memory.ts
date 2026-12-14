@@ -118,14 +118,24 @@ export const chars = (text: string) => [...text].length;
 
 const REDACTED = "[redacted]";
 
-/** R10: replaces credentials with `[redacted]`; a labeled secret keeps its label. */
+/**
+ * R10: replaces credentials with `[redacted]`. A labeled secret (`password: x`,
+ * `api key=`, `mật khẩu:`) keeps its label; its value is redacted to the end of
+ * the line. `pwd` followed by a path (`/`, `~`) is not a secret.
+ */
 export function redact(text: string): string {
-  return text
-    .replace(/-----BEGIN [A-Z0-9 ]*KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*KEY-----|$)/g, REDACTED)
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED)
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, REDACTED)
-    .replace(/\bgh[pousr]_[A-Za-z0-9]{30,}/g, REDACTED)
-    .replace(/\b(password|passwd|pwd|api[ _-]?key)(\s*[:=]\s*)\S+/gi, `$1$2${REDACTED}`);
+  return (
+    text
+      .replace(/-----BEGIN [A-Z0-9 ]*KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*KEY-----|$)/g, REDACTED)
+      .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED)
+      .replace(/\bAKIA[0-9A-Z]{16}\b/g, REDACTED)
+      .replace(/\bgh[pousr]_[A-Za-z0-9]{30,}/g, REDACTED)
+      // Rust's Unicode `\b` before the label; JS `\b` is ASCII-only and would
+      // see a boundary inside "đmật khẩu". Labels first, then `pwd`, so a
+      // skipped `pwd: /path` can't hide a later `password:` on its line.
+      .replace(/(?<![\p{Alphabetic}\p{M}\p{Nd}\p{Pc}])(password|passwd|api[ _-]?key|mật khẩu)(\s*[:=]\s*)\S[^\r\n]*/giu, `$1$2${REDACTED}`)
+      .replace(/(?<![\p{Alphabetic}\p{M}\p{Nd}\p{Pc}])(pwd)(\s*[:=]\s*)[^/~\s][^\r\n]*/giu, `$1$2${REDACTED}`)
+  );
 }
 
 /** R8 + R1: redact, collapse whitespace, trim; 1–300 chars or throws `ITEM_LENGTH`. */

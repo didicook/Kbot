@@ -74,27 +74,78 @@ describe("redact", () => {
     ["aws AKIAABCDEFGHIJKLMNOP done", "aws [redacted] done"],
     [`token ghp_${"a1".repeat(18)}`, "token [redacted]"],
     [`gho_${"b".repeat(30)} and ghs_${"C".repeat(36)}`, "[redacted] and [redacted]"],
+    // TASK-014 shared table (same rows in memory.rs `redacts_secrets`).
+    ["password: correct horse battery", "password: [redacted]"],
+    ["wifi password: correct horse battery", "wifi password: [redacted]"],
     ["My password: hunter2!", "My password: [redacted]"],
-    ["PASSWD=abc def", "PASSWD=[redacted] def"],
+    ["PASSWD=abc def", "PASSWD=[redacted]"],
     ["pwd = s3cret", "pwd = [redacted]"],
-    ["api key: k1 api_key=k2 api-key:k3 ApiKey=k4", "api key: [redacted] api_key=[redacted] api-key:[redacted] ApiKey=[redacted]"],
+    ["pwd: s3cret phrase /x", "pwd: [redacted]"],
+    ["api key: k1 api_key=k2 api-key:k3 ApiKey=k4", "api key: [redacted]"],
+    ["api_key=k2 x", "api_key=[redacted]"],
+    ["api-key:k3 y", "api-key:[redacted]"],
+    ["ApiKey=k4 z", "ApiKey=[redacted]"],
+    ["mật khẩu: một hai ba", "mật khẩu: [redacted]"],
+    ["MẬT KHẨU=abc def", "MẬT KHẨU=[redacted]"],
+    ["password: a b\nkeep this line", "password: [redacted]\nkeep this line"],
+    ["password: a b\r\nnext", "password: [redacted]\r\nnext"],
+    ["pwd: /home/x password: hunter2 x", "pwd: /home/x password: [redacted]"],
+    ["password: /etc/secret", "password: [redacted]"],
+    ["token sk-abcdefghijklmnop1234 then password: a b", "token [redacted] then password: [redacted]"],
+    ["password: x sk-abcdefghijklmnop1234", "password: [redacted]"],
     ["before\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\ndef\n-----END RSA PRIVATE KEY-----\nafter", "before\n[redacted]\nafter"],
     ["x -----BEGIN OPENSSH PRIVATE KEY-----\nabc\nno end", "x [redacted]"],
   ];
-  for (const [input, want] of cases) {
-    test(JSON.stringify(input.slice(0, 30)), () => assert.equal(redact(input), want));
-  }
+  cases.forEach(([input, want], n) => {
+    test(`${n} ${JSON.stringify(input.slice(0, 30))}`, () => {
+      assert.equal(redact(input), want);
+      assert.equal(redact(want), want, "idempotent");
+    });
+  });
 
   test("ordinary text is unchanged", () => {
-    for (const same of ["uses sk-learn for models", "the password reset flow", "AKIA alone", "sk-short", "task-1234567890abcdefghij", "password:"]) {
+    for (const same of [
+      "uses sk-learn for models",
+      "the password reset flow",
+      "AKIA alone",
+      "sk-short",
+      "task-1234567890abcdefghij",
+      "password:",
+      "password:   ",
+      "pwd: /home/x",
+      "PWD=/Users/a/proj",
+      "pwd = ~/code",
+      "pwd: ~",
+      "pwd:\n/home/x",
+      "mypassword: x",
+      "xmật khẩu: abc",
+      "đmật khẩu: abc",
+      "mật khẩu mới",
+    ]) {
       assert.equal(redact(same), same);
     }
+    assert.equal(redact("password: [redacted]"), "password: [redacted]");
+    assert.equal(redact("mật khẩu: [redacted]"), "mật khẩu: [redacted]");
   });
 
   test("redaction counts toward the limit", () => {
     assert.throws(() => cleanFact(`${"a".repeat(285)} password: x`), { message: ITEM_LENGTH });
     assert.equal(cleanFact("my  password:\nhunter2"), "my password: [redacted]");
     assert.equal(cleanSummary("Key: sk-abcdefghijklmnopqrstuvwxyz\nok"), "Key: [redacted]\nok");
+  });
+
+  test("clean redacts the whole labeled line", () => {
+    assert.equal(cleanFact("wifi password: correct horse battery"), "wifi password: [redacted]");
+    assert.equal(cleanFact("pwd: /home/x"), "pwd: /home/x");
+    assert.equal(cleanFact("wifi password: abc def\nrouter in the hall"), "wifi password: [redacted] router in the hall");
+    // The limit is checked after redaction: 300 typed, accepted shorter.
+    const long = `password: a ${"s".repeat(288)}`;
+    assert.equal(chars(long), 300);
+    assert.equal(cleanFact(long), "password: [redacted]");
+    const over = `${"s".repeat(280)} password: abc`;
+    assert.equal(chars(over), 294);
+    assert.throws(() => cleanFact(over), { message: ITEM_LENGTH });
+    assert.equal(cleanSummary("Plan:\npassword: a b c\nShip Friday"), "Plan:\npassword: [redacted]\nShip Friday");
   });
 });
 
