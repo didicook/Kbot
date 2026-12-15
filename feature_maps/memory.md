@@ -1,6 +1,6 @@
 # Bot memory
 
-> Unreleased · TASK-003 (storage), TASK-004 (memory in the model's context), TASK-005 (automatic updates) and TASK-006 (Memory tab, `/remember`, `/memory`, Clear History keeps memory) of the memory work in PRD Part B. Each bot keeps a short summary and up to 60 facts between conversations. TASK-004 puts them in the system prompt, TASK-005 writes them automatically, TASK-006 adds the Memory tab, `/remember` and `/memory`, TASK-007 rotates long sessions.
+> Released in v1.0.7 · TASK-003 (storage), TASK-004 (memory in the model's context), TASK-005 (automatic updates) and TASK-006 (Memory tab, `/remember`, `/memory`, Clear History keeps memory) of the memory work in PRD Part B. Each bot keeps a short summary and up to 60 facts between conversations. TASK-004 puts them in the system prompt, TASK-005 writes them automatically, TASK-006 adds the Memory tab, `/remember` and `/memory`, TASK-007 rotates long sessions.
 
 ## What it does (so far)
 - Every bot has a memory: a **summary** (0–2,400 chars) and **facts** (1–300 chars each, kind `profile` / `preference` / `fact` / `decision` / `task`). It starts empty.

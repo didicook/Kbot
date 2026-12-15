@@ -1,6 +1,6 @@
 # Chat commands
 
-> Released in v1.0.3 · Type / in the chat box for /setup (change the bot), /clear-history (clear the chat) and /delete (remove the bot). Unreleased (TASK-006): /remember <text> and /memory.
+> Released in v1.0.3 · Type / in the chat box for /setup (change the bot), /clear-history (clear the chat) and /delete (remove the bot). Released in v1.0.7: /remember <text> and /memory.
 
 ## What it does
 - Typing `/` in a bot's chat box opens a **Commands** list:
