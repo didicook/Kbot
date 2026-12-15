@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { backend, errorText } from "../lib/api";
 import { useProviderStatus } from "../lib/hooks";
+import { ROTATE_CHOICES, type RotateChoice, rotateChoice, rotateTokens } from "../lib/memory";
 import { applyTheme } from "../lib/theme";
 import { type AppSettings, DEFAULT_MODEL, type Effort, type Provider, type Theme } from "../lib/types";
 import {
@@ -219,6 +220,18 @@ function Providers({ settings, save }: TabProps) {
       <p className="text-[12px] leading-[17px] text-hint">
         Every bot runs on these, unless it picks its own in Edit &gt; AI Provider.
       </p>
+      <SettingCard
+        label="Refresh long conversations"
+        description="Start fresh, keeping what the bot remembers, once a conversation reaches this size. Only for bots with memory on."
+      >
+        <Segmented<RotateChoice>
+          label="Refresh long conversations"
+          small
+          value={rotateChoice(settings.memoryRotateTokens)}
+          options={ROTATE_CHOICES.map(({ id, label }) => ({ id, label }))}
+          onChange={(choice) => void save({ memoryRotateTokens: rotateTokens(choice) })}
+        />
+      </SettingCard>
     </>
   );
 }

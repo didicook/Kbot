@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::claude::ClaudeStatus;
 use crate::antigravity::AntigravityStatus;
 use crate::codex::CodexStatus;
-use crate::models::{AppSettings, Message, MessageEvent, RunEvent, Tag};
+use crate::models::{AppSettings, MemoryEvent, Message, MessageEvent, RunEvent, Tag};
 use crate::AppState;
 
 pub const BOTS_CHANGED: &str = "kbot://bots";
@@ -19,6 +19,7 @@ pub const ANTIGRAVITY: &str = "kbot://antigravity";
 pub const SETTINGS: &str = "kbot://settings";
 pub const CLEARED: &str = "kbot://cleared";
 pub const OPEN_SETTINGS: &str = "kbot://open-settings";
+pub const MEMORY: &str = "kbot://memory";
 
 /// Emits a message upsert plus the refreshed bot list (preview/time changed).
 pub fn message(app: &AppHandle, bot_id: &str, message: Message) {
@@ -89,4 +90,9 @@ pub fn settings_changed(app: &AppHandle, settings: &AppSettings) {
 /// Kbot > Settings… was chosen in the menu bar.
 pub fn open_settings(app: &AppHandle) {
     let _ = app.emit(OPEN_SETTINGS, ());
+}
+
+/// A bot's memory (summary or facts) changed; the payload is `{ botId }`.
+pub fn memory_changed(app: &AppHandle, bot_id: &str) {
+    let _ = app.emit(MEMORY, MemoryEvent { bot_id: bot_id.to_string() });
 }

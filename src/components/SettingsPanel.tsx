@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
+import { mergeUntouchedAi } from "../lib/botAi";
 import { useAppSettings } from "../lib/hooks";
 import {
   type AgentConfig,
@@ -46,12 +47,30 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const dirty = JSON.stringify(draft) !== JSON.stringify(bot.config);
+  // The config the draft started from (or was last reset to).
+  const base = useRef(bot.config);
 
-  // Another change (e.g. setup finishing) replaces an untouched draft;
-  // `dirty` is left out of the deps so typing doesn't reset it.
+  // Another change (e.g. setup finishing, or a pick in the AI chip) replaces
+  // an untouched draft; compared with `base`, since `bot.config` is already
+  // the new one here. Left out of the deps so typing doesn't reset it.
   useEffect(() => {
-    if (!dirty) setDraft(bot.config);
+    if (JSON.stringify(draft) === JSON.stringify(base.current)) {
+      setDraft(bot.config);
+      base.current = bot.config;
+    }
   }, [bot.config]);
+
+  // The AI chip in the chat box saves AI fields on its own, maybe while this
+  // draft has other edits: AI fields not changed here keep their latest saved value.
+  const save = async () => {
+    const sent = draft;
+    const saved = await backend.updateBotConfig(bot.id, mergeUntouchedAi(sent, base.current, bot.config));
+    // The draft and its base become what was saved (as Rust returned it, e.g.
+    // trimmed), so the panel is clean again even when the saved config differs
+    // from the draft (a chip pick merged in). Edits typed during the save are kept.
+    base.current = saved.config;
+    setDraft((d) => (d === sent ? saved.config : d));
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -228,7 +247,7 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
             (schedule?.everyMinutes != null && !validEvery(schedule.everyMinutes)) ||
             schedule?.date === ""
           }
-          onClick={() => void act(() => backend.updateBotConfig(bot.id, draft))}
+          onClick={() => void act(save)}
           className={primaryButton}
         >
           Save

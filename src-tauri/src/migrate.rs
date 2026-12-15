@@ -55,5 +55,10 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(applied, MIGRATIONS.len() as i64);
+        // 0012 dropped 0009's `bots.memory_from` (TASK-017).
+        let memory_from: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('bots') WHERE name = 'memory_from'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(memory_from, 0);
     }
 }

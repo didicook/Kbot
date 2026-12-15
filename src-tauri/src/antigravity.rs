@@ -726,4 +726,20 @@ mod tests {
         assert!(parser.line("Fetching available models...").is_empty());
         assert!(parser.line(r#"{"event":"something_new"}"#).is_empty());
     }
+    #[test]
+    fn memory_goes_in_system_instructions_and_updates_in_the_prompt() {
+        let mut spec = spec();
+        spec.system_prompt = "You are Bot.\n\n# Memory\nWhat you remember from earlier conversations with this user. It can be out of date: if the user says otherwise, the user is right.\n\n## Facts\n- (preference) Always answer in Vietnamese.\n\n# Access\n\nAll tools.".to_string();
+        let first = prompt_text(&spec);
+        let open = first.find("<system_instructions>").unwrap();
+        let close = first.find("</system_instructions>").unwrap();
+        let memory = first.find("# Memory\n").unwrap();
+        assert!(open < memory && memory < close);
+        assert!(first[..close].contains("- (preference) Always answer in Vietnamese."));
+        // A resumed conversation gets only the prompt, update block included.
+        spec.session = Session::Resume("c1".into());
+        spec.prompt = "<memory_update>\nThe user changed what you remember.\n</memory_update>\n\n[Monday]\n\nhi".into();
+        assert_eq!(prompt_text(&spec), spec.prompt);
+        assert!(!prompt_text(&spec).contains("<system_instructions>"));
+    }
 }

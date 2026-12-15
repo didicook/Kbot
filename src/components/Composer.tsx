@@ -1,9 +1,11 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ClearIcon, EditIcon, SendIcon, SmallPlusIcon, StopIcon, TrashIcon } from "./Icons";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { menuPick, parseRemember } from "../lib/memory";
+import { ClearIcon, EditIcon, MemoryIcon, SendIcon, SmallPlusIcon, StopIcon, TrashIcon } from "./Icons";
 
-export type CommandName = "setup" | "clear-history" | "delete";
+export type CommandName = "setup" | "remember" | "memory" | "clear-history" | "delete";
 
-type Command = { name: CommandName; description: string; icon: ReactNode };
+/** `arg`: the command takes text after it (`/remember <text>`); picking it from the menu types `/{name} ` and runs it with no text, which shows its hint. */
+type Command = { name: CommandName; description: string; icon: ReactNode; arg?: true };
 
 /** A team member the "@" menu offers. */
 export type Mention = { id: string; name: string; avatar: ReactNode; hint?: string };
@@ -16,6 +18,8 @@ const MAX_HEIGHT = 200;
 
 const COMMANDS: Command[] = [
   { name: "setup", description: "Set up or change this bot", icon: <EditIcon /> },
+  { name: "remember", description: "Remember something for next time", icon: <MemoryIcon color="var(--color-ink)" />, arg: true },
+  { name: "memory", description: "See what this bot remembers", icon: <MemoryIcon color="var(--color-ink)" /> },
   { name: "clear-history", description: "Clear chat history", icon: <ClearIcon /> },
   { name: "delete", description: "Delete this bot", icon: <TrashIcon /> },
 ];
@@ -24,18 +28,22 @@ export function Composer({
   botName,
   placeholder,
   commands: allowed,
+  unlisted,
   mentions,
   running,
   sendWhileRunning,
   onSend,
   onStop,
   onCommand,
+  toolbar,
 }: {
   botName: string;
   /** Defaults to "Message {botName}". */
   placeholder?: string;
-  /** The "/" commands offered; all by default. */
+  /** The "/" commands that run; all by default. */
   commands?: CommandName[];
+  /** Commands that run when typed out but aren't offered in the "/" menu. */
+  unlisted?: CommandName[];
   /** Typing "@" offers these. */
   mentions?: Mention[];
   /** The bot is replying; the button stops it instead of sending. */
@@ -45,8 +53,14 @@ export function Composer({
   /** Resolves false if the message was refused; the text is then kept. */
   onSend: (text: string) => Promise<boolean>;
   onStop: () => void;
-  /** A command picked from the "/" menu, or typed out in full and sent. */
-  onCommand: (name: CommandName) => Promise<boolean> | void;
+  /**
+   * A command picked from the "/" menu, or typed out in full and sent. `arg`
+   * is the text after `/remember` (`""` when there is none). Resolving
+   * false refuses it: the text is kept.
+   */
+  onCommand: (name: CommandName, arg?: string) => Promise<boolean> | void;
+  /** Extra controls on the toolbar row, right before Send / Stop (e.g. the AI chip). */
+  toolbar?: (ui: { focusInput: () => void }) => ReactNode;
 }) {
   const [text, setText] = useState("");
   const box = useRef<HTMLTextAreaElement>(null);
@@ -57,8 +71,9 @@ export function Composer({
 
   // /setup talks to the bot, so it waits until the bot is done replying.
   const commands = COMMANDS.filter((c) => !(running && c.name === "setup") && (!allowed || allowed.includes(c.name)));
+  const offered = commands.filter((c) => !unlisted?.includes(c.name));
   const query = /^\/\S*$/.test(text) ? text.slice(1).toLowerCase() : undefined;
-  const matches = query === undefined ? [] : commands.filter((c) => c.name.startsWith(query));
+  const matches = query === undefined ? [] : offered.filter((c) => c.name.startsWith(query));
   const mention = mentions && query === undefined ? mentionQuery(text)?.toLowerCase() : undefined;
   const people =
     mention === undefined
@@ -74,9 +89,24 @@ export function Composer({
   };
 
   const run = async (command: Command) => {
-    setText("");
     setActive(0);
-    if ((await onCommand(command.name)) === false) setText((t) => t || `/${command.name}`);
+    // A command that takes text is typed for the user to finish, and runs with
+    // no text so its hint shows now (`/remember` → "Type what to remember…").
+    const pick = menuPick(command.name, command.arg === true);
+    setText(pick.text);
+    if (command.arg) box.current?.focus();
+    if ((await onCommand(command.name, pick.arg)) === false) setText((t) => t || `/${command.name}`);
+  };
+
+  /** `/remember <text>` typed out and sent (plan B.5). */
+  const remember = async (typed: string, parsed: { text: string } | { empty: true }) => {
+    if ("empty" in parsed) {
+      setText("/remember ");
+      await onCommand("remember", "");
+      return;
+    }
+    setText("");
+    if ((await onCommand("remember", parsed.text)) === false) setText((t) => t || typed);
   };
 
   // Grow with the text, up to MAX_HEIGHT; past that it scrolls.
@@ -88,8 +118,12 @@ export function Composer({
     el.style.overflowY = el.scrollHeight > MAX_HEIGHT ? "auto" : "hidden";
   }, [text]);
 
+  const focusInput = useCallback(() => box.current?.focus(), []);
+
   const send = async () => {
-    const typed = commands.find((c) => `/${c.name}` === text.trim());
+    const parsed = commands.some((c) => c.name === "remember") ? parseRemember(text.trim()) : null;
+    if (parsed) return remember(text, parsed);
+    const typed = commands.find((c) => !c.arg && `/${c.name}` === text.trim());
     if (typed) return run(typed);
     if (!canSend) return;
     const sent = text;
@@ -158,79 +192,92 @@ export function Composer({
         </div>
       )}
       <form
-        className="flex items-end gap-2.5 self-stretch rounded-[23px] border border-composer-line bg-surface py-1.5 pr-1.5 pl-2 shadow-[0_2px_6px_rgba(0,0,0,0.05)]"
+        className="flex flex-col gap-1 self-stretch rounded-[20px] border border-composer-line bg-surface px-2 pt-2 pb-2 shadow-[0_2px_6px_rgba(0,0,0,0.05)]"
+        onMouseDown={(e) => {
+          // A click on the box's empty space puts the cursor in the message box.
+          if (e.target === e.currentTarget || (e.target as HTMLElement).dataset.composerRow !== undefined) {
+            e.preventDefault();
+            focusInput();
+          }
+        }}
         onSubmit={(e) => {
           e.preventDefault();
           void send();
         }}
       >
-        {/* Attachments: not wired yet */}
-        <button type="button" aria-label="Add" className="flex size-8 shrink-0 items-center justify-center rounded-full bg-bubble">
-          <SmallPlusIcon />
-        </button>
-        <textarea
-          ref={box}
-          rows={1}
-          spellCheck={false}
-          autoCorrect="off"
-          value={text}
-          role="combobox"
-          aria-expanded={open}
-          aria-controls="composer-commands"
-          aria-autocomplete="list"
-          aria-activedescendant={open ? `command-${current}` : undefined}
-          onChange={(e) => {
-            setText(e.target.value);
-            setActive(0);
-            setDismissed(false);
-          }}
-          onKeyDown={(e) => {
-            if (!open) {
-              // Enter sends; Shift+Enter adds a line. Leave Enter alone while an IME is composing.
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                e.preventDefault();
-                void send();
+        <div data-composer-row className="flex px-1">
+          <textarea
+            ref={box}
+            rows={1}
+            spellCheck={false}
+            autoCorrect="off"
+            value={text}
+            role="combobox"
+            aria-expanded={open}
+            aria-controls="composer-commands"
+            aria-autocomplete="list"
+            aria-activedescendant={open ? `command-${current}` : undefined}
+            onChange={(e) => {
+              setText(e.target.value);
+              setActive(0);
+              setDismissed(false);
+            }}
+            onKeyDown={(e) => {
+              if (!open) {
+                // Enter sends; Shift+Enter adds a line. Leave Enter alone while an IME is composing.
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  void send();
+                }
+                return;
               }
-              return;
-            }
-            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-              e.preventDefault();
-              const step = e.key === "ArrowDown" ? 1 : -1;
-              setActive((current + step + listed) % listed);
-            } else if (e.key === "Enter" || (e.key === "Tab" && matches.length === 0)) {
-              e.preventDefault();
-              if (matches.length > 0) void run(matches[current]);
-              else pick(people[current]);
-            } else if (e.key === "Tab") {
-              e.preventDefault();
-              setText(`/${matches[current].name}`);
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              setDismissed(true);
-            }
-          }}
-          placeholder={placeholder ?? `Message ${botName}`}
-          className="max-h-[200px] min-w-0 flex-1 resize-none py-1.5 text-[14px] leading-5 text-ink"
-        />
-        {running && !canSend ? (
-          <button
-            type="button"
-            aria-label="Stop"
-            onClick={onStop}
-            className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ink-strong"
-          >
-            <StopIcon />
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const step = e.key === "ArrowDown" ? 1 : -1;
+                setActive((current + step + listed) % listed);
+              } else if (e.key === "Enter" || (e.key === "Tab" && matches.length === 0)) {
+                e.preventDefault();
+                if (matches.length > 0) void run(matches[current]);
+                else pick(people[current]);
+              } else if (e.key === "Tab") {
+                e.preventDefault();
+                setText(`/${matches[current].name}${matches[current].arg ? " " : ""}`);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setDismissed(true);
+              }
+            }}
+            placeholder={placeholder ?? `Message ${botName}`}
+            className="max-h-[200px] min-w-0 flex-1 resize-none px-1.5 py-1 text-[14px] leading-5 text-ink"
+          />
+        </div>
+        <div data-composer-row className="flex items-center gap-2">
+          {/* Attachments: not wired yet */}
+          <button type="button" aria-label="Add" className="flex size-8 shrink-0 items-center justify-center rounded-full bg-bubble">
+            <SmallPlusIcon />
           </button>
-        ) : (
-          <button
-            type="submit"
-            aria-label="Send"
-            disabled={!canSend}
-            className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ink-strong disabled:opacity-30"
-          >
-            <SendIcon />
-          </button>
-        )}
+          <div data-composer-row className="flex-1 self-stretch" />
+          {toolbar?.({ focusInput })}
+          {running && !canSend ? (
+            <button
+              type="button"
+              aria-label="Stop"
+              onClick={onStop}
+              className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ink-strong"
+            >
+              <StopIcon />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              aria-label="Send"
+              disabled={!canSend}
+              className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ink-strong disabled:opacity-30"
+            >
+              <SendIcon />
+            </button>
+          )}
+        </div>
       </form>
     </div>
   );

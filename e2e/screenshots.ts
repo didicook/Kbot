@@ -34,8 +34,6 @@ try {
   await browser.$(button("Chat with me")).click();
   await waitForText(browser, "Describe what I should do.");
   await send(browser, "Sales Assistant", "Find new fintech leads each week and draft a short intro email for each one");
-  await waitForText(browser, "Should I be able to search the web?");
-  await browser.$(button("Yes")).click();
   await waitForText(browser, "Any folders I should look into?");
   await browser.saveScreenshot(join(OUT, "chat.png"));
 } finally {

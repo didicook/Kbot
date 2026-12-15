@@ -142,6 +142,17 @@ test("a team is exported with its orchestrator, members, roles and flow, and imp
         flow: { nodes: [node("n1", "w", 0, [], "Draft it"), node("n2", "c", 1, ["n1"], "Check it")], skipUnneeded: false },
       },
     });
+    // Bots made from a team start with web search and MCP servers & tools on.
+    const made = query("SELECT name, config FROM bots WHERE team_id = ? ORDER BY name", team.id);
+    assert.deepEqual(
+      made.map((b) => b.name),
+      ["Checker", "Editor", "Writer"],
+    );
+    for (const b of made) {
+      const config = JSON.parse(b.config);
+      assert.equal(config.webAccess, true, `${b.name} searches the web`);
+      assert.equal(config.extendedTools, true, `${b.name} uses the user's tools`);
+    }
 
     const path = join(dataDir, "Newsroom.kbot-team.json");
     await invoke(browser, "export_team", { teamId: team.id, path });
