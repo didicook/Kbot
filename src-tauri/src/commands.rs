@@ -1430,3 +1430,51 @@ pub async fn remove_google_client(app: AppHandle, state: State<'_, AppState>) ->
 pub async fn e2e_gmail_access_token(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
     Ok(crate::connectors::access_token(&state.store, &state.google, &connectors_changed(&app)).await?)
 }
+
+// TASK-020: the Gmail reader, e2e builds only (decision R2, like
+// `e2e_gmail_access_token`): each returns the reader's result and the
+// rendered `<emails>` block; errors are the reader's exact texts. Not in
+// `api.ts` / `mockBackend.ts`: test plumbing that never ships.
+
+#[cfg(feature = "e2e")]
+fn gmail_access<'a>(state: &'a AppState, on_change: &'a (dyn Fn() + Send + Sync)) -> crate::gmail::Access<'a> {
+    crate::gmail::Access { store: &state.store, google: &state.google, on_change }
+}
+
+/// `{ page: SearchPage, text }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_search(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    query: String,
+    max: u32,
+    page_token: Option<String>,
+) -> CmdResult<serde_json::Value> {
+    let on_change = connectors_changed(&app);
+    let page = state.gmail.search(&gmail_access(&state, &on_change), &query, max, page_token.as_deref()).await?;
+    Ok(serde_json::json!({ "text": crate::gmail::render_search(&page), "page": page }))
+}
+
+/// `{ page: ThreadPage, text }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    offset: Option<usize>,
+) -> CmdResult<serde_json::Value> {
+    let on_change = connectors_changed(&app);
+    let page = state.gmail.thread(&gmail_access(&state, &on_change), &thread_id, offset.unwrap_or(0)).await?;
+    Ok(serde_json::json!({ "text": crate::gmail::render_thread(&page), "page": page }))
+}
+
+/// `{ email: Email, text }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_message(app: AppHandle, state: State<'_, AppState>, message_id: String) -> CmdResult<serde_json::Value> {
+    let on_change = connectors_changed(&app);
+    let email = state.gmail.message(&gmail_access(&state, &on_change), &message_id).await?;
+    Ok(serde_json::json!({ "text": crate::gmail::render_emails(std::slice::from_ref(&email)), "email": email }))
+}

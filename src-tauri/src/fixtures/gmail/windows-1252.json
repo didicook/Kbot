@@ -1,0 +1,42 @@
+{
+  "id": "m-cp1252",
+  "threadId": "t-cp1252",
+  "labelIds": [
+    "INBOX"
+  ],
+  "snippet": "Bonjour, Café crème – 10 €",
+  "historyId": "1001",
+  "internalDate": "1765695900000",
+  "sizeEstimate": 4096,
+  "payload": {
+    "partId": "",
+    "mimeType": "text/plain",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "=?UTF-8?B?Wm/DqyBFeGFtcGxl?= <zoe@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "test@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "=?ISO-8859-1?Q?Caf=E9?="
+      },
+      {
+        "name": "Date",
+        "value": "Sun, 14 Dec 2025 07:05:00 +0000"
+      },
+      {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"windows-1252\""
+      }
+    ],
+    "body": {
+      "size": 44,
+      "data": "Qm9uam91ciwNCg0KQ2Fm6SBjcuhtZSCWIDEwIIANCg0KwCBiaWVudPR0DQo"
+    }
+  }
+}

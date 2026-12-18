@@ -1,0 +1,69 @@
+{
+  "id": "m-alt",
+  "threadId": "t-alt",
+  "labelIds": [
+    "INBOX"
+  ],
+  "snippet": "PLAIN VERSION: the meeting moved to 3 pm.",
+  "historyId": "1001",
+  "internalDate": "1765873800000",
+  "sizeEstimate": 4096,
+  "payload": {
+    "partId": "",
+    "mimeType": "multipart/alternative",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Bob Example <bob@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "test@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "Meeting time"
+      },
+      {
+        "name": "Date",
+        "value": "Tue, 16 Dec 2025 08:30:00 +0000"
+      }
+    ],
+    "body": {
+      "size": 0
+    },
+    "parts": [
+      {
+        "partId": "0",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=\"UTF-8\""
+          }
+        ],
+        "body": {
+          "size": 43,
+          "data": "UExBSU4gVkVSU0lPTjogdGhlIG1lZXRpbmcgbW92ZWQgdG8gMyBwbS4NCg"
+        }
+      },
+      {
+        "partId": "1",
+        "mimeType": "text/html",
+        "filename": "",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "text/html; charset=\"UTF-8\""
+          }
+        ],
+        "body": {
+          "size": 71,
+          "data": "PGRpdiBkaXI9Imx0ciI-PHA-SFRNTCBWRVJTSU9OOiB0aGUgbWVldGluZyBtb3ZlZCB0byAxNTowMC48L3A-PC9kaXY-DQo"
+        }
+      }
+    ]
+  }
+}

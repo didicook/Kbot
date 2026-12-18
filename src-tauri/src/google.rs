@@ -631,7 +631,7 @@ impl Tokens {
 
 /// Keeps an error code to `[A-Za-z0-9_.-]`, at most 64 characters, so no
 /// response text is echoed whole.
-fn short_code(text: &str) -> String {
+pub(crate) fn short_code(text: &str) -> String {
     let code: String = text.chars().filter(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c)).take(64).collect();
     if code.is_empty() { "unknown".into() } else { code }
 }
@@ -678,6 +678,11 @@ impl Http {
     pub fn new(endpoints: Endpoints) -> Self {
         let client = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().unwrap_or_default();
         Self { client, endpoints }
+    }
+
+    /// The shared client (30 s timeout), for the Gmail reader (TASK-020).
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
     }
 
     async fn token_request(&self, form: &[(&str, &str)]) -> Result<Tokens, GoogleError> {
