@@ -6,10 +6,40 @@
       "historyId": "1003"
     },
     {
+      "id": "t-chain",
+      "snippet": "Thanks Carol, I have them now.",
+      "historyId": "4005"
+    },
+    {
       "id": "t1",
       "snippet": "Thanks Alice, looks good",
       "historyId": "1002"
+    },
+    {
+      "id": "t-fwd",
+      "snippet": "FYI, see the note from the vendor below.",
+      "historyId": "4006"
+    },
+    {
+      "id": "t-alt",
+      "snippet": "PLAIN VERSION: the meeting moved to 3 pm.",
+      "historyId": "4007"
+    },
+    {
+      "id": "t-invoice",
+      "snippet": "Please find the March invoice attached.",
+      "historyId": "4008"
+    },
+    {
+      "id": "t-cp1252",
+      "snippet": "Bonjour, Café crème – 10 €",
+      "historyId": "4009"
+    },
+    {
+      "id": "t-news",
+      "snippet": "Your December digest Kbot now reads your Gmail in plain text",
+      "historyId": "4010"
     }
   ],
-  "resultSizeEstimate": 2
+  "resultSizeEstimate": 8
 }
