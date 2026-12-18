@@ -199,9 +199,10 @@ you import into Kbot.
 
    <!-- screenshot: ![Create a Desktop app client](specs/docs/screenshots/gmail/gc-5-desktop-client.png) -->
 
-6. **Publish (recommended).** In **Audience**, click **Publish app** and
-   confirm. Otherwise Google ends your sign-in every 7 days. See
-   [Publish your app](#publish-your-app).
+6. **Publish (recommended).** In
+   [**Audience**](https://console.cloud.google.com/auth/audience), click
+   **Publish app** and confirm. Otherwise Google ends your sign-in every 7
+   days. See [Publish your app](#publish-your-app).
    <!-- confirm: the "Publish app" button name -->
 
    <!-- screenshot: ![Publish app](specs/docs/screenshots/gmail/gc-6-publish-app.png) -->
@@ -234,7 +235,7 @@ you import into Kbot.
    <!-- screenshot: ![View your email messages and settings](specs/docs/screenshots/gmail/kbot-4-permission.png) -->
 
 5. The browser shows **"Kbot is connected. You can close this tab."** and Kbot
-   shows **"Connected as name@gmail.com"**, with Gmail under **Active**.
+   shows **"Connected as `name@gmail.com`"**, with Gmail under **Active**.
 
    <!-- screenshot: ![Connected in Kbot](specs/docs/screenshots/gmail/kbot-5-connected.png) -->
 
@@ -299,6 +300,10 @@ Importing the client file:
   Kbot couldn't use the OS keychain. On macOS, allow Kbot when asked and make
   sure the login keychain is unlocked; on Linux, a Secret Service (GNOME
   Keyring or KWallet) must be running. Then try again.
+- **"Kbot couldn't undo a change to Gmail (…). It will try again before the next change."**
+  A change failed and Kbot couldn't put your saved Gmail settings back. Fix the
+  reason shown in brackets (often the keychain, see above), then try again:
+  Kbot finishes the undo before the next change.
 
 Connecting:
 
