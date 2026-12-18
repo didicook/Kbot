@@ -32,7 +32,7 @@ pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 pub const SERVICE: &str = "com.keytechx.kbot";
 /// Keychain entry with `{"client_id","client_secret"}`.
 pub const CLIENT_KEY: &str = "gmail:client";
-/// Keychain entry with the refresh token.
+/// Keychain entry with the refresh token and whose it is (`SavedToken`).
 pub const TOKEN_KEY: &str = "gmail:token";
 /// How long a sign-in waits for the browser (E6).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -199,6 +199,51 @@ impl fmt::Debug for ClientSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientSecret").field("client_id", &self.client_id).field("client_secret", &"***").finish()
     }
+}
+
+/// The `gmail:token` keychain value (review r3): the refresh token together
+/// with the account and client it was issued to, in one entry, so the two
+/// can't disagree. Kbot uses a refresh token only for the sign-in the
+/// connector row names: an undo lost to a restart can leave another one.
+#[derive(Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedToken {
+    pub refresh_token: String,
+    pub account: String,
+    pub client_id: String,
+}
+
+impl fmt::Debug for SavedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedToken")
+            .field("refresh_token", &"***")
+            .field("account", &self.account)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+impl SavedToken {
+    /// The keychain entry.
+    pub fn entry(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// An entry in another form (none was ever written) has no owner.
+    pub fn parse(entry: &str) -> Option<Self> {
+        serde_json::from_str(entry).ok()
+    }
+
+    /// Whether this is the sign-in `row` names: same account, same client.
+    pub fn belongs_to(&self, row: &crate::models::Connector) -> bool {
+        row.account.as_deref() == Some(self.account.as_str()) && row.client_id == self.client_id
+    }
+}
+
+/// The refresh token in a `gmail:token` entry, to revoke it (an entry in
+/// another form is revoked as it is).
+pub fn refresh_in(entry: &str) -> String {
+    SavedToken::parse(entry).map_or_else(|| entry.to_string(), |s| s.refresh_token)
 }
 
 // ---------------------------------------------------------------------------
@@ -729,7 +774,9 @@ pub struct Google {
     /// `refresh_lock`, never before it.
     pub state_lock: tokio::sync::Mutex<()>,
     /// Undo steps that failed even after retries, retried (under
-    /// `state_lock`) before the next change.
+    /// `state_lock`) before the next change. In memory only: a restart loses
+    /// them, so a refresh token is used only when its `SavedToken` names the
+    /// row's account and client (`connectors::recover`, `access_token`).
     owed: Mutex<Owed>,
 }
 
@@ -1134,6 +1181,37 @@ mod tests {
         assert!(!tokens.has_gmail_scope());
         let tokens: Tokens = serde_json::from_str(r#"{"access_token":"a"}"#).unwrap();
         assert!(!tokens.has_gmail_scope());
+    }
+
+    /// Review r3: the token entry carries its owner; the secret never shows.
+    #[test]
+    fn saved_token_entry() {
+        let saved = SavedToken { refresh_token: "rt-1".into(), account: "a@gmail.com".into(), client_id: "c-1".into() };
+        let entry = saved.entry();
+        assert_eq!(entry, r#"{"refreshToken":"rt-1","account":"a@gmail.com","clientId":"c-1"}"#);
+        assert_eq!(SavedToken::parse(&entry), Some(saved.clone()));
+        assert_eq!(refresh_in(&entry), "rt-1");
+        assert_eq!(SavedToken::parse("rt-plain"), None);
+        assert_eq!(refresh_in("rt-plain"), "rt-plain");
+        assert!(!format!("{saved:?}").contains("rt-1"));
+
+        let mut row = crate::models::Connector {
+            id: "gmail".into(),
+            project_id: "p".into(),
+            client_id: "c-1".into(),
+            account: Some("a@gmail.com".into()),
+            scopes: None,
+            status: crate::models::ConnectorStatus::Connected,
+            connected_at: None,
+        };
+        assert!(saved.belongs_to(&row));
+        row.client_id = "c-2".into();
+        assert!(!saved.belongs_to(&row), "another client");
+        row.client_id = "c-1".into();
+        row.account = Some("b@gmail.com".into());
+        assert!(!saved.belongs_to(&row), "another account");
+        row.account = None;
+        assert!(!saved.belongs_to(&row), "no account");
     }
 
     #[test]

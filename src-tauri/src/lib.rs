@@ -87,6 +87,16 @@ pub fn run() {
                 memory: memory::Compactions::default(),
                 google,
             });
+            // Undo steps owed when Kbot last quit are lost: never use a
+            // refresh token the connector row doesn't name (TASK-018, review r3).
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<AppState>();
+                let changed = || events::connectors_changed(&handle);
+                if let Err(e) = connectors::recover(&state.store, &state.google, &changed).await {
+                    eprintln!("Gmail connector check at startup: {e}");
+                }
+            });
             // Restores the Dock badge for results left unread last time.
             events::bots_changed(app.handle());
             scheduler::start(app.handle().clone());
