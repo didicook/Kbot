@@ -59,7 +59,7 @@ fn run_due(app: &AppHandle, started_at: i64, armed: &mut Armed) {
             continue;
         }
         // Busy (e.g. the user is chatting): try again on the next tick.
-        let Some(ticket) = state.runs.start(app, &bot.id) else { continue };
+        let Some(ticket) = state.runs.start_job(app, &bot.id) else { continue };
         // Marked before the run starts, so a slow run isn't started twice.
         if let Err(e) = state.store.lock().unwrap().set_last_run_at(&bot.id, now.timestamp_millis()) {
             eprintln!("saving last run of {} failed: {e}", bot.id);

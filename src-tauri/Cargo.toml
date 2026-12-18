@@ -35,6 +35,10 @@ rand = "0.9"
 html2text = { version = "0.17", features = ["css"] }
 encoding_rs = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# TASK-022: the bots' Gmail tools (MCP server on 127.0.0.1).
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+http = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # E2E-001: turns off WebKit's hidden-window throttling in e2e builds.
