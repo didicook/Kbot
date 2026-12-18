@@ -673,3 +673,6 @@ export interface ConnectResult {
   account: string;
   status: ConnectorStatus;
 }
+
+/** A help link of the Connectors screen (TASK-019): a fixed README section. */
+export type HelpTopic = "setup" | "publish";

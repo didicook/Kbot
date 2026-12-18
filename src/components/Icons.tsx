@@ -265,3 +265,31 @@ export const ExportIcon = ({ color = "var(--color-ink)", className }: IconProps)
 export const ImportIcon = ({ color = "var(--color-ink)", className }: IconProps) => (
   <Stroke w={14} h={14} d="M7 0.75V9M3.75 5.75L7 9L10.25 5.75M0.75 8.5V13.25H13.25V8.5" color={color} width={1.3} round className={className} />
 );
+
+/** Settings > Connectors: a plug (14px, like the other tab icons). */
+export const PlugIcon = ({ color = "currentColor", className }: IconProps) => (
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden className={`shrink-0 ${className ?? ""}`}>
+    <path
+      d="M4.75 0.75V3.75M9.25 0.75V3.75M2.75 3.75H11.25V6.5C11.25 8.85 9.35 10.75 7 10.75C4.65 10.75 2.75 8.85 2.75 6.5V3.75ZM7 10.75V13.25"
+      stroke={color}
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** A connector's icon: a neutral envelope (20px in the list, 36px in the detail view). */
+export const MailIcon = ({ size = 20, color = "currentColor", className }: IconProps & { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden className={`shrink-0 ${className ?? ""}`}>
+    <rect x="1.75" y="3.75" width="16.5" height="12.5" rx="2" stroke={color} strokeWidth="1.4" />
+    <path d="M2.5 5L10 10.75L17.5 5" stroke={color} strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+/** "‹ Connectors": back to the list (14px). */
+export const ChevronLeftIcon = ({ color = "currentColor", className }: IconProps) => (
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden className={`shrink-0 ${className ?? ""}`}>
+    <path d="M8.75 2.75L4.5 7L8.75 11.25" stroke={color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);

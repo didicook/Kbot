@@ -37,7 +37,7 @@ pub const TOKEN_KEY: &str = "gmail:token";
 /// How long a sign-in waits for the browser (E6).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Client files over this size are refused (E1).
-const MAX_CLIENT_FILE: usize = 64 * 1024;
+pub(crate) const MAX_CLIENT_FILE: usize = 64 * 1024;
 /// A cached access token is refreshed this long before Google's expiry.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 /// Biggest request head the loopback listener reads.
@@ -847,6 +847,11 @@ impl Google {
 
     pub fn now(&self) -> Instant {
         (self.now)()
+    }
+
+    /// Opens `url` in the system browser (the e2e opener records it instead).
+    pub fn open_url(&self, url: &str) -> Result<(), GoogleError> {
+        (self.opener)(url).map_err(GoogleError::Browser)
     }
 
     // Secrets run on a blocking thread: keychain calls can block (and show a

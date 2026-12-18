@@ -44,7 +44,14 @@
 // makes it reject after the wait with E8 / E9 / E7 / E10 / E6 instead;
 // `?connect=slow` waits 60 s, so Cancel can be hit by hand. `?keychain=fail`
 // makes import and connect reject "Couldn't save to the keychain: Fake
-// keychain error". Start states (`?gmail=…`) belong to TASK-019.
+// keychain error". Start states (TASK-019): `?gmail=none` (default; any
+// other value too), `?gmail=client` (client my-kbot-123), `?gmail=connected`
+// (test@example.com, client my-kbot-123), `?gmail=reconnect` (same, sign-in
+// expired); they combine with `?connect=` and `?keychain=`.
+// `importGoogleClientFile` (Import client JSON… / Change…) uses the browser's
+// own file picker, then imports the text like `importGoogleClient`; closing
+// the picker resolves `null`. `openConnectorHelp` opens the README address in
+// a new browser tab.
 
 import type { Backend } from "./api";
 import {
@@ -72,9 +79,12 @@ import {
   NO_CLIENT,
   NO_GMAIL_SCOPE,
   parseGoogleClient,
+  MAX_CLIENT_FILE,
+  NOT_A_CLIENT,
   STATE_MISMATCH,
   TIMED_OUT,
 } from "./connectors";
+import { HELP_URLS, isHelpTopic, UNKNOWN_HELP_TOPIC } from "./connectorsView";
 import {
   type AgentConfig,
   type AgentFile,
@@ -1364,7 +1374,31 @@ function importFile(file: KbotFile): Imported {
 
 // Connectors (TASK-018).
 
-let gmail: Connector | null = null;
+/** `?gmail=` (TASK-019): the connector the mock starts with. */
+function startGmail(mode: string | null): Connector | null {
+  const client: Connector = {
+    id: "gmail",
+    projectId: "my-kbot-123",
+    clientId: "1234567890-abcdefg.apps.googleusercontent.com",
+    account: null,
+    scopes: null,
+    status: "client_only",
+    connectedAt: null,
+  };
+  const signedIn = { ...client, account: "test@example.com", scopes: GMAIL_SCOPE, connectedAt: Date.now() };
+  switch (mode) {
+    case "client":
+      return client;
+    case "connected":
+      return { ...signedIn, status: "connected" };
+    case "reconnect":
+      return { ...signedIn, status: "reconnect" };
+    default:
+      return null;
+  }
+}
+
+let gmail: Connector | null = startGmail(query.get("gmail"));
 const connectorListeners = new Set<(connectors: Connector[]) => void>();
 const connectorList = (): Connector[] => (gmail ? [structuredClone(gmail)] : []);
 const emitConnectors = () => connectorListeners.forEach((cb) => cb(connectorList()));
@@ -1380,6 +1414,48 @@ function stopWaitingConnect(): boolean {
   waitingConnect = null;
   waiting?.cancel();
   return waiting !== null;
+}
+
+/** `importGoogleClient`'s checks and save (also used after the file picker). */
+function importClientText(json: string): Connector {
+  const client = parseGoogleClient(json);
+  if (failKeychain) throw new Error(keychainSave(FAKE_KEYCHAIN_ERROR));
+  stopWaitingConnect();
+  gmail = {
+    id: "gmail",
+    projectId: client.projectId,
+    clientId: client.clientId,
+    account: null,
+    scopes: null,
+    status: "client_only",
+    connectedAt: null,
+  };
+  emitConnectors();
+  return structuredClone(gmail);
+}
+
+/** The browser's file picker for `.json`: the picked file's text, or `null` if closed. */
+function pickClientFile(): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      input.remove();
+      if (!file) return resolve(null);
+      // Like Rust's read: too big or unreadable is not a client file.
+      if (file.size > MAX_CLIENT_FILE) return reject(new Error(NOT_A_CLIENT));
+      file.text().then(resolve, () => reject(new Error(NOT_A_CLIENT)));
+    });
+    input.addEventListener("cancel", () => {
+      input.remove();
+      resolve(null);
+    });
+    document.body.appendChild(input);
+    input.click();
+  });
 }
 
 /** What `?connect=` makes the sign-in fail with, if anything. */
@@ -2059,21 +2135,14 @@ export const mockBackend: Backend = {
   },
   onOpenSettings: () => () => {},
   connectors: async () => connectorList(),
-  importGoogleClient: async (json) => {
-    const client = parseGoogleClient(json);
-    if (failKeychain) throw new Error(keychainSave(FAKE_KEYCHAIN_ERROR));
-    stopWaitingConnect();
-    gmail = {
-      id: "gmail",
-      projectId: client.projectId,
-      clientId: client.clientId,
-      account: null,
-      scopes: null,
-      status: "client_only",
-      connectedAt: null,
-    };
-    emitConnectors();
-    return structuredClone(gmail);
+  importGoogleClient: async (json) => importClientText(json),
+  importGoogleClientFile: async () => {
+    const text = await pickClientFile();
+    return text === null ? null : importClientText(text);
+  },
+  openConnectorHelp: async (topic) => {
+    if (!isHelpTopic(topic)) throw new Error(UNKNOWN_HELP_TOPIC);
+    window.open(HELP_URLS[topic], "_blank", "noopener");
   },
   connectGmail: async () => {
     if (!gmail) throw new Error(NO_CLIENT);

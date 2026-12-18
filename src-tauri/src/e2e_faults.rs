@@ -1,7 +1,10 @@
 //! e2e-only fault injection (`--features e2e`, TASK-015). Lets e2e tests make
-//! one command fail on purpose; a no-op in every other build.
+//! one command fail on purpose; a no-op in every other build. Also the file
+//! "picked" in place of the native file dialog (TASK-019).
 
 use std::path::Path;
+#[cfg(any(test, feature = "e2e"))]
+use std::path::PathBuf;
 
 /// The error used when the test's file is empty.
 const DEFAULT_MESSAGE: &str = "e2e: the save failed on purpose";
@@ -19,6 +22,22 @@ pub fn config_save_failure() -> Option<String> {
         return take_failure(Path::new(&path));
     }
     None
+}
+
+/// e2e builds: the file **Import client JSON…** / **Change…** use instead of
+/// opening the native dialog (WebDriver can't drive it). Read on every call,
+/// so a test can swap the file between steps.
+#[cfg(feature = "e2e")]
+pub fn picked_client_file() -> Option<PathBuf> {
+    pick(std::env::var_os("KBOT_E2E_PICK_FILE"))
+}
+
+/// `KBOT_E2E_PICK_FILE`'s value as a pick: the named file if it exists; a
+/// cancelled dialog (`None`) when the variable is unset or the file is gone.
+#[cfg(any(test, feature = "e2e"))]
+fn pick(var: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(var?);
+    path.exists().then_some(path)
 }
 
 /// Removes `file` and returns its message, or `None` if it isn't there.
@@ -46,6 +65,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kbot-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn pick_is_the_named_file_when_it_exists() {
+        let dir = temp_dir();
+        let file = dir.join("client.json");
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(pick(Some(file.clone().into_os_string())), Some(file.clone()));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(pick(Some(file.into_os_string())), None, "a missing file is a cancelled dialog");
+        assert_eq!(pick(None), None, "unset is a cancelled dialog");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
