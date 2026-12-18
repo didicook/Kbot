@@ -1,0 +1,55 @@
+{
+  "id": "m3",
+  "threadId": "t2",
+  "labelIds": [
+    "INBOX",
+    "CATEGORY_UPDATES"
+  ],
+  "snippet": "Your weekly digest is ready.",
+  "historyId": "1003",
+  "internalDate": "1766052000000",
+  "sizeEstimate": 4096,
+  "payload": {
+    "partId": "",
+    "mimeType": "multipart/alternative",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Digest <news@example.org>"
+      },
+      {
+        "name": "To",
+        "value": "test@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "Weekly digest"
+      },
+      {
+        "name": "Date",
+        "value": "Thu, 18 Dec 2025 10:00:00 +0000"
+      }
+    ],
+    "body": {
+      "size": 0
+    },
+    "parts": [
+      {
+        "partId": "0",
+        "mimeType": "text/html",
+        "filename": "",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "text/html; charset=UTF-8"
+          }
+        ],
+        "body": {
+          "size": 68,
+          "data": "PGh0bWw-PGJvZHk-PHA-WW91ciA8Yj53ZWVrbHkgZGlnZXN0PC9iPiBpcyByZWFkeS48L3A-PC9ib2R5PjwvaHRtbD4"
+        }
+      }
+    ]
+  }
+}

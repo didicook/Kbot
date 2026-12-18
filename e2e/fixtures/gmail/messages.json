@@ -1,0 +1,17 @@
+{
+  "messages": [
+    {
+      "id": "m3",
+      "threadId": "t2"
+    },
+    {
+      "id": "m2",
+      "threadId": "t1"
+    },
+    {
+      "id": "m1",
+      "threadId": "t1"
+    }
+  ],
+  "resultSizeEstimate": 3
+}

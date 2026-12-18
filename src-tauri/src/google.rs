@@ -450,6 +450,153 @@ impl Endpoints {
             api: "https://gmail.googleapis.com".into(),
         }
     }
+
+    /// Google's endpoints with sign-in, token and revoke moved under
+    /// `auth_base` (the fake serves all three) and Gmail under `api_base`
+    /// (E2E-003, decision T2). Trailing `/` trimmed.
+    #[cfg(any(test, feature = "e2e"))]
+    pub fn with_overrides(auth_base: Option<&str>, api_base: Option<&str>) -> Self {
+        let mut endpoints = Self::google();
+        if let Some(base) = auth_base {
+            let base = base.trim_end_matches('/');
+            endpoints.auth = format!("{base}/o/oauth2/auth");
+            endpoints.token = format!("{base}/token");
+            endpoints.revoke = format!("{base}/revoke");
+        }
+        if let Some(base) = api_base {
+            endpoints.api = base.trim_end_matches('/').to_string();
+        }
+        endpoints
+    }
+}
+
+// ---------------------------------------------------------------------------
+// e2e builds only: a fake Google on this computer (E2E-003)
+//
+// Nothing below is compiled into a release build (R1): the app reads the
+// override variables only through `endpoints_for_build`, which exists in e2e
+// and test builds alone, and the release `Google::for_app` hard-codes
+// `Endpoints::google()`.
+
+/// Base URL for sign-in (`/o/oauth2/auth`), `/token` and `/revoke`.
+#[cfg(feature = "e2e")]
+pub const AUTH_URL_VAR: &str = "KBOT_GOOGLE_AUTH_URL";
+/// Base URL for the Gmail API (`/gmail/v1/…`).
+#[cfg(feature = "e2e")]
+pub const API_URL_VAR: &str = "KBOT_GOOGLE_API_URL";
+/// Where the e2e "browser" saves the page it ended on.
+#[cfg(any(test, feature = "e2e"))]
+pub const SIGN_IN_PAGE_FILE: &str = "signin-page.html";
+/// How long the e2e "browser" waits for the sign-in page: longer than any
+/// consent a test holds, shorter than `CONNECT_TIMEOUT`.
+#[cfg(any(test, feature = "e2e"))]
+pub const FOLLOW_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// R2: an override is used only if it is an `http://` URL on this computer
+/// (`127.0.0.1`, `localhost` or `[::1]`, any port and path, no user info,
+/// query or fragment), so a test can never send the fixture client secret
+/// elsewhere. Returns the normalized URL without a trailing `/`; `None` for
+/// anything else, including an empty value.
+#[cfg(any(test, feature = "e2e"))]
+pub fn loopback_override(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    let plain = url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none();
+    (url.scheme() == "http" && loopback && plain).then(|| url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The endpoints this build talks to. `lookup` reads an environment variable
+/// (`std::env::var(..).ok()` in the app, a closure in tests). A release
+/// build never calls it; outside an e2e build it ignores `lookup`.
+#[cfg(any(test, feature = "e2e"))]
+pub fn endpoints_for_build(lookup: impl Fn(&str) -> Option<String>) -> Endpoints {
+    #[cfg(feature = "e2e")]
+    {
+        let read = |var: &str| {
+            let value = lookup(var).filter(|v| !v.trim().is_empty())?;
+            let base = loopback_override(&value);
+            if base.is_none() {
+                eprintln!("kbot e2e: ignoring {var}={value}: only http://127.0.0.1, localhost or [::1] URLs are used");
+            }
+            base
+        };
+        let (auth, api) = (read(AUTH_URL_VAR), read(API_URL_VAR));
+        Endpoints::with_overrides(auth.as_deref(), api.as_deref())
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        let _ = lookup;
+        Endpoints::google()
+    }
+}
+
+/// Whether the e2e "browser" fetches `url`: only a sign-in URL under an
+/// overridden auth endpoint (R4). Help links and real Google are recorded only.
+#[cfg(any(test, feature = "e2e"))]
+pub fn should_follow(url: &str, auth: &str, overridden: bool) -> bool {
+    overridden && url.strip_prefix(auth).is_some_and(|rest| rest.starts_with('?'))
+}
+
+/// Replaces `path` with `text` (temp + rename, so a test never reads half a page).
+#[cfg(any(test, feature = "e2e"))]
+fn write_page(path: &std::path::Path, text: &str) {
+    let tmp = path.with_extension("html.tmp");
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+        eprintln!("kbot e2e: couldn't write {}: {e}", path.display());
+    }
+}
+
+/// What went wrong with a "browser" GET, in one word.
+#[cfg(any(test, feature = "e2e"))]
+fn error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_redirect() {
+        "redirect"
+    } else if e.is_body() || e.is_decode() {
+        "body"
+    } else if e.is_request() {
+        "request"
+    } else {
+        "other"
+    }
+}
+
+/// The e2e "browser": GETs the sign-in URL, follows the fake's redirect back
+/// to Kbot's loopback listener, and saves the page it ends on to `page`, or
+/// `ERROR <kind>` if the request fails (e.g. the listener closed after
+/// Cancel). Never panics.
+#[cfg(any(test, feature = "e2e"))]
+pub async fn follow_sign_in(url: String, page: std::path::PathBuf, timeout: Duration) {
+    let client = reqwest::Client::builder().timeout(timeout).no_proxy().build();
+    let text = match client {
+        Ok(client) => match client.get(&url).send().await {
+            Ok(response) => response.text().await.unwrap_or_else(|e| format!("ERROR {}", error_kind(&e))),
+            Err(e) => format!("ERROR {}", error_kind(&e)),
+        },
+        Err(_) => "ERROR client".to_string(),
+    };
+    write_page(&page, &text);
+}
+
+/// Starts `follow_sign_in` in the background so the opener returns at once.
+/// The previous page is removed first, so a test can wait for the file to
+/// appear even when two attempts end on the same page.
+#[cfg(feature = "e2e")]
+fn spawn_follow(url: &str, page: &std::path::Path) {
+    let _ = std::fs::remove_file(page);
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(follow_sign_in(url.to_string(), page.to_path_buf(), FOLLOW_TIMEOUT));
+        }
+        Err(_) => write_page(page, "ERROR no runtime"),
+    }
 }
 
 /// A successful token answer.
@@ -820,13 +967,24 @@ impl Google {
         #[cfg(feature = "e2e")]
         {
             let _ = open_url;
+            // E2E-003: KBOT_GOOGLE_AUTH_URL / KBOT_GOOGLE_API_URL (loopback only).
+            let endpoints = endpoints_for_build(|var| std::env::var(var).ok());
+            let overridden = endpoints.auth != Endpoints::google().auth;
+            let auth = endpoints.auth.clone();
             let urls = data_dir.join("opened-urls.txt");
+            let page = data_dir.join(SIGN_IN_PAGE_FILE);
+            // Every URL is recorded; a sign-in URL under the override is also
+            // fetched with a plain GET, so nothing shows on screen (R4).
             let opener: Opener = Arc::new(move |url: &str| {
                 use std::io::Write as _;
                 let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&urls).map_err(|e| e.to_string())?;
-                writeln!(file, "{url}").map_err(|e| e.to_string())
+                writeln!(file, "{url}").map_err(|e| e.to_string())?;
+                if should_follow(url, &auth, overridden) {
+                    spawn_follow(url, &page);
+                }
+                Ok(())
             });
-            let mut google = Self::new(Endpoints::google(), Arc::new(FileStore::new(data_dir.join("keychain.json"))), opener);
+            let mut google = Self::new(endpoints, Arc::new(FileStore::new(data_dir.join("keychain.json"))), opener);
             if let Some(ms) = std::env::var("KBOT_E2E_CONNECT_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
                 google.connect_timeout = Duration::from_millis(ms);
             }
@@ -1284,5 +1442,167 @@ mod tests {
         assert_eq!(google.cached_token().as_deref(), Some("at3"));
         google.clear_cache();
         assert_eq!(google.cached_token(), None);
+    }
+
+    // --- E2E-003: overrides and the e2e "browser" ---------------------------
+
+    #[test]
+    fn overrides_are_loopback_only() {
+        for (value, base) in [
+            ("http://127.0.0.1:5555", "http://127.0.0.1:5555"),
+            ("http://localhost:5555/", "http://localhost:5555"),
+            ("http://[::1]:5555", "http://[::1]:5555"),
+            ("  http://127.0.0.1:5555/fake/  ", "http://127.0.0.1:5555/fake"),
+            ("HTTP://LOCALHOST:5555", "http://localhost:5555"),
+        ] {
+            assert_eq!(loopback_override(value).as_deref(), Some(base), "{value}");
+        }
+        for value in [
+            "https://127.0.0.1:1",
+            "http://example.com",
+            "http://127.0.0.1.evil.com",
+            "http://user@127.0.0.1:1",
+            "http://user:pw@localhost:1",
+            "http://127.0.0.2:1",
+            "http://127.0.0.1:1/?x=1",
+            "http://127.0.0.1:1/#x",
+            "ftp://127.0.0.1",
+            "not a url",
+            "",
+            "  ",
+        ] {
+            assert_eq!(loopback_override(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn with_overrides_builds_every_endpoint() {
+        let google = Endpoints::google();
+        let auth = Endpoints::with_overrides(Some("http://127.0.0.1:9/"), None);
+        assert_eq!(auth.auth, "http://127.0.0.1:9/o/oauth2/auth");
+        assert_eq!(auth.token, "http://127.0.0.1:9/token");
+        assert_eq!(auth.revoke, "http://127.0.0.1:9/revoke");
+        assert_eq!(auth.api, google.api);
+        let api = Endpoints::with_overrides(None, Some("http://127.0.0.1:9/"));
+        assert_eq!(api, Endpoints { api: "http://127.0.0.1:9".into(), ..google.clone() });
+        assert_eq!(Endpoints::with_overrides(None, None), google);
+        // The sign-in URL Kbot builds starts with `{auth}?`.
+        let url = auth_url(&auth.auth, "cid", "http://127.0.0.1:5555", "chal", "st");
+        assert!(url.starts_with("http://127.0.0.1:9/o/oauth2/auth?"), "{url}");
+    }
+
+    #[cfg(not(feature = "e2e"))]
+    #[test]
+    fn release_build_ignores_overrides() {
+        assert_eq!(endpoints_for_build(|_| Some("http://127.0.0.1:1".into())), Endpoints::google());
+    }
+
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn e2e_build_reads_overrides() {
+        let both = endpoints_for_build(|_| Some("http://127.0.0.1:1".into()));
+        assert_eq!(both, Endpoints::with_overrides(Some("http://127.0.0.1:1"), Some("http://127.0.0.1:1")));
+        let lookup = |var: &str| match var {
+            AUTH_URL_VAR => Some("https://evil.example".to_string()),
+            API_URL_VAR => Some("http://localhost:7/".to_string()),
+            _ => None,
+        };
+        assert_eq!(endpoints_for_build(lookup), Endpoints::with_overrides(None, Some("http://localhost:7")), "non-loopback auth ignored");
+        assert_eq!(endpoints_for_build(|_| None), Endpoints::google());
+        assert_eq!(endpoints_for_build(|_| Some(" ".into())), Endpoints::google());
+    }
+
+    #[test]
+    fn follows_only_sign_in_urls() {
+        let auth = "http://127.0.0.1:9/o/oauth2/auth";
+        assert!(should_follow(&format!("{auth}?client_id=cid&state=s"), auth, true));
+        assert!(!should_follow(&format!("{auth}?client_id=cid"), auth, false), "no override, never fetched");
+        assert!(!should_follow(crate::connectors::HELP_SETUP_URL, auth, true));
+        assert!(!should_follow(crate::connectors::HELP_PUBLISH_URL, auth, true));
+        assert!(!should_follow(&format!("{auth}x?client_id=cid"), auth, true));
+        assert!(!should_follow(auth, auth, true), "no query");
+        let real = Endpoints::google().auth;
+        assert!(!should_follow(&format!("{real}?client_id=cid"), auth, true));
+        assert!(!should_follow(&format!("{real}?client_id=cid"), &real, false));
+    }
+
+    /// Answers one request on `listener` with `response`.
+    async fn answer_once(listener: TcpListener, response: String) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_head(&mut stream).await;
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let _ = stream.shutdown().await;
+    }
+
+    /// Reads one request on `listener`, then answers it with `respond`. The
+    /// request must be read first: closing a socket with unread bytes can send
+    /// a TCP reset that drops the response before the client reads it.
+    async fn respond_once(listener: TcpListener, status: &'static str, body: String) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_head(&mut stream).await;
+        respond(stream, status, &body).await;
+    }
+
+    fn temp_page(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kbot-follow-{name}-{}", new_state()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(SIGN_IN_PAGE_FILE)
+    }
+
+    #[tokio::test]
+    async fn follow_saves_the_final_page() {
+        // A (the fake's consent page) redirects to B (Kbot's loopback listener).
+        let a = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let b = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (a_port, b_port) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{b_port}/?code=c&state=s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tokio::spawn(answer_once(a, redirect));
+        tokio::spawn(respond_once(b, "200 OK", success_page()));
+        let page = temp_page("ok");
+        std::fs::write(&page, "old page").unwrap();
+        follow_sign_in(format!("http://127.0.0.1:{a_port}/o/oauth2/auth?client_id=cid"), page.clone(), FOLLOW_TIMEOUT).await;
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), success_page(), "overwritten with the final page");
+        assert!(!page.with_extension("html.tmp").exists());
+
+        // A redirects to a port nobody listens on (Kbot closed it after Cancel).
+        let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let a = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let a_port = a.local_addr().unwrap().port();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{closed_port}/?code=c&state=s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tokio::spawn(answer_once(a, redirect));
+        let page = temp_page("closed");
+        follow_sign_in(format!("http://127.0.0.1:{a_port}/o/oauth2/auth?x=1"), page.clone(), FOLLOW_TIMEOUT).await;
+        let text = std::fs::read_to_string(&page).unwrap();
+        assert!(text.starts_with("ERROR"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn follow_saves_error_pages_and_timeouts() {
+        // Kbot's error page comes back with a 4xx status: still saved as is.
+        let a = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let a_port = a.local_addr().unwrap().port();
+        tokio::spawn(respond_once(a, "400 Bad Request", error_page("Google refused the sign-in.")));
+        let page = temp_page("error");
+        follow_sign_in(format!("http://127.0.0.1:{a_port}/?error=access_denied"), page.clone(), FOLLOW_TIMEOUT).await;
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), error_page("Google refused the sign-in."));
+
+        // A held consent that outlives the timeout.
+        let held = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let keep = tokio::spawn(async move {
+            let (stream, _) = held.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        });
+        let page = temp_page("timeout");
+        follow_sign_in(format!("http://127.0.0.1:{held_port}/o/oauth2/auth?x=1"), page.clone(), Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), "ERROR timeout");
+        keep.abort();
     }
 }

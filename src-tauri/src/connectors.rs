@@ -1422,6 +1422,34 @@ mod tests {
         assert_eq!(h.changes(), 0);
     }
 
+    /// E2E-003 decision T4: Google's `expires_in` alone makes a token stale
+    /// (within `EXPIRY_MARGIN` counts as expired), so the fake can force a
+    /// refresh without a clock hook.
+    #[tokio::test]
+    async fn expiring_token_forces_a_refresh() {
+        let h = Harness::new(Browser::Answer("code=good-code&state={state}")).await;
+        h.fake.answer("/token", 200, &tokens_json(Some(REFRESH), SCOPE).replace("\"expires_in\":3599", "\"expires_in\":0"));
+        h.import().await.unwrap();
+        h.connect().await.unwrap();
+        h.fake.requests.lock().unwrap().clear();
+
+        h.fake.answer("/token", 200, r#"{"access_token":"at-2","expires_in":0}"#);
+        assert_eq!(h.access_token().await.unwrap(), "at-2");
+        assert_eq!(h.access_token().await.unwrap(), "at-2");
+        assert_eq!(h.fake.requests("/token").len(), 2, "expires_in 0: each call refreshes");
+
+        h.fake.answer("/token", 200, r#"{"access_token":"at-3","expires_in":60}"#);
+        assert_eq!(h.access_token().await.unwrap(), "at-3");
+        assert_eq!(h.access_token().await.unwrap(), "at-3");
+        assert_eq!(h.fake.requests("/token").len(), 4, "expires_in 60 is within the margin: still refreshes");
+
+        h.fake.answer("/token", 200, r#"{"access_token":"at-4","expires_in":3600}"#);
+        assert_eq!(h.access_token().await.unwrap(), "at-4");
+        assert_eq!(h.access_token().await.unwrap(), "at-4");
+        assert_eq!(h.fake.requests("/token").len(), 5, "expires_in 3600: the second call is cached");
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::Connected);
+    }
+
     #[tokio::test]
     async fn after_restart_the_first_call_refreshes() {
         let h = Harness::connected().await;

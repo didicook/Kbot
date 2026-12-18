@@ -1419,3 +1419,14 @@ pub async fn disconnect_gmail(app: AppHandle, state: State<'_, AppState>) -> Cmd
 pub async fn remove_google_client(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     Ok(crate::connectors::remove(&state.store, &state.google, &connectors_changed(&app)).await?)
 }
+
+/// e2e builds only (E2E-003, decision T3): asks for an access token exactly
+/// as a Gmail call will (cache, then refresh, then reconnect on
+/// `invalid_grant`), so tests can drive a refresh before TASK-020. Fires
+/// `kbot://connectors` on a status change. Not in `api.ts` / `mockBackend.ts`:
+/// it is test plumbing and never ships.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_access_token(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
+    Ok(crate::connectors::access_token(&state.store, &state.google, &connectors_changed(&app)).await?)
+}

@@ -9,27 +9,33 @@
 //   dialog.
 // - Opened addresses (README links, the Google sign-in) are appended to
 //   `<dataDir>/opened-urls.txt` instead of opening a browser.
-// - "Sign-in expired" is seeded (no fake Google yet): launch, import a client,
-//   quit, set the row to `reconnect` with `node:sqlite`, relaunch. No
-//   `gmail:token` is ever seeded: startup would revoke it against real Google.
-// - The local sign-in address (`redirect_uri`) is answered with Node `fetch`.
-//   Safety: no request ever carries the real `state` together with a `code`
-//   (that would reach real Google); a full connect needs E2E-003's fake.
+// - "Sign-in expired" is seeded for the TASK-019 cases: launch, import a
+//   client, quit, set the row to `reconnect` with `node:sqlite`, relaunch. No
+//   `gmail:token` is ever seeded: startup would revoke it.
+// - Without the fake, the local sign-in address (`redirect_uri`) is answered
+//   with Node `fetch`. Safety: no request ever carries the real `state`
+//   together with a `code` (that would reach real Google).
 // - Each case records every check and fails at the end with all failed ones.
+//   With `KBOT_E2E_FACTS=<dir>` each case also writes its checks (and the
+//   E2E-003 cases their screenshots) there.
 //
-// `[E2E-003]` cases (TC-40 … TC-46) wait for the fake Google server; `[MOCK]`
-// cases (TC-50 … TC-55) are browser-mock checks walked by hand.
+// The end of the file runs against the fake Google (`fake-google.ts`,
+// E2E-003): its cases TC-1 … TC-5 and TASK-019's `[E2E-003]` cases TC-40 …
+// TC-46 (TC-40 = E2E-003 TC-1, TC-44 = E2E-003 TC-2). `[MOCK]` cases
+// (TC-50 … TC-55) are browser-mock checks walked by hand.
 //
 // Run with `npm run test:e2e`.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { type Browser, launch } from "./app.ts";
+import { type FakeGoogle, GOOGLE_CLIENT, GOOGLE_CLIENT_OTHER, GOOGLE_CLIENT_WEB, startFakeGoogle } from "./fake-google.ts";
 
 const SECRET = "SECRET-XYZ-123";
 const GOOGLE = {
@@ -40,6 +46,10 @@ const GOOGLE = {
 };
 /** Client files the file dialog can "pick". */
 const FILES: Record<string, string> = {
+  // The fake Google knows these clients (E2E-003).
+  "google-client.json": readFileSync(GOOGLE_CLIENT, "utf8"),
+  "google-client-other.json": readFileSync(GOOGLE_CLIENT_OTHER, "utf8"),
+  "google-client-web.json": readFileSync(GOOGLE_CLIENT_WEB, "utf8"),
   "desktop.json": JSON.stringify({
     installed: { client_id: "desk-id.apps.googleusercontent.com", project_id: "my-kbot-123", ...GOOGLE, client_secret: SECRET },
   }),
@@ -97,6 +107,11 @@ const CHANGE_MSG = "Changing the client disconnects Gmail. Continue?";
 
 /** One case's checks: each is recorded; `done()` fails with every failed one. */
 class TC {
+  /** Files the checks under `KBOT_E2E_FACTS` when that is set. */
+  name: string;
+  constructor(name = "") {
+    this.name = name;
+  }
   checks: { step: string; ok: boolean; detail?: unknown }[] = [];
   check(step: string, ok: boolean, detail?: unknown) {
     this.checks.push({ step, ok, detail });
@@ -105,6 +120,11 @@ class TC {
     this.check(step, isDeepStrictEqual(got, want), { got, want });
   }
   done() {
+    const facts = process.env.KBOT_E2E_FACTS;
+    if (facts && this.name) {
+      mkdirSync(facts, { recursive: true });
+      writeFileSync(join(facts, `${this.name}.json`), JSON.stringify(this.checks, null, 2));
+    }
     const failed = this.checks.filter((c) => !c.ok);
     assert.equal(failed.length, 0, failed.map((f) => `${f.step}: ${JSON.stringify(f.detail)}`).join("\n"));
   }
@@ -716,10 +736,10 @@ test("TC-12 Connect shows the waiting state outside Kbot; Cancel returns with no
   t.done();
 });
 
-async function importAndOpen(app: App) {
+async function importAndOpen(app: App, file = "desktop.json") {
   await openConnectors(app.b);
   await openGmail(app.b);
-  app.setPick("desktop.json");
+  app.setPick(file);
   await click(app.b, btn("Import client JSON…"));
   await waitView(app.b, (x) => st(x).includes("Google client: my-kbot-123"));
 }
@@ -1050,5 +1070,355 @@ test("TC-28 Escape on a confirm dialog closes only the dialog (seeded)", async (
   } finally {
     await s.close();
   }
+  t.done();
+});
+
+// =====================================================================================
+// E2E-003: against the fake Google (`fake-google.ts`). The e2e build GETs the
+// sign-in URL itself, so Connect finishes with no browser; the page it ended
+// on is saved to `<dataDir>/signin-page.html` (removed when a sign-in starts).
+
+const SUCCESS_PAGE = "Kbot is connected. You can close this tab.";
+const E_NO_SCOPE = "Kbot needs permission to read your email. Connect again and tick it.";
+const E_API_OFF = "Turn on the Gmail API in your Google Cloud project.";
+const E_INVALID_CLIENT = "Google doesn't recognize this client. Import the JSON again.";
+const E_OFFLINE = "Couldn't reach Google. Check your connection and try again.";
+const RECONNECT = "Google no longer accepts Kbot's sign-in. Connect Gmail again in Kbot Settings › Connectors.";
+/** The error page's text for a connect error (Kbot's `error_text`). */
+const errorPage = (message: string) => `Couldn't connect: ${message.replace(/\.$/, "")}. Go back to Kbot to try again.`;
+
+const PAGE = "signin-page.html";
+/** The text of the page the e2e "browser" ended on (tags stripped), or null if there is none. */
+function signinPage(dir: string): string | null {
+  const f = join(dir, PAGE);
+  if (!existsSync(f)) return null;
+  return readFileSync(f, "utf8")
+    .replace(/<title>[^<]*<\/title>/, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+/** Waits for the sign-in page to exist (it is removed when a sign-in starts). */
+async function waitPage(dir: string, timeout = 10_000): Promise<string | null> {
+  const end = Date.now() + timeout;
+  while (!existsSync(join(dir, PAGE)) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  return signinPage(dir);
+}
+
+/** The real macOS keychain entries Kbot would use (read-only `security` lookups; no secret is printed). */
+function realKeychain(): Record<string, { code: number | null; out: string }> | null {
+  if (process.platform !== "darwin") return null;
+  const read = (account: string) => {
+    const r = spawnSync("security", ["find-generic-password", "-s", "com.keytechx.kbot", "-a", account], { encoding: "utf8" });
+    return { code: r.status, out: `${r.stdout}${r.stderr}` };
+  };
+  return { "gmail:client": read("gmail:client"), "gmail:token": read("gmail:token") };
+}
+
+async function shot(b: Browser, name: string) {
+  const dir = process.env.KBOT_E2E_FACTS;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  await b.saveScreenshot(join(dir, `${name}.png`)).catch(() => {});
+}
+
+const keys = (dir: string) => Object.keys(keychain(dir) ?? {}).sort();
+const connectedAs = (v: View, account: string) => st(v).includes(`✓ Connected as ${account}`);
+
+/** Runs `body` with a fresh fake Google and an app launched against it. */
+async function withFake(body: (fake: FakeGoogle, app: App) => Promise<void>, env: Record<string, string> = {}) {
+  const fake = await startFakeGoogle();
+  try {
+    const app = await open({ ...fake.env(), ...env });
+    try {
+      await body(fake, app);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    await fake.close();
+  }
+}
+
+/** Imports google-client.json on the Gmail view, clicks Connect and waits for "✓ Connected as …". */
+async function connectInUi(app: App, account = "test@example.com", label: "Connect" | "Reconnect" = "Connect") {
+  await click(app.b, btn(label));
+  return waitView(app.b, (x) => connectedAs(x, account), 15_000);
+}
+
+/** Connected (google-client.json, fake default), then a refused refresh: "Sign-in expired", live. */
+async function toExpired(t: TC, fake: FakeGoogle, app: App) {
+  fake.set({ accessExpiresIn: 0 });
+  await importAndOpen(app, "google-client.json");
+  const c = await connectInUi(app);
+  t.check('setup: "✓ Connected as test@example.com"', connectedAs(c, "test@example.com"), st(c));
+  t.eq("setup: keychain.json holds gmail:client and gmail:token", keys(app.dataDir), ["gmail:client", "gmail:token"]);
+  fake.set({ refresh: "invalid_grant" });
+  const before = fake.count("/token", "refresh_token");
+  const r = await call(app.b, "e2e_gmail_access_token");
+  const v = await waitView(app.b, (x) => st(x).includes("Sign-in expired"));
+  return { r, v, refreshes: fake.count("/token", "refresh_token") - before };
+}
+
+test("E2E-003 TC-1 Import the fixture client and connect against the fake (AC-1; TASK-019 TC-40)", async () => {
+  const t = new TC("E2E-003-TC-1");
+  const real = realKeychain();
+  await withFake(async (fake, app) => {
+    await importAndOpen(app, "google-client.json");
+    const v = await connectInUi(app);
+    await shot(app.b, "E2E-003-TC-1-detail");
+    t.check('detail shows "✓ Connected as test@example.com"', connectedAs(v, "test@example.com"), st(v));
+    t.check('a "Disconnect" button', hasBtn(v, "Disconnect"), btnTexts(v));
+    await back(app.b);
+    const l = await view(app.b);
+    await shot(app.b, "E2E-003-TC-1-list");
+    t.eq('list: Gmail under Active, "Connected"; no "Available" header', { sections: sectionLabels(l), status: rowOf(l)?.status, state: rowOf(l)?.state }, {
+      sections: ["Active"],
+      status: "Connected",
+      state: "connected",
+    });
+    t.check('no "Available" text in the list', !(l.panelText ?? "").includes("Available"), l.panelText);
+    t.eq("keychain.json holds gmail:client and gmail:token", keys(app.dataDir), ["gmail:client", "gmail:token"]);
+    const u = urls(app.dataDir);
+    t.check(`last line of opened-urls.txt starts with "${fake.url}/o/oauth2/auth?"`, !!u.at(-1)?.startsWith(`${fake.url}/o/oauth2/auth?`), u.at(-1));
+    t.eq(`${PAGE} reads the success text`, await waitPage(app.dataDir), SUCCESS_PAGE);
+    t.eq("the fake got one sign-in, one code exchange and one profile read", {
+      auth: fake.count("/o/oauth2/auth"),
+      exchange: fake.count("/token", "authorization_code"),
+      profile: fake.count("/gmail/v1/users/me/profile"),
+      total: fake.requests.length,
+    }, { auth: 1, exchange: 1, profile: 1, total: 3 });
+    t.eq("no console errors", l.console, []);
+  });
+  if (real) t.eq("the real keychain entries read the same as before launch", realKeychain(), real);
+  t.done();
+});
+
+test("E2E-003 TC-2 A refused refresh turns the open screen to Sign-in expired (AC-2; TASK-019 TC-44)", async () => {
+  const t = new TC("E2E-003-TC-2");
+  await withFake(async (fake, app) => {
+    const { r, v, refreshes } = await toExpired(t, fake, app);
+    await shot(app.b, "E2E-003-TC-2-detail");
+    t.eq("e2e_gmail_access_token rejects with the reconnect text", r, { err: RECONNECT });
+    t.check('without reopening Settings: "Sign-in expired" and "Was connected as test@example.com"', st(v).includes("Sign-in expired") && st(v).includes("Was connected as test@example.com"), st(v));
+    t.check("the publish hint", st(v).includes(HINT), st(v));
+    t.check('a "Reconnect" button', hasBtn(v, "Reconnect"), btnTexts(v));
+    await back(app.b);
+    const l = await view(app.b);
+    await shot(app.b, "E2E-003-TC-2-list");
+    t.eq('list row "Sign-in expired" (under Active)', { section: rowOf(l)?.section, status: rowOf(l)?.status }, { section: "Active", status: "Sign-in expired" });
+    t.eq("keychain.json keeps gmail:client, no gmail:token", keys(app.dataDir), ["gmail:client"]);
+    t.eq("the fake got exactly one refresh_token request for the call", refreshes, 1);
+    t.eq("no console errors", l.console, []);
+  });
+  t.done();
+});
+
+test("E2E-003 TC-3 Each failure switch shows its exact message; Connect works after reset (AC-4)", async () => {
+  const t = new TC("E2E-003-TC-3");
+  await withFake(async (fake, app) => {
+    await importAndOpen(app, "google-client.json");
+    const rows = [
+      ["consent deny", { consent: "deny" }, E_DENIED],
+      ["scope none", { scope: "none" }, E_NO_SCOPE],
+      ["gmail disabled", { gmail: "disabled" }, E_API_OFF],
+      ["gmail 429", { gmail: "429" }, "Google returned an error: RESOURCE_EXHAUSTED"],
+    ] as const;
+    for (const [name, sw, text] of rows) {
+      fake.reset();
+      fake.set(sw);
+      await click(app.b, btn("Connect"));
+      const v = await waitView(app.b, (x) => (x.errors ?? []).length > 0 && !isWaiting(x), 15_000);
+      await shot(app.b, `E2E-003-TC-3-${name.replace(" ", "-")}`);
+      const e = v.errors?.[0];
+      t.eq(`${name}: exact text`, v.errors?.map((x) => x.text), [text]);
+      t.check(`${name}: red, right under "Connect"`, !!e?.red && e?.under === "Connect" && (e?.gap ?? 99) <= 12, e);
+      const page = await waitPage(app.dataDir);
+      t.check(`${name}: ${PAGE} starts with "Couldn't connect:" (not the success text)`, !!page?.startsWith("Couldn't connect:") && page !== SUCCESS_PAGE, page);
+      t.eq(`${name}: ${PAGE} is the error page for that text`, page, errorPage(text));
+      t.eq(`${name}: nothing saved (keychain.json has gmail:client only)`, keys(app.dataDir), ["gmail:client"]);
+      t.check(`${name}: still "Google client: my-kbot-123" with "Connect"`, st(v).includes("Google client: my-kbot-123") && hasBtn(v, "Connect"), st(v));
+    }
+    fake.reset();
+    const ok = await connectInUi(app);
+    t.check('after fake.reset(): Connect → "✓ Connected as test@example.com"', connectedAs(ok, "test@example.com"), st(ok));
+    t.eq("after reset: error line gone", ok.errors, []);
+    t.eq("no console errors", ok.console, []);
+  });
+  t.done();
+});
+
+test("E2E-003 TC-4 Without the override variables Connect still goes to accounts.google.com (AC-5, R3)", async () => {
+  const t = new TC("E2E-003-TC-4");
+  const app = await open();
+  try {
+    await importAndOpen(app);
+    const { url } = await startSignIn(app, "Connect");
+    t.check('the sign-in line starts with "https://accounts.google.com/"', !!url?.startsWith("https://accounts.google.com/"), url);
+    await click(app.b, btn("Cancel"));
+    await waitView(app.b, (x) => !isWaiting(x));
+    await app.b.pause(1_000);
+    const v = await view(app.b);
+    t.check('"Connect" shown again, no error', hasBtn(v, "Connect") && (v.errors ?? []).length === 0, v.errors);
+    t.eq(`${PAGE} was never created`, existsSync(join(app.dataDir, PAGE)), false);
+  } finally {
+    await app.close();
+  }
+  t.done();
+});
+
+test("E2E-003 TC-5 An override that is not loopback http is ignored (R2)", async () => {
+  const t = new TC("E2E-003-TC-5");
+  await withFake(
+    async (fake, app) => {
+      await importAndOpen(app, "google-client.json");
+      const { url } = await startSignIn(app, "Connect");
+      t.check('the sign-in line starts with "https://accounts.google.com/" (not example.invalid)', !!url?.startsWith("https://accounts.google.com/"), url);
+      await click(app.b, btn("Cancel"));
+      await waitView(app.b, (x) => !isWaiting(x));
+      await app.b.pause(1_000);
+      const v = await view(app.b);
+      t.eq(`${PAGE} was not created`, existsSync(join(app.dataDir, PAGE)), false);
+      t.eq("the fake received no request", fake.requests.length, 0);
+      t.check('"Connect" shown again with no error', hasBtn(v, "Connect") && (v.errors ?? []).length === 0, { status: st(v), errors: v.errors });
+    },
+    { KBOT_GOOGLE_AUTH_URL: "http://example.invalid" },
+  );
+  t.done();
+});
+
+test("TC-41 Disconnect from connected (fake Google)", async () => {
+  const t = new TC("T019-TC-41");
+  await withFake(async (fake, app) => {
+    await importAndOpen(app, "google-client.json");
+    const c = await connectInUi(app);
+    t.check('setup: "✓ Connected as test@example.com"', connectedAs(c, "test@example.com"), st(c));
+    await click(app.b, btn("Disconnect"));
+    let v = await waitView(app.b, (x) => !!x.confirm);
+    t.eq("dialog title / message / buttons", v.confirm, { title: "Disconnect Gmail?", message: DISC_MSG, buttons: ["Cancel", "Disconnect"] });
+    await click(app.b, dlgBtn("Cancel"));
+    v = await waitView(app.b, (x) => !x.confirm);
+    t.check('Cancel changes nothing: still "✓ Connected as test@example.com"', connectedAs(v, "test@example.com") && hasBtn(v, "Disconnect"), st(v));
+    t.eq("Cancel: no revoke", fake.count("/revoke"), 0);
+    t.eq("Cancel: gmail:token kept", keys(app.dataDir), ["gmail:client", "gmail:token"]);
+    await click(app.b, btn("Disconnect"));
+    await waitView(app.b, (x) => !!x.confirm);
+    await click(app.b, dlgBtn("Disconnect"));
+    v = await waitView(app.b, (x) => !x.confirm && hasBtn(x, "Connect"));
+    await shot(app.b, "T019-TC-41-detail");
+    t.check('"Google client: my-kbot-123" and "Connect"', st(v).includes("Google client: my-kbot-123") && hasBtn(v, "Connect") && !st(v).includes("Connected as"), st(v));
+    t.eq("no error text", v.errors, []);
+    await back(app.b);
+    const l = await view(app.b);
+    t.eq('list: Available, "Not connected"', { sections: sectionLabels(l), status: rowOf(l)?.status }, { sections: ["Available"], status: "Not connected" });
+    t.eq("the fake got one revoke", fake.count("/revoke"), 1);
+    t.eq("keychain.json keeps gmail:client, no gmail:token", keys(app.dataDir), ["gmail:client"]);
+    t.eq("no console errors", l.console, []);
+  });
+  t.done();
+});
+
+test("TC-42 Change… from connected (fake Google)", async () => {
+  const t = new TC("T019-TC-42");
+  await withFake(async (fake, app) => {
+    await importAndOpen(app, "google-client.json");
+    const c = await connectInUi(app);
+    t.check('setup: "✓ Connected as test@example.com"', connectedAs(c, "test@example.com"), st(c));
+    app.setPick("google-client-other.json");
+    await click(app.b, btn("Change…"));
+    let v = await waitView(app.b, (x) => !!x.confirm);
+    t.eq("dialog title / message / buttons", v.confirm, { title: "Change Google client?", message: CHANGE_MSG, buttons: ["Cancel", "Continue"] });
+    await click(app.b, dlgBtn("Continue"));
+    v = await waitView(app.b, (x) => !x.confirm && st(x).includes("other-proj-456"));
+    await shot(app.b, "T019-TC-42-detail");
+    t.check('"Google client: other-proj-456" and "Connect"', st(v).includes("Google client: other-proj-456") && hasBtn(v, "Connect") && !st(v).includes("Connected as"), st(v));
+    t.eq("no error text", v.errors, []);
+    await back(app.b);
+    const l = await view(app.b);
+    t.eq('list: Available, "Not connected"', { sections: sectionLabels(l), status: rowOf(l)?.status }, { sections: ["Available"], status: "Not connected" });
+    t.eq("the fake got one revoke", fake.count("/revoke"), 1);
+    t.eq("keychain.json: gmail:client only", keys(app.dataDir), ["gmail:client"]);
+    t.check("gmail:client is the other client", !!keychain(app.dataDir)?.["gmail:client"]?.includes("SECRET-B-e2e"));
+    t.eq("no console errors", l.console, []);
+  });
+  t.done();
+});
+
+test("TC-43 Reconnect completes (fake Google)", async () => {
+  const t = new TC("T019-TC-43");
+  await withFake(async (fake, app) => {
+    const { v: expired } = await toExpired(t, fake, app);
+    t.check('setup: "Sign-in expired" live', st(expired).includes("Sign-in expired") && hasBtn(expired, "Reconnect"), st(expired));
+    fake.reset();
+    const v = await connectInUi(app, "test@example.com", "Reconnect");
+    await shot(app.b, "T019-TC-43-detail");
+    t.check('"✓ Connected as test@example.com"', connectedAs(v, "test@example.com"), st(v));
+    t.eq("no error text", v.errors, []);
+    await back(app.b);
+    const l = await view(app.b);
+    t.eq('list row "Connected"', { section: rowOf(l)?.section, status: rowOf(l)?.status }, { section: "Active", status: "Connected" });
+    t.eq("gmail:token back in keychain.json", keys(app.dataDir), ["gmail:client", "gmail:token"]);
+    t.eq(`${PAGE} reads the success text`, await waitPage(app.dataDir), SUCCESS_PAGE);
+    t.eq("no console errors", l.console, []);
+  });
+  t.done();
+});
+
+test("TC-45 Connect errors needing Google's answers (fake Google)", async () => {
+  const t = new TC("T019-TC-45");
+  await withFake(async (fake, app) => {
+    await importAndOpen(app, "google-client.json");
+    const rows = [
+      ["Gmail scope unticked", { scope: "none" }, E_NO_SCOPE],
+      ["client rejected", { exchange: "invalid_client" }, E_INVALID_CLIENT],
+      ["Gmail API off", { gmail: "disabled" }, E_API_OFF],
+      ["offline", { exchange: "drop" }, E_OFFLINE],
+    ] as const;
+    for (const [name, sw, text] of rows) {
+      fake.reset();
+      fake.set(sw);
+      await click(app.b, btn("Connect"));
+      const v = await waitView(app.b, (x) => (x.errors ?? []).length > 0 && !isWaiting(x), 15_000);
+      const e = v.errors?.[0];
+      t.eq(`${name}: exact text`, v.errors?.map((x) => x.text), [text]);
+      t.check(`${name}: red, right under "Connect"`, !!e?.red && e?.under === "Connect" && (e?.gap ?? 99) <= 12, e);
+      t.eq(`${name}: "Connect" enabled`, v.detail?.buttons.find((x) => x.text === "Connect")?.disabled, false);
+      t.eq(`${name}: nothing saved`, keys(app.dataDir), ["gmail:client"]);
+    }
+    fake.reset();
+    const ok = await connectInUi(app);
+    t.check('Connect works again → "✓ Connected as test@example.com"', connectedAs(ok, "test@example.com"), st(ok));
+    t.eq("no console errors", ok.console, []);
+  });
+  t.done();
+});
+
+test("TC-46 Sign-in finishes while the user is elsewhere (fake Google)", async () => {
+  const t = new TC("T019-TC-46");
+  await withFake(async (fake, app) => {
+    await importAndOpen(app, "google-client.json");
+    const h = fake.hold();
+    await click(app.b, btn("Connect"));
+    await h.reached;
+    const w = await view(app.b);
+    t.check('waiting: "Finish in your browser…"', isWaiting(w), st(w));
+    await back(app.b);
+    await click(app.b, tab("General"));
+    h.release();
+    t.eq(`${PAGE} reads the success text (sign-in done while on General)`, await waitPage(app.dataDir), SUCCESS_PAGE);
+    await click(app.b, tab("Connectors"));
+    const l = await waitView(app.b, (x) => rowOf(x)?.status === "Connected");
+    await shot(app.b, "T019-TC-46-list");
+    t.eq('back on Connectors: Gmail under Active, "Connected"', { sections: sectionLabels(l), status: rowOf(l)?.status }, { sections: ["Active"], status: "Connected" });
+    await openGmail(app.b);
+    const v = await view(app.b);
+    t.check('detail "✓ Connected as test@example.com"', connectedAs(v, "test@example.com"), st(v));
+    t.eq("no console errors", v.console, []);
+  });
   t.done();
 });
