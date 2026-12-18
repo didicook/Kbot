@@ -190,8 +190,9 @@ export interface Backend {
    */
   importGoogleClientFile(): Promise<Connector | null>;
   /**
-   * Opens a README help section in the system browser (TASK-019): `setup` →
-   * `#connect-gmail`, `publish` → `#publish-your-app`. Rejects
+   * Opens a help page in the system browser (TASK-019): `setup` →
+   * README `#connect-gmail`, `publish` → `#publish-your-app`, `search` →
+   * Google's Gmail search help (TASK-021). Rejects
    * `Unknown help topic` for anything else, or `Couldn't open your browser: …`.
    */
   openConnectorHelp(topic: HelpTopic): Promise<void>;

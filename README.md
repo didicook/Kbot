@@ -242,6 +242,45 @@ you import into Kbot.
 Gmail is off for every bot and job until you turn it on: in the bot's settings
 for chat, in the job's settings for scheduled jobs.
 
+### Emails in scheduled jobs
+
+A scheduled job (daily, every few minutes, or on a date) can work on your
+email, for example "summarize what came in since the last run". Before each
+run Kbot reads the emails and adds them to the job's prompt; it works the same
+on Claude Code, Codex and Antigravity.
+
+1. Connect Gmail ([Connect Gmail in Kbot](#connect-gmail-in-kbot)).
+2. Click the bot's chat header to open its settings. Under **Scheduled job** ›
+   **Emails**, turn on **Include emails from Gmail**. (Without Gmail connected
+   it shows **Set up Gmail** instead, which opens Kbot Settings › Connectors.)
+3. Pick **Which emails**:
+   - **Unread since the last run** (default): unread emails that arrived after
+     the last run that got its emails. The first run takes the last 24 hours.
+   - **From the last 24 hours**: every email from the last day.
+   - **Custom search**: your own search in Gmail's search syntax, for example
+     `from:alice@example.com has:attachment` (**Gmail search help** opens
+     Google's list of search operators).
+4. Pick **Up to** 10, 25, 50 or 100 emails (default 25); the newest are taken.
+   Click **Save**. Changing only the emails keeps the bot's conversation.
+
+What happens at each run (scheduled or **Run now**):
+
+- The run's first line shows how many emails the bot got, for example
+  "Daily job · 08:00 · 12 emails".
+- When no email matches, the job doesn't run and nothing is posted. **Run now**
+  says "No emails matched, so the job didn't run." instead.
+- All emails together are kept under 120,000 characters (each email is cleaned
+  and cut at 8,000). Over that, the newest are kept and the prompt says how many
+  more were left out; the count in the first line is what the bot got.
+- If Gmail can't be read, the job doesn't run and the chat shows one line that
+  starts with "Couldn't read Gmail:" (see
+  [Gmail troubleshooting](#gmail-troubleshooting)). The next run still includes
+  the emails from while it was failing.
+- Spam and Trash are never included. Kbot never marks emails as read.
+- Emails go only into that run's prompt, never into the bot's instructions or
+  memory (see [Gmail privacy](#gmail-privacy)). The bot's reply, which may quote
+  them, stays in its chat like any reply.
+
 ### Publish your app
 
 - While your project's publishing status is **Testing**, Google ends the
@@ -360,6 +399,31 @@ After connecting:
 - **"Gmail isn't connected. Connect it in Kbot Settings › Connectors."** or
   **"Gmail was disconnected"** Gmail was disconnected or never connected.
   Connect it again ([Connect Gmail in Kbot](#connect-gmail-in-kbot)).
+
+Scheduled jobs with emails ([Emails in scheduled jobs](#emails-in-scheduled-jobs)).
+The job doesn't run; the line is posted once, not again while it repeats:
+
+- **"Couldn't read Gmail: connect it again in Kbot Settings › Connectors."**
+  Gmail isn't connected, or its sign-in expired. Connect (or Reconnect) it in
+  Kbot Settings › Connectors. With **Unread since the last run**, the next run
+  also reads the emails that came in meanwhile.
+- **"Couldn't read Gmail: no internet connection."** Check your internet
+  connection, VPN or firewall. The next run tries again.
+- **"Couldn't read Gmail: …"** The rest of the line is one of the messages in
+  this list (for example "Google doesn't recognize this client. Import the JSON
+  again."); do what that message says.
+- **"Turn on the Gmail API in your Google Cloud project: https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=…"**
+  Open the link (it selects your project) and click **Enable**.
+- **"Gmail didn't accept the search: …"** The job's **Custom search** isn't
+  valid Gmail search syntax (Gmail's reason follows). Fix it in the job's
+  settings; **Gmail search help** lists the operators.
+- **"Gmail is busy right now. Try again in a minute."** Gmail limited Kbot's
+  requests. The next run tries again; for a job every few minutes, pick fewer
+  emails or a longer interval.
+- **"Type a Gmail search, or pick another option."** **Custom search** is
+  empty. Type a search, or pick another choice, then Save.
+- **"No emails matched, so the job didn't run."** **Run now** found no emails
+  for the job's choice. Scheduled runs skip silently in that case.
 
 ## Project layout
 

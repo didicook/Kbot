@@ -9,6 +9,7 @@ mod e2e_window;
 mod events;
 mod gmail;
 mod google;
+mod job_emails;
 mod memory;
 mod migrate;
 mod models;
@@ -203,6 +204,9 @@ pub fn run() {
             commands::e2e_gmail_thread,
             #[cfg(feature = "e2e")]
             commands::e2e_gmail_message,
+            // TASK-021: runs a job as the scheduler would; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_run_scheduled,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

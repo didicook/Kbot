@@ -15,9 +15,11 @@ use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::e2e_window;
 use crate::events;
+use crate::gmail::Access;
+use crate::job_emails::{self, JobEmails};
 use crate::memory::Rotation;
 use crate::models::{
-    AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
+    AgentConfig, AppSettings, Bot, Effort, GmailFeed, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
 };
 use crate::runs::Ticket;
 use crate::store::TurnMemory;
@@ -41,6 +43,9 @@ pub struct Outcome {
     pub stopped: bool,
     /// The CLI reported an error or quit unexpectedly.
     pub failed: bool,
+    /// The CLI never ran: a job whose emails matched nothing or couldn't be
+    /// read (TASK-021).
+    pub skipped: bool,
 }
 
 /// Appends a message to a bot's chat and tells the UI.
@@ -232,9 +237,9 @@ fn json_spec(
 }
 
 /// Whether a turn's result starts an after-turn compaction (TASK-005 T1):
-/// only a finished turn, not a stopped or failed one.
+/// only a finished turn, not a stopped, failed or skipped one.
 pub fn compacts_after(result: &Result<Outcome, String>) -> bool {
-    matches!(result, Ok(outcome) if !outcome.stopped && !outcome.failed)
+    matches!(result, Ok(outcome) if !outcome.stopped && !outcome.failed && !outcome.skipped)
 }
 
 /// Starts a run for `ticket.bot_id` in the background. A turn that finished
@@ -279,18 +284,37 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
     let bot_id = ticket.bot_id.as_str();
     let state = app.state::<AppState>();
     let bot = state.store.lock().unwrap().bot(bot_id)?;
+    // A job with a Gmail feed reads its emails first (TASK-021, decision J14):
+    // a skipped or failed read posts no header, rotates nothing, runs no CLI.
+    let mut emails: Option<(String, usize, i64)> = None;
+    if let (Trigger::Job { manual, .. }, Some(feed)) = (&trigger, bot.config.schedule.as_ref().and_then(|s| s.gmail.as_ref())) {
+        let read = read_job_emails(app, bot_id, feed);
+        let read = tokio::select! {
+            read = read => read,
+            () = ticket.cancel.notified() => {
+                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
+                return Ok(Outcome { stopped: true, ..Outcome::default() });
+            }
+        };
+        match read {
+            JobEmails::Failed(line) => {
+                post_gmail_error(app, &bot, line);
+                return Ok(Outcome { skipped: true, failed: true, ..Outcome::default() });
+            }
+            JobEmails::Empty { searched_at } => {
+                set_gmail_after(app, bot_id, searched_at);
+                if *manual {
+                    post(app, bot_id, MessageBody::System { text: job_emails::NO_EMAILS.into() });
+                }
+                return Ok(Outcome { skipped: true, ..Outcome::default() });
+            }
+            JobEmails::Ready { part, count, searched_at } => emails = Some((part, count, searched_at)),
+        }
+    }
     if let (Trigger::Job { manual, late }, Some(schedule)) = (&trigger, &bot.config.schedule) {
-        let (job, at) = match (schedule.every_minutes, schedule.date.is_some()) {
-            (Some(n), _) => (format!("Every {}", describe_every(n)), Local::now().format("%H:%M").to_string()),
-            (None, true) => ("Scheduled task".to_string(), schedule.time.clone()),
-            (None, false) => ("Daily job".to_string(), schedule.time.clone()),
-        };
-        let when = match (manual, late) {
-            (true, _) => "Run now".to_string(),
-            (false, Some(due)) => format!("Due {due}, running late"),
-            (false, None) => at,
-        };
-        post(app, bot_id, MessageBody::System { text: format!("{job} \u{b7} {when}") });
+        let now = Local::now().format("%H:%M").to_string();
+        let header = job_header(schedule, *manual, late.as_deref(), &now, emails.as_ref().map(|e| e.1));
+        post(app, bot_id, MessageBody::System { text: header });
     }
     let settings = app_settings(app);
     let provider = settings.provider_for(&bot.config);
@@ -319,7 +343,8 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
     };
     let resume = matches!(session, Session::Resume(_));
     let memory = turn_memory(app, &bot, provider, resume);
-    let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now()));
+    let part = emails.as_ref().map(|e| e.0.as_str());
+    let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now(), part));
     // Recorded as seen once the CLI takes the turn (`Event::Init`).
     let seen = memory.as_ref().map(|m| m.version);
     let mut spec = RunSpec {
@@ -401,7 +426,78 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         if job && !stopped {
             mark_unread(app, bot_id);
         }
-        return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
+        // "Since the last run" moves on only once a run got its emails and finished (J1).
+        if let Some(searched_at) = emails.as_ref().map(|e| e.2)
+            && !stopped
+            && !reply.failed
+        {
+            set_gmail_after(app, bot_id, searched_at);
+        }
+        return Ok(Outcome { text: reply.text, stopped, failed: reply.failed, skipped: false });
+    }
+}
+
+/// A job's first system line (A4): "Daily job · 08:00", "Every 30 min ·
+/// 10:30", "Scheduled task · Due today at 09:30, running late", "… · Run
+/// now", with " · 12 emails" when the run got emails. `now` is "HH:MM".
+fn job_header(schedule: &Schedule, manual: bool, late: Option<&str>, now: &str, emails: Option<usize>) -> String {
+    let (job, at) = match (schedule.every_minutes, schedule.date.is_some()) {
+        (Some(n), _) => (format!("Every {}", describe_every(n)), now.to_string()),
+        (None, true) => ("Scheduled task".to_string(), schedule.time.clone()),
+        (None, false) => ("Daily job".to_string(), schedule.time.clone()),
+    };
+    let when = match (manual, late) {
+        (true, _) => "Run now".to_string(),
+        (false, Some(due)) => format!("Due {due}, running late"),
+        (false, None) => at,
+    };
+    match emails {
+        Some(n) if n > 0 => format!("{job} \u{b7} {when} \u{b7} {}", job_emails::count_text(n)),
+        _ => format!("{job} \u{b7} {when}"),
+    }
+}
+
+/// Reads a job's emails with the app's Gmail reader (TASK-020). A watermark
+/// read error counts as never searched (logged).
+async fn read_job_emails(app: &AppHandle, bot_id: &str, feed: &GmailFeed) -> JobEmails {
+    let state = app.state::<AppState>();
+    let now_ms = Local::now().timestamp_millis();
+    let after = state
+        .store
+        .lock()
+        .unwrap()
+        .gmail_after(bot_id)
+        .inspect_err(|e| eprintln!("gmail {bot_id}: couldn't read when the job last searched: {e}"))
+        .ok()
+        .flatten();
+    let on_change = {
+        let app = app.clone();
+        move || events::connectors_changed(&app)
+    };
+    let access = Access { store: &state.store, google: &state.google, on_change: &on_change };
+    let (access, gmail) = (&access, &state.gmail);
+    job_emails::fetch(feed, after, now_ms, |q: String, max| async move { gmail.recent(access, &q, max).await }).await
+}
+
+/// Posts a Gmail error line (A5), with a notification if the job notifies
+/// and the unread mark, unless the chat's latest message is the same line
+/// (decision J2).
+fn post_gmail_error(app: &AppHandle, bot: &Bot, line: String) {
+    let last = app.state::<AppState>().store.lock().unwrap().last_message(&bot.id);
+    let last = last.inspect_err(|e| eprintln!("gmail {}: couldn't read the last message: {e}", bot.id)).ok().flatten();
+    if job_emails::is_repeat(last.as_ref(), &line) {
+        return;
+    }
+    post(app, &bot.id, MessageBody::System { text: line.clone() });
+    if bot.config.schedule.as_ref().is_some_and(|s| s.notify) {
+        notify(app, &bot.name, line);
+    }
+    mark_unread(app, &bot.id);
+}
+
+fn set_gmail_after(app: &AppHandle, bot_id: &str, searched_at: i64) {
+    if let Err(e) = app.state::<AppState>().store.lock().unwrap().set_gmail_after(bot_id, Some(searched_at)) {
+        eprintln!("gmail {bot_id}: saving when the job searched failed: {e}");
     }
 }
 
@@ -910,8 +1006,9 @@ pub fn system_prompt(bot: &Bot, memory_block: &str) -> String {
     s
 }
 
-/// The text sent to Claude for one turn.
-pub fn prompt<Tz: TimeZone>(trigger: &Trigger, config: &AgentConfig, now: DateTime<Tz>) -> String
+/// The text sent to Claude for one turn. A job's `emails` (its prompt part,
+/// TASK-021) follow its task after one blank line; never in the system prompt.
+pub fn prompt<Tz: TimeZone>(trigger: &Trigger, config: &AgentConfig, now: DateTime<Tz>, emails: Option<&str>) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -934,7 +1031,10 @@ where
             }
         }
     };
-    format!("{time}\n\n{body}")
+    match emails {
+        Some(part) => format!("{time}\n\n{body}\n\n{part}"),
+        None => format!("{time}\n\n{body}"),
+    }
 }
 
 /// "15 min", "1 hour", "2 hours" or "90 min".
@@ -1384,7 +1484,7 @@ mod tests {
     #[test]
     fn memory_update_goes_in_front_of_the_prompt() {
         let now = FixedOffset::east_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 11, 14, 5, 0).unwrap();
-        let p = prompt(&Trigger::UserMessage("the user's message".into()), &AgentConfig::default(), now);
+        let p = prompt(&Trigger::UserMessage("the user's message".into()), &AgentConfig::default(), now, None);
         assert_eq!(with_memory_update(None, p.clone()), p);
         let update = "<memory_update>\nThe user cleared what you remember. Don't rely on the earlier # Memory section any more.\n</memory_update>";
         assert_eq!(
@@ -1417,13 +1517,79 @@ mod tests {
             schedule: Some(Schedule { task: "Brief me".into(), ..Schedule::default() }),
             ..AgentConfig::default()
         };
-        let p = prompt(&Trigger::Job { manual: false, late: None }, &config, now);
+        let p = prompt(&Trigger::Job { manual: false, late: None }, &config, now, None);
         assert!(p.starts_with("[Monday, October 26, 2026, 08:00 (UTC+07:00)]"));
         assert!(p.contains("It's time for your daily job"));
         assert!(p.ends_with("Brief me"));
         let late = Trigger::Job { manual: false, late: Some("yesterday at 09:30".into()) };
-        assert!(prompt(&late, &config, now).contains("Your daily job was due yesterday at 09:30 and is running late."));
-        assert!(prompt(&Trigger::UserMessage("hi".into()), &config, now).ends_with("\n\nhi"));
+        assert!(prompt(&late, &config, now, None).contains("Your daily job was due yesterday at 09:30 and is running late."));
+        assert!(prompt(&Trigger::UserMessage("hi".into()), &config, now, None).ends_with("\n\nhi"));
+    }
+
+    /// TASK-021 U8: the job's first line, with the email count (A4).
+    #[test]
+    fn header_with_count() {
+        let daily = Schedule::default();
+        let interval = Schedule { every_minutes: Some(30), ..Schedule::default() };
+        let dated = Schedule { time: "09:30".into(), ..Schedule::on_date(chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()) };
+        let h = |s: &Schedule, manual: bool, late: Option<&str>, n: Option<usize>| job_header(s, manual, late, "10:30", n);
+        // No feed: today's lines.
+        assert_eq!(h(&daily, false, None, None), "Daily job \u{b7} 08:00");
+        assert_eq!(h(&daily, true, None, None), "Daily job \u{b7} Run now");
+        assert_eq!(h(&interval, false, None, None), "Every 30 min \u{b7} 10:30");
+        assert_eq!(h(&dated, false, None, None), "Scheduled task \u{b7} 09:30");
+        assert_eq!(h(&dated, false, Some("today at 09:30"), None), "Scheduled task \u{b7} Due today at 09:30, running late");
+        // With emails.
+        assert_eq!(h(&daily, false, None, Some(12)), "Daily job · 08:00 · 12 emails");
+        assert_eq!(h(&daily, true, None, Some(3)), "Daily job · Run now · 3 emails");
+        assert_eq!(h(&interval, false, None, Some(1)), "Every 30 min · 10:30 · 1 email");
+        assert_eq!(h(&dated, false, None, Some(5)), "Scheduled task · 09:30 · 5 emails");
+        assert_eq!(h(&dated, false, Some("today at 09:30"), Some(2)), "Scheduled task · Due today at 09:30, running late · 2 emails");
+        assert_eq!(h(&interval, true, None, Some(1)), "Every 30 min · Run now · 1 email");
+        assert_eq!(h(&daily, false, None, Some(0)), "Daily job · 08:00", "no count for 0");
+    }
+
+    /// TASK-021 U9: the emails follow the task in the turn prompt; the
+    /// system prompt never has them and doesn't change with the feed (AC-8).
+    #[test]
+    fn prompt_with_emails() {
+        let now = FixedOffset::east_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 19, 8, 0, 0).unwrap();
+        let feed = crate::models::GmailFeed::default();
+        let with_feed = AgentConfig {
+            schedule: Some(Schedule { task: "Summarize my inbox".into(), gmail: Some(feed), ..Schedule::default() }),
+            ..AgentConfig::default()
+        };
+        let part = "Emails for this run, newest first (Gmail search: is:unread after:1):\n\n<emails>\nx\n</emails>";
+        let job = Trigger::Job { manual: false, late: None };
+        let p = prompt(&job, &with_feed, now, Some(part));
+        assert!(p.ends_with(&format!("Summarize my inbox\n\n{part}")), "{p}");
+        assert_eq!(p, format!("{}\n\n{part}", prompt(&job, &with_feed, now, None)));
+        // Without emails the prompt is exactly today's.
+        assert_eq!(
+            prompt(&job, &with_feed, now, None),
+            "[Saturday, December 19, 2026, 08:00 (UTC+07:00)]\n\nIt's time for your daily job. Do it now and post the result.\n\nSummarize my inbox"
+        );
+        // The same prompt on every provider: it is built before the provider is picked.
+        let without_feed =
+            AgentConfig { schedule: Some(Schedule { gmail: None, ..with_feed.schedule.clone().unwrap() }), ..with_feed.clone() };
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let config = AgentConfig { provider: Some(provider), ..with_feed.clone() };
+            assert_eq!(prompt(&job, &config, now, Some(part)), p, "{provider:?}");
+            let sys = system_prompt(&bot(config.clone()), "");
+            assert!(!sys.contains("<emails>") && !sys.contains(crate::gmail::UNTRUSTED_NOTICE), "{provider:?}");
+            let plain = AgentConfig { provider: Some(provider), ..without_feed.clone() };
+            assert_eq!(sys, system_prompt(&bot(plain), ""), "{provider:?}");
+        }
+    }
+
+    /// TASK-021 U10: a skipped job run never folds the chat into memory.
+    #[test]
+    fn compacts_after_skips() {
+        assert!(compacts_after(&Ok(Outcome::default())));
+        assert!(!compacts_after(&Ok(Outcome { skipped: true, ..Outcome::default() })));
+        assert!(!compacts_after(&Ok(Outcome { skipped: true, failed: true, ..Outcome::default() })));
+        assert!(!compacts_after(&Ok(Outcome { stopped: true, ..Outcome::default() })));
+        assert!(!compacts_after(&Err("x".into())));
     }
 
     #[test]

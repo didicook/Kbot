@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
 import { mergeUntouchedAi } from "../lib/botAi";
+import { feedValid } from "../lib/gmailFeed";
 import { useAppSettings } from "../lib/hooks";
 import {
   type AgentConfig,
@@ -24,6 +25,7 @@ import {
   validEvery,
 } from "./fields";
 import { CloseIcon } from "./Icons";
+import { JobEmails } from "./JobEmails";
 
 const KINDS = ["Daily", "Interval", "On a date"] as const;
 
@@ -184,6 +186,13 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
                 onChange={(e) => setSchedule({ task: e.target.value })}
                 className={textArea}
               />
+              {/* Keyed so a reset draft starts the choice over (TASK-021). */}
+              <JobEmails
+                key={`${bot.id}:${JSON.stringify(bot.config.schedule?.gmail ?? null)}`}
+                name={`job-${bot.id}`}
+                feed={schedule.gmail ?? null}
+                onChange={(gmail) => setSchedule({ gmail })}
+              />
               {bot.lastRunAt && (
                 <p className="text-[12px] text-hint">Last run: {new Date(bot.lastRunAt).toLocaleString()}</p>
               )}
@@ -245,7 +254,8 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
             !dirty ||
             busy ||
             (schedule?.everyMinutes != null && !validEvery(schedule.everyMinutes)) ||
-            schedule?.date === ""
+            schedule?.date === "" ||
+            !feedValid(schedule?.gmail ?? null)
           }
           onClick={() => void act(save)}
           className={primaryButton}

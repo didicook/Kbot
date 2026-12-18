@@ -55,6 +55,27 @@ export const googleError = (code: string) => `Google returned an error: ${code}`
 /** The browser page after a successful sign-in. */
 export const SUCCESS_TEXT = "Kbot is connected. You can close this tab.";
 
+// TASK-021: scheduled jobs with emails (mirrored from job_emails.rs, gmail.rs
+// and models.rs). A Gmail error is one system line; the job doesn't run.
+
+/** Gmail isn't connected (or Sign-in expired) when a job reads its emails. */
+export const JOB_NOT_CONNECTED = "Couldn't read Gmail: connect it again in Kbot Settings › Connectors.";
+/** No connection, DNS failure or timeout while a job reads its emails. */
+export const JOB_OFFLINE = "Couldn't read Gmail: no internet connection.";
+/** Every other job read error: the reader's own text after the prefix. */
+export const jobGmailError = (reason: string) => `Couldn't read Gmail: ${reason}`;
+/** The reader's text when the Gmail API is off in the user's project (TASK-020 R14). */
+export const gmailApiOffFor = (project: string) =>
+  `Turn on the Gmail API in your Google Cloud project: https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=${project}`;
+/** Gmail refused a job's custom search; Gmail's own message. */
+export const badSearch = (message: string) => `Gmail didn't accept the search: ${message}`;
+/** Still rate-limited after the reader's retries (TASK-020 R14). */
+export const GMAIL_BUSY = "Gmail is busy right now. Try again in a minute.";
+/** Saving a job whose custom search is empty. */
+export const EMPTY_SEARCH = "Type a Gmail search, or pick another option.";
+/** "Run now" on a job whose emails matched nothing (scheduled runs stay silent). */
+export const NO_EMAILS_MATCHED = "No emails matched, so the job didn't run.";
+
 /** Client files over this many bytes are refused (E1). */
 export const MAX_CLIENT_FILE = 64 * 1024;
 

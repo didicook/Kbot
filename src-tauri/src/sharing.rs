@@ -549,6 +549,38 @@ mod tests {
         assert!(store.teams().is_empty());
     }
 
+    /// TASK-021 U16: a job's emails travel with the bot (never a Google
+    /// client or token); an empty custom search in a file is refused.
+    #[test]
+    fn sharing_keeps_feed() {
+        use crate::models::GmailFeed;
+        let mut store = store();
+        let feed = GmailFeed { query: "is:unread".into(), since_last_run: true, max: 50 };
+        let mut scout = agent("Scout");
+        scout.config.schedule.as_mut().unwrap().gmail = Some(feed.clone());
+        let file = KbotFile::new(Content::Agent { agent: scout }, "1.0.5");
+        let id = import(&mut store, &file, here).unwrap().id;
+        assert_eq!(store.bot(&id).unwrap().config.schedule.unwrap().gmail, Some(feed.clone()));
+
+        let json = export_bot(&store.bot(&id).unwrap(), &store.tags(), "1.0.5").to_json();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["agent"]["config"]["schedule"]["gmail"],
+            serde_json::json!({"query": "is:unread", "sinceLastRun": true, "max": 50})
+        );
+        assert!(!json.contains("gmailAfter") && !json.contains("gmail_after"), "the watermark stays home");
+        let again = import(&mut store, &KbotFile::parse(&json).unwrap(), here).unwrap().id;
+        assert_eq!(store.bot(&again).unwrap().config.schedule.unwrap().gmail, Some(feed));
+        assert_eq!(store.gmail_after(&again), Ok(None), "an imported job starts from the last 24 hours");
+
+        let mut broken = agent("Sorter");
+        broken.config.schedule.as_mut().unwrap().gmail = Some(GmailFeed { query: "  ".into(), since_last_run: false, max: 25 });
+        let file = KbotFile::new(Content::Agent { agent: broken }, "1.0.5");
+        let before = store.bots().len();
+        assert_eq!(import(&mut store, &file, here).unwrap_err(), "Sorter's schedule: Type a Gmail search, or pick another option.");
+        assert_eq!(store.bots().len(), before);
+    }
+
     #[test]
     fn exports_never_contain_memory() {
         let mut store = store();

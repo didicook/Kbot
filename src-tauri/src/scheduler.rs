@@ -15,7 +15,7 @@ use chrono::{DateTime, Datelike, Local, Months, NaiveTime, TimeZone};
 use tauri::{AppHandle, Manager};
 
 use crate::agent::{self, Trigger};
-use crate::models::{Schedule, Weekday};
+use crate::models::{Bot, Schedule, Weekday};
 use crate::AppState;
 
 const TICK: Duration = Duration::from_secs(30);
@@ -58,16 +58,25 @@ fn run_due(app: &AppHandle, started_at: i64, armed: &mut Armed) {
         if !due {
             continue;
         }
-        // Busy (e.g. the user is chatting): try again on the next tick.
-        let Some(ticket) = state.runs.start(app, &bot.id) else { continue };
-        // Marked before the run starts, so a slow run isn't started twice.
-        if let Err(e) = state.store.lock().unwrap().set_last_run_at(&bot.id, now.timestamp_millis()) {
-            eprintln!("saving last run of {} failed: {e}", bot.id);
-            continue;
-        }
-        let late = late_run(schedule, now).map(|due| describe_late(due, now));
-        agent::spawn(app.clone(), ticket, Trigger::Job { manual: false, late });
+        start_job(app, &bot, now);
     }
+}
+
+/// Starts `bot`'s scheduled job now, as a scheduled run (not "Run now").
+/// `false` when the bot is busy (e.g. the user is chatting: the scheduler
+/// tries again on the next tick), has no job, or its last run couldn't be saved.
+pub fn start_job(app: &AppHandle, bot: &Bot, now: DateTime<Local>) -> bool {
+    let state = app.state::<AppState>();
+    let Some(schedule) = &bot.config.schedule else { return false };
+    let Some(ticket) = state.runs.start(app, &bot.id) else { return false };
+    // Marked before the run starts, so a slow run isn't started twice.
+    if let Err(e) = state.store.lock().unwrap().set_last_run_at(&bot.id, now.timestamp_millis()) {
+        eprintln!("saving last run of {} failed: {e}", bot.id);
+        return false;
+    }
+    let late = late_run(schedule, now).map(|due| describe_late(due, now));
+    agent::spawn(app.clone(), ticket, Trigger::Job { manual: false, late });
+    true
 }
 
 /// When a daily job runs on `now`'s date, if it runs that day.

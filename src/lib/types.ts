@@ -337,6 +337,18 @@ export interface Schedule {
   monthly: boolean;
   task: string;
   notify: boolean;
+  /** Emails read before each run and added to its prompt (TASK-021); null = off. */
+  gmail: GmailFeed | null;
+}
+
+/** Mirrors `models::GmailFeed` (TASK-021, A.8): saved in the bot's config. */
+export interface GmailFeed {
+  /** Gmail search text: "is:unread", "newer_than:1d" or the user's own. */
+  query: string;
+  /** Adds `after:<last search>` (first run: the last 24 hours). */
+  sinceLastRun: boolean;
+  /** Emails per run, newest first (10 / 25 / 50 / 100 in the panel). */
+  max: number;
 }
 
 export interface AgentConfig {
@@ -489,6 +501,7 @@ export const DEFAULT_SCHEDULE: Schedule = {
   monthly: false,
   task: "",
   notify: true,
+  gmail: null,
 };
 
 /** Mirrors `Schedule::MIN_EVERY`, `MAX_EVERY` and `DEFAULT_EVERY`. */
@@ -674,5 +687,8 @@ export interface ConnectResult {
   status: ConnectorStatus;
 }
 
-/** A help link of the Connectors screen (TASK-019): a fixed README section. */
-export type HelpTopic = "setup" | "publish";
+/**
+ * A help link of the Connectors screen (TASK-019): a fixed README section;
+ * `search` is Google's Gmail search help (TASK-021).
+ */
+export type HelpTopic = "setup" | "publish" | "search";

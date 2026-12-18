@@ -18,8 +18,9 @@
 //! - Errors (plan A6): exact texts; none ever holds a token, a client secret
 //!   or an email's content.
 
-// TASK-021 adds the first release caller; until then only tests and the e2e
-// commands use the reader (same reason as `access_token`'s allow).
+// Scheduled jobs (TASK-021) call `recent` and `render_emails` in release
+// builds; `search`, `thread`, `message` and `labels` wait for the bots' Gmail
+// tools (TASK-022), so the allow stays until then.
 #![cfg_attr(not(any(test, feature = "e2e")), allow(dead_code))]
 
 use std::fmt;
