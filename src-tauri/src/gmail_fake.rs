@@ -1,6 +1,6 @@
 //! A fake Google for unit tests (TASK-020, shared with TASK-022): Gmail's
 //! REST API under `/gmail/v1/users/me` and `/token`, on 127.0.0.1. Routes,
-//! failures and a delay are set per test; every request is logged.
+//! failures, a delay and holds are set per test; every request is logged.
 //!
 //! Moved here from `gmail::tests` so the Gmail reader's and the MCP server's
 //! tests use the same fake.
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::connectors::GMAIL;
 use crate::google::{self, CLIENT_KEY, ClientSecret, Endpoints, Google, MemoryStore, SCOPE, SavedToken, TOKEN_KEY};
@@ -63,6 +64,8 @@ pub(crate) struct Fake {
     pub(crate) token: Mutex<(u16, String)>,
     pub(crate) in_flight: AtomicUsize,
     pub(crate) max_in_flight: AtomicUsize,
+    /// Full path → a gate its requests wait at until `release` (TASK-022).
+    pub(crate) holds: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl Fake {
@@ -77,6 +80,7 @@ impl Fake {
             token: Mutex::new((200, format!(r#"{{"access_token":"{ACCESS}","expires_in":3599,"scope":"{SCOPE}"}}"#))),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            holds: Mutex::default(),
         });
         let server = fake.clone();
         tokio::spawn(async move {
@@ -97,6 +101,19 @@ impl Fake {
     /// Requests to `path` (under `/gmail/v1/users/me`) fail, `times` times or always.
     pub(crate) fn fail(&self, path: &str, status: u16, body: &str, times: Option<usize>) {
         *self.fail.lock().unwrap() = Some(Fail { path: format!("{ME}{path}"), status, body: body.into(), remaining: times });
+    }
+
+    /// Requests to `path` (under `/gmail/v1/users/me`) are logged and counted
+    /// in flight, then wait without an answer until `release(path)`.
+    pub(crate) fn hold(&self, path: &str) {
+        self.holds.lock().unwrap().insert(format!("{ME}{path}"), Arc::new(Semaphore::new(0)));
+    }
+
+    /// Held requests to `path` (and later ones) get their answer.
+    pub(crate) fn release(&self, path: &str) {
+        if let Some(gate) = self.holds.lock().unwrap().get(&format!("{ME}{path}")) {
+            gate.close();
+        }
     }
 
     pub(crate) fn log(&self) -> Vec<Seen> {
@@ -174,6 +191,11 @@ impl Fake {
         let delay = *self.delay.lock().unwrap();
         if gmail && !delay.is_zero() {
             tokio::time::sleep(delay).await;
+        }
+        let gate = self.holds.lock().unwrap().get(&path).cloned();
+        if let Some(gate) = gate {
+            // Closed by `release`: every waiting request goes on.
+            let _ = gate.acquire().await;
         }
         let (status, body) = self.answer(&path, &query);
         let response = format!(

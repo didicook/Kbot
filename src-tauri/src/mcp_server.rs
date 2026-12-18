@@ -827,6 +827,117 @@ mod tests {
         assert_eq!(grant.take(&["meanwhile"], grant.kind.email_limit()).kept, 1);
     }
 
+    /// Waits (at most 5 s) until `done` is true.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    // G-22: the bot is deleted while its run is still live.
+    #[tokio::test]
+    async fn bot_deleted_mid_run() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.route_plain("m-one", "Hello from one.");
+        let (secret, grant) = d.run(BOT, RunKind::Chat);
+        let one = d.call(&grant, message("m-one")).await.unwrap();
+        assert!(one.contains("Hello from one."), "{one}");
+        assert_eq!(grant.used(), 1);
+        let before = d.gmail_requests();
+        assert!(before > 0);
+        d.0.store.lock().unwrap().delete_bot(BOT).unwrap();
+        // The run's secret still names the same live grant.
+        let live = d.0.runs.grant(&secret).expect("the run is still live");
+        assert!(Arc::ptr_eq(&live, &grant));
+        for tool in [search("", None, None), thread("t1", 0), message("m-one"), message("m-plain"), ToolCall::Labels] {
+            assert_eq!(d.call(&live, tool).await, Err(OFF.to_string()));
+        }
+        assert_eq!(d.gmail_requests(), before, "no Gmail request once the bot is gone");
+        assert_eq!(grant.used(), 1);
+    }
+
+    // G-24: two reads at 49 both pass the check and reach Gmail before either
+    // finishes; only one email fits.
+    #[tokio::test]
+    async fn concurrent_reads_at_limit() {
+        let d = TestDeps::new().await;
+        let in_flight = || d.fake().in_flight.load(Ordering::SeqCst);
+
+        // Two messages, answered at the same moment.
+        d.route_plain("m-a", "Email A.");
+        d.route_plain("m-b", "Email B.");
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        read(&grant, 49);
+        d.fake().hold("/messages/m-a");
+        d.fake().hold("/messages/m-b");
+        let (a, b, ()) = tokio::join!(d.call(&grant, message("m-a")), d.call(&grant, message("m-b")), async {
+            until("both reads at Gmail", || in_flight() == 2).await;
+            assert_eq!(grant.used(), 49, "nothing counted while Gmail answers");
+            d.fake().release("/messages/m-a");
+            d.fake().release("/messages/m-b");
+        });
+        assert_eq!(d.fake().max_in_flight.load(Ordering::SeqCst), 2);
+        let (shown, other, answer, error) = match (a, b) {
+            (Ok(answer), Err(error)) => ("m-a", "m-b", answer, error),
+            (Err(error), Ok(answer)) => ("m-b", "m-a", answer, error),
+            other => panic!("expected one email and one Limit error, got {other:?}"),
+        };
+        assert_eq!(error, limit_reached(50));
+        assert_eq!(answer.matches("<email ").count(), 1);
+        assert!(answer.contains(&format!("<email id=\"{shown}\"")), "{answer}");
+        assert_eq!(grant.used(), 50);
+        // The email shown is the one counted: re-reading it is free, the other still doesn't fit.
+        assert_eq!(grant.take(&[shown], 50).kept, 1);
+        assert_eq!(grant.take(&[other], 50).kept, 0);
+        assert_eq!(grant.used(), 50);
+
+        // A thread and a message at 49, each finishing first in turn.
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        for thread_first in [true, false] {
+            until("earlier reads done", || in_flight() == 0).await;
+            let id = if thread_first { "m-c" } else { "m-d" };
+            let message_path = format!("/messages/{id}");
+            d.route_plain(id, "Email C or D.");
+            let (_, grant) = d.run(BOT, RunKind::Chat);
+            read(&grant, 49);
+            d.fake().hold("/threads/t-chain");
+            d.fake().hold(&message_path);
+            let (first, second) =
+                if thread_first { ("/threads/t-chain", message_path.as_str()) } else { (message_path.as_str(), "/threads/t-chain") };
+            let (t, m, ()) = tokio::join!(d.call(&grant, thread("t-chain", 0)), d.call(&grant, message(id)), async {
+                until("both reads at Gmail", || in_flight() == 2).await;
+                assert_eq!(grant.used(), 49);
+                d.fake().release(first);
+                until("the first read counted", || grant.used() == 50).await;
+                d.fake().release(second);
+            });
+            if thread_first {
+                // The thread shows its newest email and the Limit line; the message gets the Limit error.
+                let t = t.unwrap();
+                assert_eq!(t.matches("<email ").count(), 1, "{t}");
+                assert!(t.contains("<email id=\"m-chain-4\""), "{t}");
+                assert!(
+                    t.ends_with(&format!(
+                        "[3 older messages in this thread are not shown. Read them with offset 1.]\n</emails>\n{}",
+                        limit_reached(50)
+                    )),
+                    "{t}"
+                );
+                assert_eq!(m, Err(limit_reached(50)));
+            } else {
+                // The message is shown; the thread has no room left and answers only the Limit error.
+                let m = m.unwrap();
+                assert!(m.contains(&format!("<email id=\"{id}\"")), "{m}");
+                assert_eq!(t, Err(limit_reached(50)));
+            }
+            assert_eq!(grant.used(), 50);
+        }
+    }
+
     // M9 (AC-6, AC-7)
     #[tokio::test]
     async fn reader_errors_pass_through() {
