@@ -17,6 +17,8 @@
 //! and is owed: the next change retries it first and fails while it can't.
 
 use std::future::Future;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -198,6 +200,50 @@ pub async fn import(store: &Mutex<Store>, google: &Google, json: &str, on_change
     }
     on_change();
     row(store)?.ok_or_else(|| GoogleError::Database("unknown connector gmail".into()))
+}
+
+/// Reads a picked client file (TASK-019 B2): at most `MAX_CLIENT_FILE`
+/// bytes of UTF-8. Too big, not UTF-8 or unreadable all mean "pick the right
+/// JSON" (decision U3): `NotAClient`. The text is never logged.
+pub fn read_client_file(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path).map_err(|_| GoogleError::NotAClient)?;
+    let mut bytes = Vec::new();
+    file.take(google::MAX_CLIENT_FILE as u64 + 1).read_to_end(&mut bytes).map_err(|_| GoogleError::NotAClient)?;
+    if bytes.len() > google::MAX_CLIENT_FILE {
+        return Err(GoogleError::NotAClient);
+    }
+    String::from_utf8(bytes).map_err(|_| GoogleError::NotAClient)
+}
+
+/// `import_google_client_file` once a file is picked: reads it, then imports
+/// it exactly like `import_google_client`. The client secret stays in Rust
+/// (decision U1).
+pub async fn import_file(store: &Mutex<Store>, google: &Google, path: &Path, on_change: &(dyn Fn() + Send + Sync)) -> Result<Connector> {
+    let path = path.to_path_buf();
+    let text = tokio::task::spawn_blocking(move || read_client_file(&path)).await.map_err(|_| GoogleError::NotAClient)??;
+    import(store, google, &text, on_change).await
+}
+
+/// "How to set it up": the README's Gmail section.
+pub const HELP_SETUP_URL: &str = "https://github.com/didicook/Kbot#connect-gmail";
+/// "See the README.": publishing the app so the sign-in stops expiring.
+pub const HELP_PUBLISH_URL: &str = "https://github.com/didicook/Kbot#publish-your-app";
+pub const UNKNOWN_HELP_TOPIC: &str = "Unknown help topic";
+
+/// The README address of a help topic. Only these two exist, so the webview
+/// can't make Kbot open any other URL (R5, decision U2).
+pub fn help_url(topic: &str) -> std::result::Result<&'static str, String> {
+    match topic {
+        "setup" => Ok(HELP_SETUP_URL),
+        "publish" => Ok(HELP_PUBLISH_URL),
+        _ => Err(UNKNOWN_HELP_TOPIC.to_string()),
+    }
+}
+
+/// `open_connector_help`: opens a help topic in the system browser.
+pub fn open_help(google: &Google, topic: &str) -> std::result::Result<(), String> {
+    let url = help_url(topic)?;
+    Ok(google.open_url(url)?)
 }
 
 /// `cancel_connect`: whether a sign-in was waiting.
@@ -2171,5 +2217,100 @@ mod tests {
         h.import().await.unwrap();
         assert_eq!(recover(&h.store, &h.google, &h.on_change()).await, Ok(false));
         assert_eq!(h.changes(), 1, "only the import");
+    }
+
+    // --- TASK-019: the picked client file and the help links ----------------
+
+    /// A fresh, empty temp folder for one test.
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kbot-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_client_file_reads_a_client_and_refuses_the_rest() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/google/desktop.json");
+        assert_eq!(read_client_file(&fixture).as_deref(), Ok(DESKTOP));
+
+        let dir = temp_dir();
+        // Exactly the limit is read (parse_client then decides); one byte more isn't.
+        let pad = google::MAX_CLIENT_FILE - DESKTOP.len() - r#""pad":"","#.len();
+        let exact = DESKTOP.replacen('{', &format!(r#"{{"pad":"{}","#, "x".repeat(pad)), 1);
+        assert_eq!(exact.len(), google::MAX_CLIENT_FILE);
+        let file = dir.join("exact.json");
+        std::fs::write(&file, &exact).unwrap();
+        let text = read_client_file(&file).unwrap();
+        assert_eq!(text, exact);
+        assert_eq!(google::parse_client(&text).unwrap().project_id, "my-kbot-123");
+
+        let big = dir.join("big.json");
+        std::fs::write(&big, format!("{exact} ")).unwrap();
+        assert_eq!(read_client_file(&big), Err(GoogleError::NotAClient), "over the limit");
+
+        let binary = dir.join("binary.json");
+        std::fs::write(&binary, [b'{', 0xff, 0xfe, b'}']).unwrap();
+        assert_eq!(read_client_file(&binary), Err(GoogleError::NotAClient), "not UTF-8");
+
+        assert_eq!(read_client_file(&dir.join("missing.json")), Err(GoogleError::NotAClient), "missing");
+        assert_eq!(read_client_file(&dir), Err(GoogleError::NotAClient), "a folder");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_file_imports_like_import_google_client() {
+        let h = Harness::new(Browser::Nothing).await;
+        let dir = temp_dir();
+        let file = dir.join("client.json");
+        std::fs::write(&file, DESKTOP).unwrap();
+        let row = import_file(&h.store, &h.google, &file, &h.on_change()).await.unwrap();
+        assert_eq!(row.status, ConnectorStatus::ClientOnly);
+        assert_eq!(row.project_id, "my-kbot-123");
+        assert_eq!(h.row(), Some(row));
+        assert_eq!(h.changes(), 1);
+        let saved: ClientSecret = serde_json::from_str(&h.secrets.value(CLIENT_KEY).unwrap()).unwrap();
+        assert_eq!(saved.client_secret, SECRET);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_file_refusals_change_nothing() {
+        let h = Harness::new(Browser::Nothing).await;
+        let dir = temp_dir();
+        let web = dir.join("web.json");
+        std::fs::write(&web, include_str!("fixtures/google/web.json")).unwrap();
+        assert_eq!(import_file(&h.store, &h.google, &web, &h.on_change()).await, Err(GoogleError::WebClient));
+        assert_eq!(import_file(&h.store, &h.google, &dir.join("gone.json"), &h.on_change()).await, Err(GoogleError::NotAClient));
+        assert_eq!(h.saved(), (None, None, None));
+        assert_eq!(h.changes(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn help_url_knows_only_two_topics() {
+        assert_eq!(help_url("setup"), Ok("https://github.com/didicook/Kbot#connect-gmail"));
+        assert_eq!(help_url("publish"), Ok("https://github.com/didicook/Kbot#publish-your-app"));
+        for topic in ["", "https://evil.example", "SETUP", " setup", "publish "] {
+            assert_eq!(help_url(topic), Err("Unknown help topic".to_string()), "{topic:?}");
+        }
+    }
+
+    #[test]
+    fn open_help_opens_only_the_fixed_url() {
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = opened.clone();
+        let opener: google::Opener = Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            Ok(())
+        });
+        let google = Google::new(Endpoints::google(), Arc::new(MemoryStore::default()), opener);
+        assert_eq!(open_help(&google, "setup"), Ok(()));
+        assert_eq!(open_help(&google, "publish"), Ok(()));
+        assert_eq!(open_help(&google, "https://evil.example"), Err("Unknown help topic".to_string()));
+        assert_eq!(*opened.lock().unwrap(), [HELP_SETUP_URL, HELP_PUBLISH_URL]);
+
+        let failing: google::Opener = Arc::new(|_: &str| Err("no browser".to_string()));
+        let google = Google::new(Endpoints::google(), Arc::new(MemoryStore::default()), failing);
+        assert_eq!(open_help(&google, "setup"), Err("Couldn't open your browser: no browser".to_string()));
     }
 }

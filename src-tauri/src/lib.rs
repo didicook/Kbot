@@ -183,6 +183,8 @@ pub fn run() {
             commands::remember,
             commands::connectors,
             commands::import_google_client,
+            commands::import_google_client_file,
+            commands::open_connector_help,
             commands::connect_gmail,
             commands::cancel_connect,
             commands::disconnect_gmail,

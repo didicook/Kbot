@@ -1351,6 +1351,51 @@ pub async fn import_google_client(app: AppHandle, state: State<'_, AppState>, js
     Ok(crate::connectors::import(&state.store, &state.google, &json, &connectors_changed(&app)).await?)
 }
 
+/// "Import client JSON…" / "Change…" (TASK-019, decision U1): picks a file
+/// in the native dialog and imports it, so the client secret never passes
+/// through the webview. `None` when the dialog was closed without a file.
+#[tauri::command]
+pub async fn import_google_client_file(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> CmdResult<Option<Connector>> {
+    let Some(path) = pick_client_file(&window).await? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::connectors::import_file(&state.store, &state.google, &path, &connectors_changed(&app)).await?))
+}
+
+/// The native file dialog, limited to `.json`. Callback based: never blocks
+/// the main thread.
+#[cfg(not(feature = "e2e"))]
+async fn pick_client_file(window: &tauri::WebviewWindow) -> CmdResult<Option<std::path::PathBuf>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window.dialog().file().set_title("Import Google client").add_filter("Google client JSON", &["json"]).set_parent(window).pick_file(
+        move |file| {
+            let _ = tx.send(file);
+        },
+    );
+    match rx.await {
+        Ok(Some(file)) => file.into_path().map(Some).map_err(|_| crate::google::NOT_A_CLIENT.to_string()),
+        _ => Ok(None),
+    }
+}
+
+/// e2e builds never open a dialog: `KBOT_E2E_PICK_FILE` is the pick.
+#[cfg(feature = "e2e")]
+async fn pick_client_file(_window: &tauri::WebviewWindow) -> CmdResult<Option<std::path::PathBuf>> {
+    Ok(crate::e2e_faults::picked_client_file())
+}
+
+/// "How to set it up" / "See the README.": opens one of two fixed README
+/// addresses in the system browser (`setup`, `publish`).
+#[tauri::command]
+pub fn open_connector_help(state: State<AppState>, topic: String) -> CmdResult<()> {
+    crate::connectors::open_help(&state.google, &topic)
+}
+
 /// Signs in to Gmail in the system browser; resolves when it ends.
 #[tauri::command]
 pub async fn connect_gmail(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ConnectResult> {

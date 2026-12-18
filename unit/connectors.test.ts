@@ -8,22 +8,29 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
   ACCESS_DENIED,
+  browserFailed,
   CANCELLED,
   GMAIL_API_OFF,
   GMAIL_SCOPE,
   googleError,
   INVALID_CLIENT,
+  keychainRead,
   keychainRemove,
   keychainSave,
   MAX_CLIENT_FILE,
   NO_CLIENT,
   NO_GMAIL_SCOPE,
   NOT_A_CLIENT,
+  NOT_CONNECTED,
   OFFLINE,
   parseGoogleClient,
+  PUBLISH_HINT,
+  RECONNECT,
+  SIGN_IN_EXPIRED,
   STATE_MISMATCH,
   SUCCESS_TEXT,
   TIMED_OUT,
+  undoFailed,
   WEB_CLIENT,
 } from "../src/lib/connectors.ts";
 
@@ -92,6 +99,19 @@ describe("messages", () => {
     assert.equal(GMAIL_SCOPE, "https://www.googleapis.com/auth/gmail.readonly");
   });
 
+  test("TASK-019 texts", () => {
+    assert.equal(keychainRead("denied"), "Couldn't read the keychain: denied");
+    assert.equal(browserFailed("no browser"), "Couldn't open your browser: no browser");
+    assert.equal(
+      undoFailed("Fake keychain error"),
+      "Kbot couldn't undo a change to Gmail (Fake keychain error). It will try again before the next change.",
+    );
+    assert.equal(NOT_CONNECTED, "Gmail isn't connected. Connect it in Kbot Settings › Connectors.");
+    assert.equal(RECONNECT, "Google no longer accepts Kbot's sign-in. Connect Gmail again in Kbot Settings › Connectors.");
+    assert.equal(SIGN_IN_EXPIRED, "Sign-in expired");
+    assert.equal(PUBLISH_HINT, "Expires every 7 days? Publish your app in Google Cloud. See the README.");
+  });
+
   test("match the Rust constants", () => {
     const rust = readFileSync(new URL("../src-tauri/src/google.rs", import.meta.url), "utf8");
     // Rust string literals as they appear in `pub const NAME: &str = "...";` (possibly wrapped).
@@ -114,7 +134,14 @@ describe("messages", () => {
       ["OFFLINE", OFFLINE],
       ["SUCCESS_TEXT", SUCCESS_TEXT],
       ["SCOPE", GMAIL_SCOPE],
+      ["NOT_CONNECTED", NOT_CONNECTED],
+      ["RECONNECT", RECONNECT],
     ];
     for (const [name, ts] of pairs) assert.equal(constant(name), ts, name);
+    // `UndoFailed`'s Display: `{UNDO_FAILED} ({e}). It will try again before the next change.`
+    assert.ok(undoFailed("x").startsWith(`${constant("UNDO_FAILED")} (x)`));
+    assert.ok(rust.includes('write!(f, "{UNDO_FAILED} ({e}). It will try again before the next change.")'));
+    assert.ok(rust.includes(`write!(f, "Couldn't read the keychain: {e}")`));
+    assert.ok(rust.includes(`write!(f, "Couldn't open your browser: {e}")`));
   });
 });

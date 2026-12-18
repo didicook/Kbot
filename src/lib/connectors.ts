@@ -1,7 +1,9 @@
 // Gmail connector rules (TASK-018), mirrored from src-tauri/src/google.rs for
 // the browser mock and the Connectors screen (TASK-019). The texts are the
 // exact error messages of the Rust commands; keep both sides in sync
-// (unit/connectors.test.ts checks them against the plan).
+// (unit/connectors.test.ts checks them against the plan). Only messages the
+// README documents live here: unit/readme-gmail.test.ts checks every export
+// against README.md. Screen-only labels stay in the components.
 
 /** The only scope Kbot asks Google for. */
 export const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
@@ -14,6 +16,21 @@ export const WEB_CLIENT = "This is a Web application client. Create a Desktop ap
 export const keychainSave = (error: string) => `Couldn't save to the keychain: ${error}`;
 /** E17. */
 export const keychainRemove = (error: string) => `Couldn't remove from the keychain: ${error}`;
+/** Reading the keychain failed. */
+export const keychainRead = (error: string) => `Couldn't read the keychain: ${error}`;
+/** No default browser could be opened. */
+export const browserFailed = (error: string) => `Couldn't open your browser: ${error}`;
+/** A failed change couldn't put things back (TASK-018 review r2); Rust `UNDO_FAILED` + its Display. */
+export const undoFailed = (error: string) =>
+  `Kbot couldn't undo a change to Gmail (${error}). It will try again before the next change.`;
+/** A bot or job asked for Gmail while it isn't connected. */
+export const NOT_CONNECTED = "Gmail isn't connected. Connect it in Kbot Settings › Connectors.";
+/** A bot or job asked for Gmail after Google stopped accepting the sign-in. */
+export const RECONNECT = "Google no longer accepts Kbot's sign-in. Connect Gmail again in Kbot Settings › Connectors.";
+/** The Connectors screen's name for the `reconnect` status (TASK-019). */
+export const SIGN_IN_EXPIRED = "Sign-in expired";
+/** Shown with `SIGN_IN_EXPIRED` in the Gmail detail view (TASK-019). */
+export const PUBLISH_HINT = "Expires every 7 days? Publish your app in Google Cloud. See the README.";
 /** E5: Cancel, or a newer Connect replaced this one. */
 export const CANCELLED = "Connection cancelled";
 /** E6: no answer from the browser within 5 minutes. */

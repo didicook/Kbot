@@ -21,6 +21,7 @@ import type {
   ConnectResult,
   Connector,
   Control,
+  HelpTopic,
   Imported,
   ImportPreview,
   KbotFile,
@@ -180,6 +181,21 @@ export interface Backend {
    */
   importGoogleClient(json: string): Promise<Connector>;
   /**
+   * "Import client JSON…" / "Change…" (TASK-019): picks a `.json` file in the
+   * system file dialog and imports it like `importGoogleClient`; the file is
+   * read in Rust, so the client secret never reaches the webview. Resolves
+   * `null` when the dialog was closed without a file (nothing changes).
+   * Rejects like `importGoogleClient`; a file that is too big, not UTF-8 or
+   * unreadable rejects `NOT_A_CLIENT`.
+   */
+  importGoogleClientFile(): Promise<Connector | null>;
+  /**
+   * Opens a README help section in the system browser (TASK-019): `setup` →
+   * `#connect-gmail`, `publish` → `#publish-your-app`. Rejects
+   * `Unknown help topic` for anything else, or `Couldn't open your browser: …`.
+   */
+  openConnectorHelp(topic: HelpTopic): Promise<void>;
+  /**
    * Signs in to Gmail in the system browser and waits (at most 5 minutes).
    * A second call cancels a waiting one. Rejects with `NO_CLIENT`,
    * `CANCELLED`, `TIMED_OUT`, `STATE_MISMATCH`, `ACCESS_DENIED`,
@@ -310,6 +326,8 @@ const tauriBackend: Backend = {
   onOpenSettings: (cb) => subscribe("kbot://open-settings", cb),
   connectors: () => invoke("connectors"),
   importGoogleClient: (json) => invoke("import_google_client", { json }),
+  importGoogleClientFile: () => invoke("import_google_client_file"),
+  openConnectorHelp: (topic) => invoke("open_connector_help", { topic }),
   connectGmail: () => invoke("connect_gmail"),
   cancelConnect: () => invoke("cancel_connect"),
   disconnectGmail: () => invoke("disconnect_gmail"),
