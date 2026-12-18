@@ -402,6 +402,15 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         if matches!(exit, Exit::Finished { success: false, .. }) && !reply.got_result {
             reply.failed = true;
         }
+        // A job with emails whose CLI exited without finishing its turn (empty
+        // or cut-off output) didn't answer: say so, and keep its emails for
+        // the next run (review r1 finding 3).
+        if emails.is_some()
+            && let Some(text) = no_answer_text(&exit, provider, bot.config.extended_tools, reply.got_result)
+        {
+            post(app, bot_id, MessageBody::System { text });
+            reply.failed = true;
+        }
         if reply.failed {
             // Maybe signed out or switched to an API key: re-check so the UI can react.
             match provider {
@@ -426,10 +435,9 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         if job && !stopped {
             mark_unread(app, bot_id);
         }
-        // "Since the last run" moves on only once a run got its emails and finished (J1).
+        // "Since the last run" moves on only once a run got its emails and answered (J1, A3 rule 4).
         if let Some(searched_at) = emails.as_ref().map(|e| e.2)
-            && !stopped
-            && !reply.failed
+            && answered(&exit, reply.got_result, reply.failed)
         {
             set_gmail_after(app, bot_id, searched_at);
         }
@@ -457,19 +465,13 @@ fn job_header(schedule: &Schedule, manual: bool, late: Option<&str>, now: &str, 
     }
 }
 
-/// Reads a job's emails with the app's Gmail reader (TASK-020). A watermark
-/// read error counts as never searched (logged).
+/// Reads a job's emails with the app's Gmail reader (TASK-020), from where
+/// "since the last run" starts (`job_emails::window_start`: a first
+/// attempt's window is saved before it searches, review r1 finding 1).
 async fn read_job_emails(app: &AppHandle, bot_id: &str, feed: &GmailFeed) -> JobEmails {
     let state = app.state::<AppState>();
     let now_ms = Local::now().timestamp_millis();
-    let after = state
-        .store
-        .lock()
-        .unwrap()
-        .gmail_after(bot_id)
-        .inspect_err(|e| eprintln!("gmail {bot_id}: couldn't read when the job last searched: {e}"))
-        .ok()
-        .flatten();
+    let after = job_emails::window_start(&state.store.lock().unwrap(), bot_id, feed, now_ms);
     let on_change = {
         let app = app.clone();
         move || events::connectors_changed(&app)
@@ -580,6 +582,26 @@ fn exit_text(exit: &Exit, provider: Provider, extended: bool, got_result: bool, 
             let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
             let text = format!("{} stopped unexpectedly: {detail}", provider.cli());
             Some(failure_text(text, provider, extended))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a turn answered (TASK-021 A3 rule 4, review r1 finding 3): the
+/// CLI reported a finished turn (`Event::Result`: Claude Code's and
+/// Antigravity's `result` line, Codex's `turn.completed`), not an error, and
+/// it wasn't stopped. A process that exits 0 after empty, unrecognized or
+/// cut-off output never answered.
+fn answered(exit: &Exit, got_result: bool, failed: bool) -> bool {
+    !matches!(exit, Exit::Stopped) && got_result && !failed
+}
+
+/// The system line for a CLI that exited 0 without finishing its turn, if
+/// that's what happened (a non-zero exit gets `exit_text`'s line).
+fn no_answer_text(exit: &Exit, provider: Provider, extended: bool, got_result: bool) -> Option<String> {
+    match exit {
+        Exit::Finished { success: true, .. } if !got_result => {
+            Some(failure_text(format!("{} stopped without an answer.", provider.cli()), provider, extended))
         }
         _ => None,
     }
@@ -1580,6 +1602,133 @@ mod tests {
             let plain = AgentConfig { provider: Some(provider), ..without_feed.clone() };
             assert_eq!(sys, system_prompt(&bot(plain), ""), "{provider:?}");
         }
+    }
+
+    /// What `Reply::on_event` records from a turn's events: a finished turn
+    /// (`got_result`) and an error result (`failed`).
+    fn completion(events: &[Event]) -> (bool, bool) {
+        let got_result = events.iter().any(|e| matches!(e, Event::Result { .. }));
+        let failed = events.iter().any(|e| matches!(e, Event::Result { is_error: true, .. }));
+        (got_result, failed)
+    }
+
+    /// Review r1 finding 3: "since the last run" moves on only when the CLI
+    /// finished its turn. Exiting 0 after empty, unrecognized or cut-off
+    /// output (each provider's real lines, the last one cut) is no answer:
+    /// it posts a line and fails the run, so the emails are read again.
+    #[test]
+    fn answered_needs_a_finished_turn() {
+        let ok = Exit::Finished { success: true, stderr: String::new() };
+        let claude_done = [
+            r#"{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"2 emails need you."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"2 emails need you.","session_id":"s1"}"#,
+        ];
+        let codex_done = [
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"2 emails need you."}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        ];
+        let agy_done = [
+            r#"{"event":"init","conversation_id":"a1","init":{"model":"m"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"a1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"2 emails need you.\n"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"a1","status":"SUCCESS","response":"2 emails need you.\n","num_turns":1}}"#,
+        ];
+        let parse = |provider: Provider, lines: &[&str]| -> Vec<Event> {
+            let mut agy = crate::antigravity::Parser::default();
+            lines
+                .iter()
+                .flat_map(|l| match provider {
+                    Provider::Claude => claude::parse_line(l),
+                    Provider::Codex => codex::parse_line(l),
+                    Provider::Antigravity => agy.line(l),
+                })
+                .collect()
+        };
+        for (provider, done) in
+            [(Provider::Claude, &claude_done[..]), (Provider::Codex, &codex_done[..]), (Provider::Antigravity, &agy_done[..])]
+        {
+            // A normal finished reply.
+            let (got, failed) = completion(&parse(provider, done));
+            assert!(answered(&ok, got, failed), "{provider:?} finished");
+            assert_eq!(no_answer_text(&ok, provider, false, got), None, "{provider:?}");
+            // Empty output, or only lines it doesn't know.
+            for lines in [&[][..], &["", "Warning: not json", r#"{"type":"something_new"}"#][..]] {
+                let (got, failed) = completion(&parse(provider, lines));
+                assert!(!answered(&ok, got, failed), "{provider:?} {lines:?}");
+                assert_eq!(
+                    no_answer_text(&ok, provider, false, got),
+                    Some(format!("{} stopped without an answer.", provider.cli())),
+                    "{provider:?}"
+                );
+            }
+            // Cut off: the reply streamed, then the output ended mid-line, before the result.
+            let last = done[done.len() - 1];
+            let mut cut: Vec<&str> = done[..done.len() - 1].to_vec();
+            cut.push(&last[..last.len() / 2]);
+            let events = parse(provider, &cut);
+            assert!(events.iter().any(|e| matches!(e, Event::Text(_) | Event::TextDelta(_))), "{provider:?} had text");
+            let (got, failed) = completion(&events);
+            assert!(!answered(&ok, got, failed), "{provider:?} cut off");
+            assert!(no_answer_text(&ok, provider, true, got).unwrap().contains("Turn off MCP servers"), "the isolation hint");
+            // Stopped, or the CLI reported an error: never answered, and the error has its own line.
+            let (got, _) = completion(&parse(provider, done));
+            assert!(!answered(&Exit::Stopped, got, false), "{provider:?} stopped");
+            assert!(!answered(&ok, got, true), "{provider:?} error result");
+            assert_eq!(no_answer_text(&Exit::Stopped, provider, false, false), None);
+            // A non-zero exit already gets `exit_text`'s line, not a second one.
+            let crashed = Exit::Finished { success: false, stderr: "boom".into() };
+            assert_eq!(no_answer_text(&crashed, provider, false, false), None);
+            assert!(!answered(&crashed, false, false));
+        }
+    }
+
+    /// Review r1 finding 3, with a real process: Claude Code's reader says
+    /// `Finished { success: true }` for a CLI that exits 0 after empty or
+    /// cut-off output, so that exit alone can't mean the turn answered.
+    #[tokio::test]
+    async fn claude_exit_zero_without_result_is_not_answered() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kbot-r1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = r#"{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}"#;
+        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"2 emails"}]}}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"2 emails","session_id":"s1"}"#;
+        let cases = [
+            ("empty", String::new(), false),
+            ("cut", format!("printf '%s\\n' '{init}' '{text}'; printf '%s' '{}'", &result[..40]), false),
+            ("done", format!("printf '%s\\n' '{init}' '{text}' '{result}'"), true),
+        ];
+        for (name, body, want) in cases {
+            let bin = dir.join(format!("claude-{name}"));
+            std::fs::write(&bin, format!("#!/bin/sh\nread line\n{body}\nexit 0\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let spec = RunSpec {
+                prompt: "hi".into(),
+                system_prompt: String::new(),
+                session: Session::Ephemeral,
+                tools: Tools::None,
+                add_dirs: Vec::new(),
+                model: None,
+                effort: None,
+                json_schema: None,
+                cwd: dir.join("cwd"),
+                extended_tools: false,
+            };
+            let mut events = Vec::new();
+            let exit = claude::run(&bin, &spec, std::sync::Arc::new(tokio::sync::Notify::new()), None, |e| {
+                events.push(e);
+                true
+            })
+            .await
+            .unwrap();
+            assert!(matches!(exit, Exit::Finished { success: true, .. }), "{name}: {exit:?}");
+            let (got, failed) = completion(&events);
+            assert_eq!(answered(&exit, got, failed), want, "{name}");
+            assert_eq!(no_answer_text(&exit, Provider::Claude, false, got).is_none(), want, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TASK-021 U10: a skipped job run never folds the chat into memory.

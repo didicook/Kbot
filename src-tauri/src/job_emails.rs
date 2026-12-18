@@ -9,6 +9,7 @@ use std::future::Future;
 
 use crate::gmail::{self, Email, EmailBatch, GmailError};
 use crate::models::{GmailFeed, Message, MessageBody};
+use crate::store::Store;
 
 /// Characters of the whole `<emails>` block a run's prompt may carry (A3 rule 2).
 pub const MAX_JOB_EMAIL_CHARS: usize = 120_000;
@@ -58,6 +59,32 @@ pub fn query(feed: &GmailFeed, gmail_after: Option<i64>, now_ms: i64) -> String 
     }
     let after_ms = gmail_after.unwrap_or(now_ms - FIRST_RUN_WINDOW_MS);
     format!("{text} after:{}", after_ms.div_euclid(1000)).trim().to_string()
+}
+
+/// Where "since the last run" searches from for this attempt (A3 rule 4):
+/// `bots.gmail_after`, or, when the job never searched, 24 hours before this
+/// first attempt, saved before the search. So a first attempt that ends in a
+/// Gmail error, a failed or stopped run, or an app restart is retried from
+/// the same time, not from 24 hours before the retry. Only a run that got its
+/// emails and answered, or a search that matched nothing, moves it on.
+/// Other feeds don't search from it, so nothing is saved for them. A read
+/// error counts as never searched and saves nothing (logged).
+pub fn window_start(store: &Store, bot_id: &str, feed: &GmailFeed, now_ms: i64) -> Option<i64> {
+    let saved = match store.gmail_after(bot_id) {
+        Ok(saved) => saved,
+        Err(e) => {
+            eprintln!("gmail {bot_id}: couldn't read when the job last searched: {e}");
+            return None;
+        }
+    };
+    if saved.is_some() || !feed.since_last_run {
+        return saved;
+    }
+    let start = now_ms - FIRST_RUN_WINDOW_MS;
+    if let Err(e) = store.set_gmail_after(bot_id, Some(start)) {
+        eprintln!("gmail {bot_id}: saving where the first search starts failed: {e}");
+    }
+    Some(start)
 }
 
 /// Keeps the newest emails (the input is newest first) whose rendered
@@ -315,6 +342,97 @@ mod tests {
         let _ = rt.block_on(fetch(&feed("x", false, 0), None, now, stub(Err(GmailError::NotConnected))));
         assert_eq!(asked.borrow()[3].1, 100);
         assert_eq!(asked.borrow()[4].1, 1);
+    }
+
+    fn job_bot(id: &str) -> crate::models::Bot {
+        use crate::models::{AgentConfig, Avatar, Bot, BotIcon, Schedule, SetupState};
+        let schedule = Schedule { gmail: Some(GmailFeed::default()), ..Schedule::default() };
+        Bot {
+            id: id.into(),
+            name: format!("Bot {id}"),
+            avatar: Avatar::Icon { icon: BotIcon::Happy, color: "#ff8800".into() },
+            pinned: false,
+            updated_at: 1,
+            preview: String::new(),
+            setup_state: SetupState::Done,
+            config: AgentConfig { schedule: Some(schedule), ..AgentConfig::default() },
+            last_run_at: None,
+            editing: false,
+            unread: false,
+            tags: Vec::new(),
+            team_id: None,
+            team_role: String::new(),
+        }
+    }
+
+    /// Review r1 finding 1: with no run that counted yet, the first attempt's
+    /// window is saved before it searches, so a Gmail error, a failed or
+    /// stopped run, or a restart (the next attempt reads the same database)
+    /// is retried from the first attempt's window, not from 24 hours before
+    /// the retry. Only a search that counted moves it on.
+    #[test]
+    fn first_window_kept_across_failed_attempts() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bot(job_bot("j")).unwrap();
+        let unread = GmailFeed::default();
+        let monday = 1_734_595_200_000; // first attempt, Monday 08:00
+        let tuesday = monday + 24 * 60 * 60 * 1000; // the next scheduled attempt
+        let first = monday - FIRST_RUN_WINDOW_MS; // Sunday 08:00
+        let asked = RefCell::new(Vec::<String>::new());
+        let stub = |result: Result<EmailBatch, GmailError>| {
+            let asked = &asked;
+            move |q: String, _max: u32| {
+                asked.borrow_mut().push(q);
+                std::future::ready(result)
+            }
+        };
+
+        // Monday: never searched, so the window starts 24 h back and is saved first.
+        assert_eq!(store.gmail_after("j"), Ok(None));
+        let after = window_start(&store, "j", &unread, monday);
+        assert_eq!(after, Some(first));
+        assert_eq!(store.gmail_after("j"), Ok(Some(first)), "saved before the search");
+        let failed = rt.block_on(fetch(&unread, after, monday, stub(Err(GmailError::Offline))));
+        assert_eq!(failed, JobEmails::Failed(OFFLINE_LINE.into()));
+        assert_eq!(asked.borrow()[0], format!("is:unread after:{}", first / 1000));
+
+        // A failed or stopped run (it got its emails, but nothing counted) keeps it too.
+        let later = monday + 60 * 60 * 1000;
+        let after = window_start(&store, "j", &unread, later);
+        assert_eq!(after, Some(first), "not 24 h before {later}");
+        let ready = rt.block_on(fetch(&unread, after, later, stub(Ok(EmailBatch { emails: vec![email("a", "x")], more: false }))));
+        assert!(matches!(ready, JobEmails::Ready { searched_at, .. } if searched_at == later));
+        assert_eq!(store.gmail_after("j"), Ok(Some(first)), "the run never finished, so nothing moved");
+
+        // Tuesday's recovery still searches from Sunday 08:00, Sunday's emails included.
+        let after = window_start(&store, "j", &unread, tuesday);
+        assert_eq!(after, Some(first));
+        let JobEmails::Ready { searched_at, .. } =
+            rt.block_on(fetch(&unread, after, tuesday, stub(Ok(EmailBatch { emails: vec![email("s", "Sunday")], more: false }))))
+        else {
+            panic!("expected Ready")
+        };
+        assert_eq!(asked.borrow()[2], format!("is:unread after:{}", first / 1000));
+        assert_ne!(asked.borrow()[2], format!("is:unread after:{}", (tuesday - FIRST_RUN_WINDOW_MS) / 1000));
+
+        // The run answered (agent.rs commits `searched_at`): the next one starts there.
+        store.set_gmail_after("j", Some(searched_at)).unwrap();
+        assert_eq!(window_start(&store, "j", &unread, tuesday + 1_000), Some(tuesday));
+
+        // Emails turned off and on again (`update_bot_config` clears it): the
+        // next first attempt saves its own window, which then holds the same way.
+        store.set_gmail_after("j", None).unwrap();
+        let wednesday = tuesday + 24 * 60 * 60 * 1000;
+        assert_eq!(window_start(&store, "j", &unread, wednesday), Some(wednesday - FIRST_RUN_WINDOW_MS));
+        assert_eq!(window_start(&store, "j", &unread, wednesday + 5_000), Some(wednesday - FIRST_RUN_WINDOW_MS));
+
+        // Other feeds don't search from it: nothing is saved for them.
+        store.insert_bot(job_bot("c")).unwrap();
+        assert_eq!(window_start(&store, "c", &feed("from:boss", false, 25), monday), None);
+        assert_eq!(store.gmail_after("c"), Ok(None));
+        // A read error counts as never searched and saves nothing.
+        assert_eq!(window_start(&store, "nobody", &unread, monday), None);
     }
 
     /// U14.

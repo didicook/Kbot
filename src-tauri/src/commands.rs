@@ -499,6 +499,8 @@ pub fn run_now(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdRes
     }
     let ticket = state.runs.start(&app, &bot_id).ok_or(BUSY)?;
     state.store.lock().unwrap().set_last_run_at(&bot_id, chrono::Local::now().timestamp_millis())?;
+    // Settings shows the new "Last run" even if the run posts nothing new (review r1 finding 2).
+    events::bots_changed(&app);
     agent::spawn(app, ticket, Trigger::Job { manual: true, late: None });
     Ok(())
 }

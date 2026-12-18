@@ -1713,6 +1713,8 @@ export const mockBackend: Backend = {
     const b = bot(botId);
     b.lastRunAt = Date.now();
     if (!b.config.schedule) throw new Error("This bot has no scheduled job.");
+    // Settings shows the new "Last run" even if the run posts nothing new (TASK-021 review r1).
+    emitBots();
     const s = b.config.schedule;
     const job = s.everyMinutes !== null ? `Every ${describeEvery(s.everyMinutes)}` : s.date !== null ? "Scheduled task" : "Daily job";
     const task = b.config.schedule?.task || b.config.description;
