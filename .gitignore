@@ -30,6 +30,10 @@ design/
 .env
 .env.*
 .claude/
+.pipeline/
 
 # Installers from scripts/build.sh and scripts/build-windows.ps1
 release/
+
+# Local review notes
+/evaluation.md

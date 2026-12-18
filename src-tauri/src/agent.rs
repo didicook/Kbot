@@ -683,15 +683,11 @@ impl<'a> Reply<'a> {
                 self.text = text;
                 self.current = None;
             }
-            // Its question card follows as a permission request.
-            Event::ToolUse { name, input } if name == "AskUserQuestion" => {
+            // Tool calls aren't shown: the chat's spinner says the bot is
+            // working. AskUserQuestion's card follows as a permission request.
+            Event::ToolUse { input, .. } => {
                 self.chars += input.to_string().chars().count();
                 self.close();
-            }
-            Event::ToolUse { name, input } => {
-                self.chars += input.to_string().chars().count();
-                self.close();
-                self.system(activity(&name, &input));
             }
             // The last one of the turn wins (TASK-007).
             Event::Usage { context_tokens } => self.usage = Some(context_tokens),
@@ -826,33 +822,6 @@ fn permission_card(request_id: String, tool: String, input: Value) -> MessageBod
         questions,
         status: PermissionStatus::Pending,
         answers: Default::default(),
-    }
-}
-
-/// One-line description of a tool call, shown in the chat.
-fn activity(tool: &str, input: &Value) -> String {
-    let arg = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
-    let file = || {
-        let path = arg("file_path");
-        path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
-    };
-    match tool {
-        "Read" => format!("Reading {}\u{2026}", file()),
-        "Write" => format!("Writing {}\u{2026}", file()),
-        "Edit" => format!("Editing {}\u{2026}", file()),
-        "Bash" => match arg("description") {
-            "" => format!("Running {}\u{2026}", arg("command").lines().next().unwrap_or_default()),
-            description => format!("{description}\u{2026}"),
-        },
-        "Glob" => format!("Looking for files matching {}\u{2026}", arg("pattern")),
-        "Grep" => format!("Searching files for \u{201c}{}\u{201d}\u{2026}", arg("pattern")),
-        "WebSearch" => format!("Searching the web for \u{201c}{}\u{201d}\u{2026}", arg("query")),
-        "WebFetch" => {
-            let url = arg("url");
-            let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or(url);
-            format!("Opening {host}\u{2026}")
-        }
-        other => format!("Using {other}\u{2026}"),
     }
 }
 
@@ -1458,20 +1427,12 @@ mod tests {
     }
 
     #[test]
-    fn days_and_activity_labels() {
+    fn day_labels() {
         assert_eq!(describe_days(&Weekday::ALL), "every day");
         assert_eq!(describe_days(&[Weekday::Mon, Weekday::Fri]), "Mon, Fri");
         let every: Vec<_> = [15, 60, 90, 120].map(describe_every).into();
         assert_eq!(every, ["15 min", "1 hour", "90 min", "2 hours"]);
         let nth: Vec<_> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 31].map(ordinal).into();
         assert_eq!(nth, ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd", "31st"]);
-        let read = serde_json::json!({"file_path": "/Users/me/notes/todo.md"});
-        assert_eq!(activity("Read", &read), "Reading todo.md\u{2026}");
-        let fetch = serde_json::json!({"url": "https://news.ycombinator.com/item?id=1"});
-        assert_eq!(activity("WebFetch", &fetch), "Opening news.ycombinator.com\u{2026}");
-        let ls = serde_json::json!({"command": "ls -l ~/notes\necho done"});
-        assert_eq!(activity("Bash", &ls), "Running ls -l ~/notes\u{2026}");
-        let ls = serde_json::json!({"command": "ls -l", "description": "List files with sizes"});
-        assert_eq!(activity("Bash", &ls), "List files with sizes\u{2026}");
     }
 }
