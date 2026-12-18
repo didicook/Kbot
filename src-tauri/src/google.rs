@@ -10,7 +10,6 @@
 //! Secrets (client secret, refresh and access tokens) never reach the
 //! database, an error message or a log line.
 
-#[cfg(any(test, feature = "e2e"))]
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,6 +89,10 @@ pub enum GoogleError {
     Reconnect,
     /// A database error (already plain text).
     Database(String),
+    /// A failed change couldn't put the saved credentials or the row back
+    /// (review r2): the undo step's own error. Kbot owes the undo and retries
+    /// it before the next change.
+    UndoFailed(String),
 }
 
 pub const NOT_A_CLIENT: &str = "This isn't a Google client file. Download the JSON of a Desktop app client.";
@@ -106,6 +109,8 @@ pub const NO_CLIENT: &str = "Import your Google client first.";
 pub const OFFLINE: &str = "Couldn't reach Google. Check your connection and try again.";
 pub const NOT_CONNECTED: &str = "Gmail isn't connected. Connect it in Kbot Settings › Connectors.";
 pub const RECONNECT: &str = "Google no longer accepts Kbot's sign-in. Connect Gmail again in Kbot Settings › Connectors.";
+/// Starts `UndoFailed`'s text.
+pub const UNDO_FAILED: &str = "Kbot couldn't undo a change to Gmail";
 /// The browser page after a successful sign-in.
 pub const SUCCESS_TEXT: &str = "Kbot is connected. You can close this tab.";
 
@@ -131,6 +136,7 @@ impl fmt::Display for GoogleError {
             Self::NotConnected => f.write_str(NOT_CONNECTED),
             Self::Reconnect => f.write_str(RECONNECT),
             Self::Database(e) => f.write_str(e),
+            Self::UndoFailed(e) => write!(f, "{UNDO_FAILED} ({e}). It will try again before the next change."),
         }
     }
 }
@@ -722,6 +728,24 @@ pub struct Google {
     /// row update and cache update, so none of them interleave. Taken after
     /// `refresh_lock`, never before it.
     pub state_lock: tokio::sync::Mutex<()>,
+    /// Undo steps that failed even after retries, retried (under
+    /// `state_lock`) before the next change.
+    owed: Mutex<Owed>,
+}
+
+/// What failed undo steps still have to put back.
+#[derive(Default)]
+pub struct Owed {
+    /// Keychain entries as they were read; `None` means delete.
+    pub secrets: BTreeMap<&'static str, Option<String>>,
+    /// The connector row as it was read.
+    pub row: Option<crate::models::Connector>,
+}
+
+impl Owed {
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty() && self.row.is_none()
+    }
 }
 
 impl Google {
@@ -737,6 +761,7 @@ impl Google {
             generation: AtomicU64::new(0),
             cache: Mutex::new(None),
             unsaved_refresh: Mutex::new(None),
+            owed: Mutex::default(),
             refresh_lock: tokio::sync::Mutex::new(()),
             state_lock: tokio::sync::Mutex::new(()),
         }
@@ -875,6 +900,28 @@ impl Google {
 
     pub fn set_unsaved_refresh(&self, token: Option<String>) {
         *self.unsaved_refresh.lock().unwrap() = token;
+    }
+
+    // Undo steps still owed.
+
+    /// Records a keychain entry an undo couldn't put back.
+    pub fn owe_secret(&self, key: &'static str, value: Option<String>) {
+        self.owed.lock().unwrap().secrets.insert(key, value);
+    }
+
+    /// Records a connector row an undo couldn't put back.
+    pub fn owe_row(&self, row: crate::models::Connector) {
+        self.owed.lock().unwrap().row = Some(row);
+    }
+
+    /// Whether an undo is still owed.
+    pub fn owes(&self) -> bool {
+        !self.owed.lock().unwrap().is_empty()
+    }
+
+    /// Takes the owed undo steps (to retry them; failures are owed again).
+    pub fn take_owed(&self) -> Owed {
+        std::mem::take(&mut *self.owed.lock().unwrap())
     }
 
     /// Forgets the in-memory sign-in (cache and unsaved refresh token);
@@ -1025,6 +1072,10 @@ mod tests {
             (GoogleError::NotConnected, NOT_CONNECTED),
             (GoogleError::Reconnect, RECONNECT),
             (GoogleError::Database("disk I/O error".into()), "disk I/O error"),
+            (
+                GoogleError::UndoFailed("Couldn't remove from the keychain: denied".into()),
+                "Kbot couldn't undo a change to Gmail (Couldn't remove from the keychain: denied). It will try again before the next change.",
+            ),
         ];
         for (error, text) in cases {
             assert_eq!(error.to_string(), text);

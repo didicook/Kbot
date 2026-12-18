@@ -185,7 +185,10 @@ export interface Backend {
    * `CANCELLED`, `TIMED_OUT`, `STATE_MISMATCH`, `ACCESS_DENIED`,
    * `NO_GMAIL_SCOPE`, `INVALID_CLIENT`, `GMAIL_API_OFF`, `OFFLINE`,
    * `Couldn't save to the keychain: …` or `Google returned an error: …`;
-   * nothing is saved then.
+   * nothing is saved then. If a failed or cancelled attempt can't put the
+   * saved sign-in back, it rejects `Kbot couldn't undo a change to Gmail (…).
+   * It will try again before the next change.` instead; import, disconnect
+   * and remove can reject the same way, and while that undo still fails.
    */
   connectGmail(): Promise<ConnectResult>;
   /** Cancels a waiting `connectGmail` (it rejects `CANCELLED`); whether one was waiting. */
