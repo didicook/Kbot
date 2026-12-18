@@ -1534,6 +1534,15 @@ mod tests {
         let _ = stream.shutdown().await;
     }
 
+    /// Reads one request on `listener`, then answers it with `respond`. The
+    /// request must be read first: closing a socket with unread bytes can send
+    /// a TCP reset that drops the response before the client reads it.
+    async fn respond_once(listener: TcpListener, status: &'static str, body: String) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_head(&mut stream).await;
+        respond(stream, status, &body).await;
+    }
+
     fn temp_page(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("kbot-follow-{name}-{}", new_state()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1550,10 +1559,7 @@ mod tests {
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{b_port}/?code=c&state=s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         tokio::spawn(answer_once(a, redirect));
-        tokio::spawn(async move {
-            let (stream, _) = b.accept().await.unwrap();
-            respond(stream, "200 OK", &success_page()).await;
-        });
+        tokio::spawn(respond_once(b, "200 OK", success_page()));
         let page = temp_page("ok");
         std::fs::write(&page, "old page").unwrap();
         follow_sign_in(format!("http://127.0.0.1:{a_port}/o/oauth2/auth?client_id=cid"), page.clone(), FOLLOW_TIMEOUT).await;
@@ -1581,10 +1587,7 @@ mod tests {
         // Kbot's error page comes back with a 4xx status: still saved as is.
         let a = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let a_port = a.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (stream, _) = a.accept().await.unwrap();
-            respond(stream, "400 Bad Request", &error_page("Google refused the sign-in.")).await;
-        });
+        tokio::spawn(respond_once(a, "400 Bad Request", error_page("Google refused the sign-in.")));
         let page = temp_page("error");
         follow_sign_in(format!("http://127.0.0.1:{a_port}/?error=access_denied"), page.clone(), FOLLOW_TIMEOUT).await;
         assert_eq!(std::fs::read_to_string(&page).unwrap(), error_page("Google refused the sign-in."));
