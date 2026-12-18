@@ -1,0 +1,43 @@
+{
+  "id": "m-plain",
+  "threadId": "t-plain",
+  "labelIds": [
+    "INBOX",
+    "UNREAD"
+  ],
+  "snippet": "Hi, The Q4 report is attached. Let me know if anything is unclear.",
+  "historyId": "1001",
+  "internalDate": "1765965600000",
+  "sizeEstimate": 4096,
+  "payload": {
+    "partId": "",
+    "mimeType": "text/plain",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Alice Example <alice@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "test@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "Q4 report"
+      },
+      {
+        "name": "Date",
+        "value": "Wed, 17 Dec 2025 10:00:00 +0000"
+      },
+      {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"UTF-8\""
+      }
+    ],
+    "body": {
+      "size": 155,
+      "data": "SGksDQoNClRoZSBRNCByZXBvcnQgaXMgYXR0YWNoZWQuIExldCBtZSBrbm93IGlmIGFueXRoaW5nIGlzIHVuY2xlYXIuDQoNClRoYW5rcywNCkFsaWNlDQoNCi0tIA0KQWxpY2UgRXhhbXBsZQ0KSGVhZCBvZiBGaW5hbmNlLCBFeGFtcGxlIENvcnANCisxIDU1NSAwMTAwDQo="
+    }
+  }
+}

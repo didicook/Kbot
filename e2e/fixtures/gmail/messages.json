@@ -5,13 +5,53 @@
       "threadId": "t2"
     },
     {
+      "id": "m-chain-5",
+      "threadId": "t-chain"
+    },
+    {
+      "id": "m-chain-4",
+      "threadId": "t-chain"
+    },
+    {
+      "id": "m-chain-3",
+      "threadId": "t-chain"
+    },
+    {
+      "id": "m-chain-2",
+      "threadId": "t-chain"
+    },
+    {
       "id": "m2",
       "threadId": "t1"
     },
     {
+      "id": "m-chain-1",
+      "threadId": "t-chain"
+    },
+    {
       "id": "m1",
       "threadId": "t1"
+    },
+    {
+      "id": "m-fwd",
+      "threadId": "t-fwd"
+    },
+    {
+      "id": "m-alt",
+      "threadId": "t-alt"
+    },
+    {
+      "id": "m-invoice",
+      "threadId": "t-invoice"
+    },
+    {
+      "id": "m-cp1252",
+      "threadId": "t-cp1252"
+    },
+    {
+      "id": "m-news",
+      "threadId": "t-news"
     }
   ],
-  "resultSizeEstimate": 3
+  "resultSizeEstimate": 13
 }

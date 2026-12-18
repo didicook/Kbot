@@ -1,0 +1,42 @@
+{
+  "id": "m-fwd",
+  "threadId": "t-fwd",
+  "labelIds": [
+    "INBOX"
+  ],
+  "snippet": "FYI, see the note from the vendor below.",
+  "historyId": "1001",
+  "internalDate": "1765886400000",
+  "sizeEstimate": 4096,
+  "payload": {
+    "partId": "",
+    "mimeType": "text/plain",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Dan Example <dan@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "test@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "Fwd: Delivery delayed"
+      },
+      {
+        "name": "Date",
+        "value": "Tue, 16 Dec 2025 12:00:00 +0000"
+      },
+      {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"UTF-8\""
+      }
+    ],
+    "body": {
+      "size": 333,
+      "data": "RllJLCBzZWUgdGhlIG5vdGUgZnJvbSB0aGUgdmVuZG9yIGJlbG93Lg0KDQotLSANCkRhbiBFeGFtcGxlDQpIZWFkIG9mIE9wcw0KDQotLS0tLS0tLS0tIEZvcndhcmRlZCBtZXNzYWdlIC0tLS0tLS0tLQ0KRnJvbTogVmVuZG9yIFN1cHBvcnQgPHN1cHBvcnRAdmVuZG9yLmV4YW1wbGUuY29tPg0KRGF0ZTogVHVlLCBEZWMgMTYsIDIwMjUgYXQgOTowMCBBTQ0KU3ViamVjdDogRGVsaXZlcnkgZGVsYXllZA0KVG86IERhbiBFeGFtcGxlIDxkYW5AZXhhbXBsZS5jb20-DQoNCg0KWW91ciBvcmRlciA0NDExIHdpbGwgYXJyaXZlIG9uIERlY2VtYmVyIDIyLg0KDQpWZW5kb3IgU3VwcG9ydA0K"
+    }
+  }
+}

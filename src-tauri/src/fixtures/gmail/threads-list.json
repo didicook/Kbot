@@ -1,0 +1,16 @@
+{
+  "threads": [
+    {
+      "id": "t1",
+      "snippet": "Hi, the Q4 report&#39;s attached &amp; ready",
+      "historyId": "3001"
+    },
+    {
+      "id": "t2",
+      "snippet": "PLAIN VERSION: the meeting moved",
+      "historyId": "3002"
+    }
+  ],
+  "nextPageToken": "page-2",
+  "resultSizeEstimate": 3
+}

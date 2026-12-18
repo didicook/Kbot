@@ -7,6 +7,7 @@ mod connectors;
 mod e2e_faults;
 mod e2e_window;
 mod events;
+mod gmail;
 mod google;
 mod memory;
 mod migrate;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub memory: memory::Compactions,
     /// Google sign-in, the keychain and the access token (TASK-018).
     pub google: google::Google,
+    /// The Gmail reader and its app-wide request slots (TASK-020).
+    pub gmail: gmail::Gmail,
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
@@ -86,6 +89,7 @@ pub fn run() {
                 viewing: Mutex::new(None),
                 memory: memory::Compactions::default(),
                 google,
+                gmail: gmail::Gmail::for_app(),
             });
             // Undo steps owed when Kbot last quit are lost: never use a
             // refresh token the connector row doesn't name (TASK-018, review r3).
@@ -192,6 +196,13 @@ pub fn run() {
             // E2E-003: drives a token refresh in e2e tests; absent from release builds.
             #[cfg(feature = "e2e")]
             commands::e2e_gmail_access_token,
+            // TASK-020: the Gmail reader against the fake Google; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_search,
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_thread,
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_message,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

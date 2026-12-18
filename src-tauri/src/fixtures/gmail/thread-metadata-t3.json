@@ -1,0 +1,38 @@
+{
+  "id": "t3",
+  "messages": [
+    {
+      "id": "t3-a",
+      "labelIds": [
+        "INBOX",
+        "CATEGORY_UPDATES"
+      ],
+      "internalDate": "1765789200000",
+      "payload": {
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Vendor Support <support@vendor.example.com>"
+          },
+          {
+            "name": "To",
+            "value": "test@example.com"
+          },
+          {
+            "name": "Subject",
+            "value": "=?UTF-8?Q?Delivery_delayed_=E2=80=93_order_4411?="
+          },
+          {
+            "name": "Date",
+            "value": "Mon"
+          }
+        ],
+        "body": {
+          "size": 40
+        }
+      }
+    }
+  ]
+}
