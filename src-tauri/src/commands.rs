@@ -345,6 +345,10 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
             crate::scheduler::check_date(schedule, old.config.schedule.as_ref(), chrono::Local::now())?;
         }
         save_config(&store, &bot_id, &old.config, &config)?;
+        if old.config.connectors != config.connectors {
+            // A Gmail line is shown again after the switch was off (TASK-023 A4).
+            state.gmail_notices.forget(&bot_id);
+        }
         (store.bot(&bot_id)?, !old.config.memory && config.memory)
     };
     events::bots_changed(&app);
@@ -1201,6 +1205,34 @@ mod tests {
             assert_eq!(store.bot(id).unwrap().config, *to);
             assert_eq!(store.bot(id).unwrap().config.instructions, "Be brief");
             assert_eq!(store.messages(id).len(), 2);
+        }
+    }
+
+    /// TASK-023 U11 (AC-6): changing the Gmail switch (either way) starts a
+    /// new CLI conversation; saving it unchanged keeps it.
+    #[test]
+    fn gmail_switch_drops_sessions_either_way() {
+        use crate::models::{BotConnectors, Provider};
+        let off = AgentConfig::for_new_bot();
+        let on = AgentConfig { connectors: BotConnectors { gmail: true }, ..off.clone() };
+        assert!(!same_session(&off, &on));
+        assert!(!same_session(&on, &off));
+        assert!(same_session(&on, &on.clone()));
+        assert!(same_session(&off, &off.clone()));
+
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mail", BotImage::Bot01).unwrap();
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        for (from, to, kept) in [(&off, &on, false), (&on, &on, true), (&on, &off, false), (&off, &off, true)] {
+            store.set_session_id(id, Provider::Claude, Some("s1")).unwrap();
+            store.set_session_id(id, Provider::Codex, Some("t1")).unwrap();
+            let old = store.bot(id).unwrap().config;
+            assert_eq!(&old, from);
+            save_config(&store, id, &old, to).unwrap();
+            assert_eq!(store.session_id(id, Provider::Claude).unwrap(), kept.then(|| "s1".to_string()), "{from:?} -> {to:?}");
+            assert_eq!(store.session_id(id, Provider::Codex).unwrap(), kept.then(|| "t1".to_string()));
+            assert_eq!(store.bot(id).unwrap().config.connectors.gmail, to.connectors.gmail);
         }
     }
 
