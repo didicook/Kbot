@@ -540,9 +540,8 @@ pub async fn remove(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn()
 /// `reconnect` (AC-3b). A rotated refresh token is saved before the access
 /// token is handed out; if the keychain refuses it, the call fails and the
 /// rotated token is kept in memory and used (and saved) on the next call.
-/// First caller: the Gmail reader (TASK-020, `gmail.rs`); the allow stays
-/// until TASK-021 gives the reader a release caller.
-#[allow(dead_code)]
+/// Called by the Gmail reader (TASK-020, `gmail.rs`), whose first release
+/// caller is the bots' Gmail tools (TASK-022, `mcp_server.rs`).
 pub async fn access_token(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<String> {
     if let Some(token) = google.cached_token() {
         return Ok(token);

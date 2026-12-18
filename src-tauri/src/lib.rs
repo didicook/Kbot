@@ -8,7 +8,10 @@ mod e2e_faults;
 mod e2e_window;
 mod events;
 mod gmail;
+#[cfg(test)]
+mod gmail_fake;
 mod google;
+mod mcp_server;
 mod memory;
 mod migrate;
 mod models;
@@ -43,6 +46,8 @@ pub struct AppState {
     pub google: google::Google,
     /// The Gmail reader and its app-wide request slots (TASK-020).
     pub gmail: gmail::Gmail,
+    /// Kbot's MCP server for the bots' Gmail tools (TASK-022); no port if it didn't start.
+    pub mcp: mcp_server::McpInfo,
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
@@ -78,6 +83,9 @@ pub fn run() {
                 handle.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
             });
             let google = google::Google::for_app(&dir, open_url);
+            // TASK-022: bound before `manage` so the port is known. A failure
+            // is logged and the app runs without the Gmail tools.
+            let mcp = mcp_server::open();
             app.manage(AppState {
                 store: Mutex::new(store),
                 data_dir: dir,
@@ -90,7 +98,11 @@ pub fn run() {
                 memory: memory::Compactions::default(),
                 google,
                 gmail: gmail::Gmail::for_app(),
+                mcp: mcp_server::McpInfo { port: mcp.as_ref().map(|(_, port)| *port) },
             });
+            if let Some((listener, _)) = mcp {
+                tauri::async_runtime::spawn(mcp_server::serve(listener, mcp_server::AppDeps(app.handle().clone())));
+            }
             // Undo steps owed when Kbot last quit are lost: never use a
             // refresh token the connector row doesn't name (TASK-018, review r3).
             let handle = app.handle().clone();
@@ -203,6 +215,13 @@ pub fn run() {
             commands::e2e_gmail_thread,
             #[cfg(feature = "e2e")]
             commands::e2e_gmail_message,
+            // TASK-022: act as a running bot's CLI against the MCP server; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_mcp_url,
+            #[cfg(feature = "e2e")]
+            commands::e2e_mcp_start_run,
+            #[cfg(feature = "e2e")]
+            commands::e2e_mcp_end_run,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

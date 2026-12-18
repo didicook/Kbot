@@ -480,7 +480,7 @@ pub fn run_now(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdRes
     if bot.config.schedule.is_none() {
         return Err("This bot has no scheduled job.".into());
     }
-    let ticket = state.runs.start(&app, &bot_id).ok_or(BUSY)?;
+    let ticket = state.runs.start_job(&app, &bot_id).ok_or(BUSY)?;
     state.store.lock().unwrap().set_last_run_at(&bot_id, chrono::Local::now().timestamp_millis())?;
     agent::spawn(app, ticket, Trigger::Job { manual: true, late: None });
     Ok(())
@@ -1477,4 +1477,44 @@ pub async fn e2e_gmail_message(app: AppHandle, state: State<'_, AppState>, messa
     let on_change = connectors_changed(&app);
     let email = state.gmail.message(&gmail_access(&state, &on_change), &message_id).await?;
     Ok(serde_json::json!({ "text": crate::gmail::render_emails(std::slice::from_ref(&email)), "email": email }))
+}
+
+// TASK-022: lets an e2e test act as the CLI of a running bot against Kbot's
+// MCP server (decision G3, like TASK-020's R2). Not in `api.ts` /
+// `mockBackend.ts`: test plumbing that never ships.
+
+/// Runs started by `e2e_mcp_start_run`, by secret; dropping one ends it.
+#[cfg(feature = "e2e")]
+static E2E_RUNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, crate::runs::Ticket>>> = std::sync::LazyLock::new(Default::default);
+
+/// The MCP server's URL, e.g. `http://127.0.0.1:51234/mcp`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_mcp_url(state: State<AppState>) -> CmdResult<String> {
+    state.mcp.url().ok_or_else(|| crate::mcp_server::UNAVAILABLE.to_string())
+}
+
+/// Starts a real run of `bot_id` (`kind`: `chat` or `job`); the bot shows as
+/// busy until `e2e_mcp_end_run`. `{ secret }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_mcp_start_run(app: AppHandle, state: State<AppState>, bot_id: String, kind: String) -> CmdResult<serde_json::Value> {
+    let ticket = match kind.as_str() {
+        "chat" => state.runs.start(&app, &bot_id),
+        "job" => state.runs.start_job(&app, &bot_id),
+        _ => return Err("kind must be chat or job".into()),
+    }
+    .ok_or(BUSY)?;
+    let secret = ticket.mcp_secret.clone();
+    E2E_RUNS.lock().unwrap_or_else(|e| e.into_inner()).insert(secret.clone(), ticket);
+    Ok(serde_json::json!({ "secret": secret }))
+}
+
+/// Ends a run started by `e2e_mcp_start_run`; its secret stops working.
+/// `false` if no such run.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_mcp_end_run(secret: String) -> CmdResult<bool> {
+    let ticket = E2E_RUNS.lock().unwrap_or_else(|e| e.into_inner()).remove(&secret);
+    Ok(ticket.is_some())
 }
