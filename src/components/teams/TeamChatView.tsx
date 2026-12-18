@@ -7,7 +7,7 @@ import { useMessages, useTags } from "../../lib/hooks";
 import type { Bot, Message, Team } from "../../lib/types";
 import { AiChip } from "../AiChip";
 import { BotAvatar } from "../avatars/BotAvatar";
-import { MessageItem } from "../ChatView";
+import { MessageItem, Typing } from "../ChatView";
 import { Composer, type Mention } from "../Composer";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { EditBotDialog } from "../EditBotDialog";
@@ -16,7 +16,7 @@ import { TagPills, tagsOf } from "../tags";
 import { CheckNote, LeadAvatar, Speaker, TeamAvatar } from "./parts";
 import { PlanCard } from "./PlanCard";
 import type { TeamSettingsTab } from "./TeamSettingsDialog";
-import { MessageText } from "../MessageText";
+import { bubble, MessageText } from "../MessageText";
 
 /** The member a message starts with, as "@Name"; the longest name wins. */
 export function mentionOf(text: string, members: Bot[]): Bot | undefined {
@@ -198,22 +198,8 @@ export function TeamChatView({
 
 function Bubble({ text }: { text: string }) {
   return (
-    <div className="self-stretch rounded-2xl bg-bubble px-3.5 py-[11px]">
+    <div className={`${bubble} bg-bubble`}>
       <MessageText text={text} />
-    </div>
-  );
-}
-
-function Typing() {
-  return (
-    <div aria-label="Working" className="flex gap-1 rounded-2xl bg-bubble px-3.5 py-[15px]">
-      {[0, 150, 300].map((delay) => (
-        <span
-          key={delay}
-          className="size-[6px] animate-bounce rounded-full bg-hint"
-          style={{ animationDelay: `${delay}ms`, animationDuration: "1s" }}
-        />
-      ))}
     </div>
   );
 }

@@ -21,7 +21,7 @@ import {
 import { SettingsPanel } from "./SettingsPanel";
 import { TagPills, tagsOf } from "./tags";
 import { BriefBubble, CheckNote, LeadAvatar, StatusLabel } from "./teams/parts";
-import { MessageText } from "./MessageText";
+import { bubble, chatText, MessageText, userBubble } from "./MessageText";
 
 export function ChatView({
   bot,
@@ -244,8 +244,8 @@ export function MessageItem({
       return (
         <div className="flex flex-col items-end gap-1.5 self-stretch">
           {steppingIn && <p className="text-[12px] font-medium text-subtle">You · stepping in</p>}
-          <div className="rounded-2xl bg-user-bubble px-3.5 py-[11px]">
-            <p className="selectable max-w-[400px] text-[14px] leading-[21px] break-words whitespace-pre-wrap text-white">
+          <div className={userBubble}>
+            <p className={`selectable whitespace-pre-wrap text-white ${chatText}`}>
               {message.text}
             </p>
           </div>
@@ -259,7 +259,7 @@ export function MessageItem({
       return (
         <div className="flex flex-col items-start gap-1.5 self-stretch">
           <p className="text-[12px] font-medium text-subtle">{message.name}</p>
-          <div className="self-stretch rounded-2xl bg-bubble px-3.5 py-[11px]">
+          <div className={`${bubble} bg-bubble`}>
             <MessageText text={message.text} />
           </div>
         </div>
@@ -268,7 +268,7 @@ export function MessageItem({
       return null;
     case "agent":
       return (
-        <div className="self-stretch rounded-2xl bg-bubble px-3.5 py-[11px]">
+        <div className={`${bubble} bg-bubble`}>
           <MessageText text={message.text} />
         </div>
       );
@@ -295,17 +295,11 @@ export function MessageItem({
   }
 }
 
-/** Shown while the bot is busy (`kbot://run`). */
-function Typing() {
+/** Shown while the bot is busy (`kbot://run`): a spinner, not its tool calls. */
+export function Typing() {
   return (
-    <div data-testid="typing" aria-label="Working" className="flex gap-1 rounded-2xl bg-bubble px-3.5 py-[15px]">
-      {[0, 150, 300].map((delay) => (
-        <span
-          key={delay}
-          className="size-[6px] animate-bounce rounded-full bg-hint"
-          style={{ animationDelay: `${delay}ms`, animationDuration: "1s" }}
-        />
-      ))}
+    <div data-testid="typing" role="status" aria-label="Working" className="flex items-center px-1 py-2">
+      <span className="size-[18px] animate-spin rounded-full border-2 border-line border-t-subtle" />
     </div>
   );
 }

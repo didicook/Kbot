@@ -60,17 +60,164 @@ export function parseBlocks(text: string): Block[] {
 
 const strip = (cell: string) => cell.replace(/^\*\*(.*)\*\*$/, "$1").replace(/^`(.*)`$/, "$1");
 
+/** Bubble shapes shared by every chat (bot, member, team, brief). */
+export const bubble = "w-fit max-w-[min(760px,100%)] min-w-0 rounded-[22px] px-4 py-3";
+/** The user's own message: a green pill on the right. */
+export const userBubble = "w-fit max-w-[min(600px,85%)] min-w-0 rounded-[24px] bg-user-bubble px-4 py-3";
+/** Message text: the system font, a little larger and airier than the UI. */
+export const chatText = "font-chat text-[14px] leading-[21px] break-words";
+
+type Chunk =
+  | { kind: "para"; text: string }
+  | { kind: "heading"; text: string }
+  | { kind: "list"; ordered: boolean; start: number; items: string[] }
+  | { kind: "code"; text: string };
+
+const bullet = /^\s*([-*\u2022])\s+(.*)$/;
+const numbered = /^\s*(\d+)[.)]\s+(.*)$/;
+
+/**
+ * Splits a plain-text run into paragraphs, headings, bullet or numbered
+ * lists, and ``` code blocks. Single newlines inside a paragraph are kept.
+ */
+export function parseChunks(text: string): Chunk[] {
+  const chunks: Chunk[] = [];
+  let para: string[] = [];
+  let list: Extract<Chunk, { kind: "list" }> | undefined;
+  let code: string[] | undefined;
+  const flush = () => {
+    if (para.length) chunks.push({ kind: "para", text: para.join("\n") });
+    para = [];
+    if (list) chunks.push(list);
+    list = undefined;
+  };
+
+  for (const line of text.split("\n")) {
+    if (line.trim().startsWith("```")) {
+      if (code) {
+        chunks.push({ kind: "code", text: code.join("\n") });
+        code = undefined;
+      } else {
+        flush();
+        code = [];
+      }
+      continue;
+    }
+    if (code) {
+      code.push(line);
+      continue;
+    }
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+    const heading = /^#{1,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      flush();
+      chunks.push({ kind: "heading", text: heading[1] });
+      continue;
+    }
+    const b = bullet.exec(line);
+    const n = b ? undefined : numbered.exec(line);
+    if (b || n) {
+      const ordered = !!n;
+      if (!list || list.ordered !== ordered) {
+        flush();
+        list = { kind: "list", ordered, start: n ? Number(n[1]) : 1, items: [] };
+      }
+      list.items.push((b ?? n)![2]);
+      continue;
+    }
+    // An indented line under a list item carries that item on.
+    if (list && /^\s+/.test(line)) {
+      list.items[list.items.length - 1] += "\n" + line.trim();
+      continue;
+    }
+    if (list) flush();
+    para.push(line);
+  }
+  if (code) chunks.push({ kind: "code", text: code.join("\n") });
+  flush();
+  return chunks;
+}
+
+const codeTint = "bg-[color-mix(in_srgb,currentColor_8%,transparent)]";
+
+/** **bold** and `code` inside a line. */
+function Inline({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(\*\*[^*\n]+?\*\*|`[^`\n]+`)/g).map((part, i) =>
+        part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
+          <strong key={i} className="font-semibold">
+            {part.slice(2, -2)}
+          </strong>
+        ) : part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+          <code key={i} className={`rounded-[5px] px-[5px] py-px font-mono text-[0.88em] ${codeTint}`}>
+            {part.slice(1, -1)}
+          </code>
+        ) : (
+          part
+        ),
+      )}
+    </>
+  );
+}
+
+function TextRun({ text }: { text: string }) {
+  return (
+    <>
+      {parseChunks(text).map((c, i) => {
+        switch (c.kind) {
+          case "para":
+            return (
+              <p key={i} className="whitespace-pre-wrap">
+                <Inline text={c.text} />
+              </p>
+            );
+          case "heading":
+            return (
+              <p key={i} className="font-semibold">
+                <Inline text={c.text} />
+              </p>
+            );
+          case "code":
+            return (
+              <pre key={i} className={`overflow-x-auto rounded-xl px-3 py-2.5 font-mono text-[13px] leading-[19px] ${codeTint}`}>
+                {c.text}
+              </pre>
+            );
+          case "list": {
+            const List = c.ordered ? "ol" : "ul";
+            return (
+              <List
+                key={i}
+                start={c.ordered ? c.start : undefined}
+                className={`flex flex-col gap-1.5 pl-6 marker:text-muted ${c.ordered ? "list-decimal" : "list-disc"}`}
+              >
+                {c.items.map((item, k) => (
+                  <li key={k} className="pl-1 whitespace-pre-wrap">
+                    <Inline text={item} />
+                  </li>
+                ))}
+              </List>
+            );
+          }
+        }
+      })}
+    </>
+  );
+}
+
 export function MessageText({ text }: { text: string }) {
   const blocks = parseBlocks(text);
   return (
-    <div className="flex flex-col gap-2.5">
+    <div className={`selectable flex flex-col gap-3 text-ink ${chatText}`}>
       {blocks.map((b, i) =>
         b.kind === "text" ? (
-          <p key={i} className="selectable text-[14px] leading-[21px] break-words whitespace-pre-wrap text-ink">
-            {b.text}
-          </p>
+          <TextRun key={i} text={b.text} />
         ) : (
-          <div key={i} className="overflow-x-auto rounded-lg border border-modal-line bg-surface">
+          <div key={i} className="overflow-x-auto rounded-xl border border-modal-line bg-surface">
             <table className="selectable w-full border-collapse text-left text-[13px] leading-[19px] text-ink">
               <thead>
                 <tr>
@@ -86,7 +233,7 @@ export function MessageText({ text }: { text: string }) {
                   <tr key={r} className={r < b.rows.length - 1 ? "border-b border-modal-line" : ""}>
                     {row.map((c, k) => (
                       <td key={k} className="px-3 py-2 align-top">
-                        {strip(c)}
+                        <Inline text={strip(c)} />
                       </td>
                     ))}
                   </tr>

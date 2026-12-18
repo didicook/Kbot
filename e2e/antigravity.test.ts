@@ -122,8 +122,9 @@ test("Antigravity is picked in Settings, then a new bot is set up and chats thro
     await waitForText(browser, "Setup complete");
 
     await send(browser, name, "hello there");
-    await waitForText(browser, "Running echo hi");
     await waitForText(browser, "Agy reply to: hello there");
+    // Tool calls aren't posted in the chat; the spinner covers them.
+    assert.ok(!(await browser.$("body").getText()).includes("Running echo hi"), "no tool-call line in the chat");
     await send(browser, name, "and again");
     await waitForText(browser, "Agy reply to: and again");
   } finally {
