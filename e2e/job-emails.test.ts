@@ -4,6 +4,10 @@
 //
 // P1: J-1, J-2, J-3a, J-3b, J-4, J-5, J-6, J-7a, J-7b, J-7c, J-8a, J-8b, J-9.
 // P2: J-7d, J-11, J-12, J-13, J-14, J-19 (J-15 is folded into J-7b).
+// Review r1 fixes (Step 7, `31d97e2`): J-2's "Last run" as rendered in the
+// open Settings panel; a failed first run is retried from its own window;
+// a CLI that exits without finishing its turn posts "<CLI> stopped without an
+// answer." and keeps the emails for the next run.
 // Browser mock only (`npm run dev`): J-10a..d. Not e2e: J-16, J-17, J-18,
 // J-20, J-21 (unit tests / static checks, see the cases file).
 //
@@ -122,7 +126,14 @@ async function openApp(fake: FakeGoogle, connect: boolean) {
   const dataDir = mkdtempSync(join(tmpdir(), "kbot-e2e-jobmail-"));
   const prompts = join(dataDir, "claude-prompts.jsonl");
   const agyLog = join(dataDir, "agy-log.jsonl");
-  const session = await launch(dataDir, { ...fake.env(), KBOT_E2E_GMAIL_RETRY_MS: "20", FAKE_CLAUDE_PROMPTS: prompts, FAKE_AGY_LOG: agyLog });
+  const noResult = join(dataDir, "fake-claude-no-result");
+  const session = await launch(dataDir, {
+    ...fake.env(),
+    KBOT_E2E_GMAIL_RETRY_MS: "20",
+    FAKE_CLAUDE_PROMPTS: prompts,
+    FAKE_AGY_LOG: agyLog,
+    FAKE_CLAUDE_NO_RESULT_FILE: noResult,
+  });
   const b = session.browser;
   try {
     // A fresh window is blank until React mounts.
@@ -153,6 +164,8 @@ async function openApp(fake: FakeGoogle, connect: boolean) {
         .filter((r) => typeof r.prompt === "string"),
     notifications: () => lines(join(dataDir, "notifications.jsonl")).map((l) => JSON.parse(l) as { title: string; body: string }),
     openedUrls: () => lines(join(dataDir, "opened-urls.txt")),
+    /** The next Claude chat run exits 0 without a result: "empty" (no output) or "cut" (reply streamed, no result line). */
+    armNoResult: (mode: "empty" | "cut") => writeFileSync(noResult, mode),
     async close() {
       await session.close();
       rmSync(dataDir, { recursive: true, force: true });
@@ -273,6 +286,16 @@ function checkErrorRun(t: TC, id: string, r: Run, line: string, botName: string)
 }
 
 const ago = (ms: number) => Date.now() - ms;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The "Last run: …" line the bot's open Settings panel shows (null = none). */
+const shownLastRun = (b: Browser, name: string) =>
+  b.execute((name: string) => {
+    const aside = document.querySelector(`aside[aria-label="${CSS.escape(name)} settings"]`);
+    if (!aside) return "no panel";
+    return [...aside.querySelectorAll("p")].map((p) => p.textContent?.trim() ?? "").find((x) => x.startsWith("Last run:")) ?? null;
+  }, name);
+/** What the panel should show for `ms`, formatted by the app's own webview. */
+const lastRunFor = (b: Browser, ms: number | null) => b.execute((ms: number | null) => (ms === null ? null : `Last run: ${new Date(ms).toLocaleString()}`), ms);
 /** J-1's inbox: 2 unread (now−10 min, now−5 min), 1 read (now−5 min), 1 unread at now−30 h. */
 const j1Inbox = (): InboxEmail[] => [
   { id: "j1-u1", at: ago(10 * MIN), unread: true, subject: "Unread ten minutes", body: "First unread email." },
@@ -491,6 +514,96 @@ describe("Emails in scheduled jobs, connected", () => {
     t.done();
   });
 
+  test("J-12 (r2): a first run that failed is retried from its own window", async () => {
+    const t = new TC("J-12-first");
+    fake.reset();
+    fake.setInbox([{ id: "j12f-a", at: ago(10 * MIN), unread: true, subject: "Waiting since the first try", body: "A." }]);
+    const bot = await jobBot(b, "Mail J12 First", UNREAD);
+    fake.set({ gmail: "drop" });
+    const f1 = await observe(app, fake, bot);
+    await sleep(1_200); // later attempts start in a later second
+    const f2 = await observe(app, fake, bot);
+    await sleep(1_200);
+    fake.set({ gmail: "ok" });
+    const ok = await observe(app, fake, bot);
+    t.keep("fail1", brief(f1));
+    t.keep("fail2", brief(f2));
+    t.keep("recovery", brief(ok));
+    t.eq(`first attempt: one line "${OFFLINE}", no CLI run`, [f1.msgs.map((m) => [m.type, m.text]), f1.runs.length], [[["system", OFFLINE]], 0]);
+    t.eq("second attempt: no new line, no CLI run", [f2.msgs, f2.runs.length], [[], 0]);
+    const first = Math.floor((f1.start - 24 * HOUR) / 1000);
+    const firstEnd = Math.floor((f1.end - 24 * HOUR) / 1000);
+    const a1 = afterOf(f1.searches[0]?.q);
+    const a2 = afterOf(f2.searches[0]?.q);
+    const a3 = afterOf(ok.searches[0]?.q);
+    const afters = { a1, a2, a3, first, firstEnd, f2Window: Math.floor((f2.start - 24 * HOUR) / 1000), okWindow: Math.floor((ok.start - 24 * HOUR) / 1000) };
+    t.keep("afters", afters);
+    t.check("first attempt searched after: = its start − 24 h", a1 >= first && a1 <= firstEnd, afters);
+    t.eq("second attempt searched from the same after:", a2, a1);
+    t.eq("recovery searched from the first attempt's after:", a3, a1);
+    t.check("… not from its own time − 24 h", a3 < afters.okWindow && a3 < afters.f2Window, afters);
+    checkHeaderAndReply(t, "recovery", ok, header(1));
+    checkPrompt(t, "recovery", ok.runs[0]?.prompt ?? "", null, ["Waiting since the first try"], []);
+    // Once it answered, the window moves on.
+    const next = await observe(app, fake, bot);
+    t.keep("next", brief(next));
+    const a4 = afterOf(next.searches[0]?.q);
+    t.check("after the answered run, the next search starts at that run (≥ its start)", a4 >= Math.floor(ok.start / 1000) && a4 <= Math.ceil(next.start / 1000), { a4, okStart: ok.start });
+    t.eq("… so the next run has nothing new and is silent", [next.msgs, next.runs.length], [[], 0]);
+    t.done();
+  });
+
+  test("No answer (r2): a CLI that exits without finishing keeps the emails for the next run", async () => {
+    const t = new TC("J-no-answer");
+    fake.reset();
+    fake.setInbox(j1Inbox());
+    const bot = await jobBot(b, "Mail No Answer", UNREAD);
+    const line = bot.config.extendedTools
+      ? "Claude Code stopped without an answer. This bot uses your own Claude Code setup. Turn off MCP servers & tools in Edit \u203a Agent Info to run it isolated."
+      : "Claude Code stopped without an answer.";
+    t.keep("extendedTools", bot.config.extendedTools);
+    const want = ["Unread five minutes", "Unread ten minutes"];
+    const notWant = ["Already read", "Thirty hours old"];
+
+    // Empty output, exit 0.
+    app.armNoResult("empty");
+    const e = await observe(app, fake, bot);
+    t.keep("empty", brief(e));
+    t.eq("empty: one CLI run, with the emails", e.runs.length, 1);
+    checkPrompt(t, "empty", e.runs[0]?.prompt ?? "", null, want, notWant);
+    t.eq(`empty: chat = header, then exactly "${line}"`, e.msgs.map((m) => [m.type, m.text]), [["system", header(2)], ["system", line]]);
+    t.eq("empty: the bot is marked unread", e.bot.unread, true);
+    const a1 = afterOf(e.searches[0]?.q);
+
+    // Reply streamed, then cut before the result line, exit 0.
+    await inv(b, "set_viewing", { botId: bot.id });
+    await inv(b, "set_viewing", { botId: null });
+    await sleep(1_200);
+    app.armNoResult("cut");
+    const c = await observe(app, fake, bot);
+    t.keep("cut", brief(c));
+    t.eq("cut: one CLI run, with the same emails", c.runs.length, 1);
+    checkPrompt(t, "cut", c.runs[0]?.prompt ?? "", null, want, notWant);
+    t.eq("cut: first line is the header", c.msgs[0]?.text, header(2));
+    t.eq(`cut: last line is exactly "${line}"`, [c.msgs.at(-1)?.type, c.msgs.at(-1)?.text], ["system", line]);
+    t.eq("cut: searched from the same after: (window not moved)", afterOf(c.searches[0]?.q), a1);
+
+    // A normal finished reply: the same emails again, then the window moves on.
+    await sleep(1_200);
+    const ok = await observe(app, fake, bot);
+    t.keep("ok", brief(ok));
+    t.eq("answered: searched from the same after: again", afterOf(ok.searches[0]?.q), a1);
+    checkHeaderAndReply(t, "answered", ok, header(2));
+    checkPrompt(t, "answered", ok.runs[0]?.prompt ?? "", null, want, notWant);
+    t.check("answered: no 'stopped without an answer' line", !ok.msgs.some((m) => m.text === line), ok.msgs);
+    const next = await observe(app, fake, bot);
+    t.keep("next", brief(next));
+    const a4 = afterOf(next.searches[0]?.q);
+    t.check("after the answered run, the next search starts at it", a4 >= Math.floor(ok.start / 1000) && a4 <= Math.ceil(next.start / 1000), { a4, okStart: ok.start });
+    t.eq("… and is silent (nothing new)", [next.msgs, next.runs.length], [[], 0]);
+    t.done();
+  });
+
   test("J-19: From the last 24 hours", async () => {
     const t = new TC("J-19");
     fake.reset();
@@ -533,6 +646,40 @@ describe("Emails in scheduled jobs, connected", () => {
     t.eq("the second chat prompt resumes the same conversation", flag(second[0]?.args ?? [], "--resume"), s1);
     t.check("neither chat prompt has an <emails> block", [...first, ...second].every((r) => !r.prompt.includes("<emails>")));
     t.eq("Kbot made no Gmail search for the chats", fake.messageSearches().length, 0);
+    t.done();
+  });
+
+  test("J-2 (r2): the open Settings panel shows the new Last run after a silent run", async () => {
+    const t = new TC("J-02-panel");
+    fake.reset();
+    fake.setInbox([]);
+    const bot = await jobBot(b, "Mail J2 Panel", UNREAD);
+    const ui = panelUi(b, bot.name);
+    await ui.open();
+    t.eq('Given: the panel shows no "Last run" yet', await shownLastRun(b, bot.name), null);
+
+    // The panel stays open across both runs; it is never reopened.
+    const shownAfter = async (r: Run, prev: string | null) => {
+      const want = await lastRunFor(b, r.bot.lastRunAt);
+      await b.waitUntil(async () => (await shownLastRun(b, bot.name)) !== prev, { timeout: 5_000, interval: 50 }).catch(() => {});
+      return { want, got: await shownLastRun(b, bot.name) };
+    };
+    const r1 = await observe(app, fake, bot);
+    const s1 = await shownAfter(r1, null);
+    t.keep("run1", { ...brief(r1), shown: s1 });
+    t.eq("run 1: silent (one search, no chat message, no CLI run, no notification)", [r1.searches.length, r1.msgs, r1.runs.length, r1.notes], [1, [], 0, []]);
+    t.check("run 1: Last run saved within the run", r1.bot.lastRunAt !== null && r1.bot.lastRunAt >= r1.start - 1000 && r1.bot.lastRunAt <= r1.end, r1.bot.lastRunAt);
+    t.eq("run 1: the open panel now shows Last run = this run's time (no reopen)", s1.got, s1.want);
+
+    await sleep(1_200); // a different second, so the shown text must change
+    const r2 = await observe(app, fake, bot);
+    const s2 = await shownAfter(r2, s1.got);
+    t.keep("run2", { ...brief(r2), shown: s2 });
+    t.eq("run 2: silent", [r2.searches.length, r2.msgs, r2.runs.length, r2.notes], [1, [], 0, []]);
+    t.check("run 2: Last run moved on", (r2.bot.lastRunAt ?? 0) > (r1.bot.lastRunAt ?? 0), [r1.bot.lastRunAt, r2.bot.lastRunAt]);
+    t.eq("run 2: the open panel shows run 2's time (no reopen)", s2.got, s2.want);
+    t.check("run 2: the shown text changed", s2.got !== s1.got, [s1.got, s2.got]);
+    await ui.close();
     t.done();
   });
 
