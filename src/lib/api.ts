@@ -18,6 +18,8 @@ import type {
   AntigravityStatus,
   CodexModels,
   CodexStatus,
+  ConnectResult,
+  Connector,
   Control,
   Imported,
   ImportPreview,
@@ -167,6 +169,37 @@ export interface Backend {
   onAppSettings(cb: (settings: AppSettings) => void): () => void;
   /** Kbot > Settings… in the macOS menu bar (`kbot://open-settings`). */
   onOpenSettings(cb: () => void): () => void;
+  // Connectors (TASK-018). Error texts are in `src/lib/connectors.ts`.
+  /** The Gmail connector: `[]` when no Google client is imported, else one. */
+  connectors(): Promise<Connector[]>;
+  /**
+   * Checks and saves a Google client file's text; resolves `client_only`.
+   * Replaces an existing client, disconnecting Gmail first. Rejects with
+   * `NOT_A_CLIENT`, `WEB_CLIENT` or `Couldn't save to the keychain: …`;
+   * nothing changes then.
+   */
+  importGoogleClient(json: string): Promise<Connector>;
+  /**
+   * Signs in to Gmail in the system browser and waits (at most 5 minutes).
+   * A second call cancels a waiting one. Rejects with `NO_CLIENT`,
+   * `CANCELLED`, `TIMED_OUT`, `STATE_MISMATCH`, `ACCESS_DENIED`,
+   * `NO_GMAIL_SCOPE`, `INVALID_CLIENT`, `GMAIL_API_OFF`, `OFFLINE`,
+   * `Couldn't save to the keychain: …` or `Google returned an error: …`;
+   * nothing is saved then.
+   */
+  connectGmail(): Promise<ConnectResult>;
+  /** Cancels a waiting `connectGmail` (it rejects `CANCELLED`); whether one was waiting. */
+  cancelConnect(): Promise<boolean>;
+  /**
+   * Forgets the sign-in (also at Google, if reachable) and keeps the client:
+   * `client_only`. Rejects `NO_CLIENT` with nothing imported, or
+   * `Couldn't remove from the keychain: …`.
+   */
+  disconnectGmail(): Promise<Connector>;
+  /** Disconnects if needed, then deletes the client. Rejects `Couldn't remove from the keychain: …`. */
+  removeGoogleClient(): Promise<void>;
+  /** The connector list after every change (`kbot://connectors`). */
+  onConnectors(cb: (connectors: Connector[]) => void): () => void;
 }
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
@@ -272,6 +305,13 @@ const tauriBackend: Backend = {
   onAntigravityStatus: (cb) => subscribe("kbot://antigravity", cb),
   onAppSettings: (cb) => subscribe("kbot://settings", cb),
   onOpenSettings: (cb) => subscribe("kbot://open-settings", cb),
+  connectors: () => invoke("connectors"),
+  importGoogleClient: (json) => invoke("import_google_client", { json }),
+  connectGmail: () => invoke("connect_gmail"),
+  cancelConnect: () => invoke("cancel_connect"),
+  disconnectGmail: () => invoke("disconnect_gmail"),
+  removeGoogleClient: () => invoke("remove_google_client"),
+  onConnectors: (cb) => subscribe("kbot://connectors", cb),
 };
 
 export const backend: Backend = isTauri ? tauriBackend : mockBackend;

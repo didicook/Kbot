@@ -3,9 +3,11 @@ mod antigravity;
 mod claude;
 mod codex;
 mod commands;
+mod connectors;
 mod e2e_faults;
 mod e2e_window;
 mod events;
+mod google;
 mod memory;
 mod migrate;
 mod models;
@@ -36,6 +38,8 @@ pub struct AppState {
     pub viewing: Mutex<Option<String>>,
     /// Memory compactions in flight and failures in a row (TASK-005).
     pub memory: memory::Compactions,
+    /// Google sign-in, the keychain and the access token (TASK-018).
+    pub google: google::Google,
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
@@ -44,7 +48,9 @@ const SETTINGS_MENU_ID: &str = "settings";
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        // Opens Google's sign-in page from Rust (TASK-018); not granted to the webview.
+        .plugin(tauri_plugin_opener::init());
     // WebDriver server on TAURI_WEBDRIVER_PORT, used by the e2e tests in `e2e/`.
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
@@ -63,6 +69,12 @@ pub fn run() {
                 None => app.path().app_data_dir()?,
             };
             let store = store::Store::open(dir.clone())?;
+            let handle = app.handle().clone();
+            let open_url: google::Opener = std::sync::Arc::new(move |url: &str| {
+                use tauri_plugin_opener::OpenerExt;
+                handle.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+            });
+            let google = google::Google::for_app(&dir, open_url);
             app.manage(AppState {
                 store: Mutex::new(store),
                 data_dir: dir,
@@ -73,6 +85,7 @@ pub fn run() {
                 antigravity: antigravity::Antigravity::default(),
                 viewing: Mutex::new(None),
                 memory: memory::Compactions::default(),
+                google,
             });
             // Restores the Dock badge for results left unread last time.
             events::bots_changed(app.handle());
@@ -158,6 +171,12 @@ pub fn run() {
             commands::flush_memory,
             commands::undo_memory,
             commands::remember,
+            commands::connectors,
+            commands::import_google_client,
+            commands::connect_gmail,
+            commands::cancel_connect,
+            commands::disconnect_gmail,
+            commands::remove_google_client,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

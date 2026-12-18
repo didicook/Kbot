@@ -36,6 +36,15 @@
 // 3 s), then posts "Long conversation: started fresh and kept what {bot}
 // remembers." before the reply of the next message or Run now. There are no
 // CLI sessions or prompts here (`<recent_conversation>` is desktop-only).
+// Connectors (TASK-018): one in-memory Gmail connector, starting with none
+// imported. `importGoogleClient` checks the text like Rust (same messages,
+// `src/lib/connectors.ts`); `connectGmail` waits 1.5 s, then connects as
+// test@example.com (Cancel or a second Connect during the wait rejects it
+// "Connection cancelled"). `?connect=denied|noscope|mismatch|invalid_client|timeout`
+// makes it reject after the wait with E8 / E9 / E7 / E10 / E6 instead;
+// `?connect=slow` waits 60 s, so Cancel can be hit by hand. `?keychain=fail`
+// makes import and connect reject "Couldn't save to the keychain: Fake
+// keychain error". Start states (`?gmail=…`) belong to TASK-019.
 
 import type { Backend } from "./api";
 import {
@@ -55,6 +64,18 @@ import {
   UPDATE_FAILED_PREFIX,
 } from "./memory";
 import {
+  ACCESS_DENIED,
+  CANCELLED,
+  GMAIL_SCOPE,
+  INVALID_CLIENT,
+  keychainSave,
+  NO_CLIENT,
+  NO_GMAIL_SCOPE,
+  parseGoogleClient,
+  STATE_MISMATCH,
+  TIMED_OUT,
+} from "./connectors";
+import {
   type AgentConfig,
   type AgentFile,
   type AntigravityModels,
@@ -66,6 +87,8 @@ import {
   type ClaudeStatus,
   type CodexModels,
   type CodexStatus,
+  type Connector,
+  type ConnectResult,
   dateSchedule,
   exportFileName,
   type Imported,
@@ -1339,6 +1362,35 @@ function importFile(file: KbotFile): Imported {
   return { id: t.id, botIds: [lead.id, ...members.map(({ b }) => b.id)], teamId: t.id };
 }
 
+// Connectors (TASK-018).
+
+let gmail: Connector | null = null;
+const connectorListeners = new Set<(connectors: Connector[]) => void>();
+const connectorList = (): Connector[] => (gmail ? [structuredClone(gmail)] : []);
+const emitConnectors = () => connectorListeners.forEach((cb) => cb(connectorList()));
+const connectMode = query.get("connect");
+const failKeychain = query.get("keychain") === "fail";
+const FAKE_KEYCHAIN_ERROR = "Fake keychain error";
+/** The waiting `connectGmail`, if any. */
+let waitingConnect: { cancel: () => void } | null = null;
+
+/** Cancels the waiting sign-in (it rejects "Connection cancelled"); whether there was one. */
+function stopWaitingConnect(): boolean {
+  const waiting = waitingConnect;
+  waitingConnect = null;
+  waiting?.cancel();
+  return waiting !== null;
+}
+
+/** What `?connect=` makes the sign-in fail with, if anything. */
+const CONNECT_FAILURES: Record<string, string> = {
+  denied: ACCESS_DENIED,
+  noscope: NO_GMAIL_SCOPE,
+  mismatch: STATE_MISMATCH,
+  invalid_client: INVALID_CLIENT,
+  timeout: TIMED_OUT,
+};
+
 export const mockBackend: Backend = {
   listBots: async () => structuredClone(bots),
   getMessages: async (botId) => structuredClone(conversations.get(botId) ?? []),
@@ -2006,6 +2058,67 @@ export const mockBackend: Backend = {
     return () => memoryListeners.delete(cb);
   },
   onOpenSettings: () => () => {},
+  connectors: async () => connectorList(),
+  importGoogleClient: async (json) => {
+    const client = parseGoogleClient(json);
+    if (failKeychain) throw new Error(keychainSave(FAKE_KEYCHAIN_ERROR));
+    stopWaitingConnect();
+    gmail = {
+      id: "gmail",
+      projectId: client.projectId,
+      clientId: client.clientId,
+      account: null,
+      scopes: null,
+      status: "client_only",
+      connectedAt: null,
+    };
+    emitConnectors();
+    return structuredClone(gmail);
+  },
+  connectGmail: async () => {
+    if (!gmail) throw new Error(NO_CLIENT);
+    stopWaitingConnect();
+    return new Promise<ConnectResult>((resolve, reject) => {
+      const timer = setTimeout(
+        () => {
+          if (waitingConnect !== me) return;
+          waitingConnect = null;
+          const failure = connectMode ? CONNECT_FAILURES[connectMode] : undefined;
+          if (failure) return reject(new Error(failure));
+          if (failKeychain) return reject(new Error(keychainSave(FAKE_KEYCHAIN_ERROR)));
+          if (!gmail) return reject(new Error(CANCELLED));
+          gmail = { ...gmail, account: "test@example.com", scopes: GMAIL_SCOPE, status: "connected", connectedAt: Date.now() };
+          emitConnectors();
+          resolve({ account: "test@example.com", status: "connected" });
+        },
+        connectMode === "slow" ? 60_000 : 1500,
+      );
+      const me = {
+        cancel: () => {
+          clearTimeout(timer);
+          reject(new Error(CANCELLED));
+        },
+      };
+      waitingConnect = me;
+    });
+  },
+  cancelConnect: async () => stopWaitingConnect(),
+  disconnectGmail: async () => {
+    stopWaitingConnect();
+    if (!gmail) throw new Error(NO_CLIENT);
+    gmail = { ...gmail, account: null, scopes: null, status: "client_only", connectedAt: null };
+    emitConnectors();
+    return structuredClone(gmail);
+  },
+  removeGoogleClient: async () => {
+    stopWaitingConnect();
+    gmail = null;
+    emitConnectors();
+  },
+  onConnectors: (cb) => {
+    connectorListeners.add(cb);
+    return () => connectorListeners.delete(cb);
+  },
 };
 
 /**

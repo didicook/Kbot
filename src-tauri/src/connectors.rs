@@ -1,0 +1,1132 @@
+//! The Gmail connector (TASK-018): import a Google client, connect, cancel,
+//! disconnect, remove, and the one place that hands out an access token.
+//!
+//! Works on a `Store` (the `connectors` row) and a `google::Google` (the
+//! keychain, the browser, Google). `on_change` runs after every successful
+//! state change; the app emits `kbot://connectors` from it. Never holds the
+//! store's lock across an `.await`.
+
+use std::sync::Mutex;
+
+use tokio::net::TcpListener;
+
+use crate::google::{self, CLIENT_KEY, ClientSecret, Google, GoogleError, TOKEN_KEY};
+use crate::models::{ConnectResult, Connector, ConnectorStatus};
+use crate::store::Store;
+
+/// The only connector today.
+pub const GMAIL: &str = "gmail";
+
+type Result<T> = std::result::Result<T, GoogleError>;
+
+fn with_store<T>(store: &Mutex<Store>, f: impl FnOnce(&Store) -> std::result::Result<T, String>) -> Result<T> {
+    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+    f(&store).map_err(GoogleError::Database)
+}
+
+fn row(store: &Mutex<Store>) -> Result<Option<Connector>> {
+    with_store(store, |s| s.connector(GMAIL))
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// `connectors`: 0 or 1 connector.
+pub fn list(store: &Mutex<Store>) -> Result<Vec<Connector>> {
+    with_store(store, |s| s.connectors())
+}
+
+/// `import_google_client` (F1, R3): checks the file, disconnects a
+/// connected Gmail, saves the client and leaves the connector `client_only`.
+/// A rejected file changes nothing.
+pub async fn import(store: &Mutex<Store>, google: &Google, json: &str, on_change: &(dyn Fn() + Send + Sync)) -> Result<Connector> {
+    let file = google::parse_client(json)?;
+    // The waiting sign-in used the old client.
+    google.cancel_pending();
+    if let Some(current) = row(store)?
+        && current.status != ConnectorStatus::ClientOnly
+    {
+        disconnect_inner(store, google).await?;
+    }
+    google.bump_generation();
+    let previous = google.secret(CLIENT_KEY).await.ok().flatten();
+    let value = serde_json::to_string(&ClientSecret { client_id: file.client_id.clone(), client_secret: file.client_secret.clone() })
+        .map_err(|e| GoogleError::KeychainSave(e.to_string()))?;
+    google.set_secret(CLIENT_KEY, value).await?;
+    if let Err(e) = with_store(store, |s| s.set_connector_client(GMAIL, &file.project_id, &file.client_id)) {
+        // Put the old client back so the keychain matches the row.
+        let _ = match previous {
+            Some(previous) => google.set_secret(CLIENT_KEY, previous).await,
+            None => google.delete_secret(CLIENT_KEY).await,
+        };
+        return Err(e);
+    }
+    on_change();
+    row(store)?.ok_or_else(|| GoogleError::Database("unknown connector gmail".into()))
+}
+
+/// `cancel_connect`: whether a sign-in was waiting.
+pub fn cancel(google: &Google) -> bool {
+    google.cancel_pending()
+}
+
+/// `connect_gmail` (F2): signs in through the browser and saves the sign-in.
+pub async fn connect(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<ConnectResult> {
+    if row(store)?.is_none() {
+        return Err(GoogleError::NoClient);
+    }
+    let client = google.client().await?.ok_or(GoogleError::NoClient)?;
+    let (attempt, cancelled) = google.begin_attempt();
+    let result = sign_in(store, google, &client, cancelled).await;
+    google.end_attempt(attempt);
+    if result.is_ok() {
+        on_change();
+    }
+    result
+}
+
+async fn sign_in(
+    store: &Mutex<Store>,
+    google: &Google,
+    client: &ClientSecret,
+    mut cancelled: tokio::sync::oneshot::Receiver<()>,
+) -> Result<ConnectResult> {
+    let generation = google.bump_generation();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| GoogleError::Google(format!("listener: {}", e.kind())))?;
+    let port = listener.local_addr().map_err(|e| GoogleError::Google(format!("listener: {}", e.kind())))?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}");
+    let verifier = google::new_verifier();
+    let state = google::new_state();
+    let url = google::auth_url(&google.http.endpoints.auth, &client.client_id, &redirect_uri, &google::challenge(&verifier), &state);
+    (google.opener)(&url).map_err(GoogleError::Browser)?;
+
+    let (stream, callback) = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(GoogleError::Cancelled),
+        _ = tokio::time::sleep(google.connect_timeout) => return Err(GoogleError::Timeout),
+        answer = google::wait_callback(&listener) => answer,
+    };
+    // Single-use (R6): nothing else is accepted from here on.
+    drop(listener);
+
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancelled => Err(GoogleError::Cancelled),
+        r = finish(store, google, client, callback, &state, &verifier, &redirect_uri, generation) => r,
+    };
+    let page = match &result {
+        Ok(_) => google::success_page(),
+        Err(e) => google::error_page(&e.to_string()),
+    };
+    google::respond(stream, "200 OK", &page).await;
+    result
+}
+
+/// From the browser's answer to a saved sign-in (B4 steps 8 and 9).
+#[allow(clippy::too_many_arguments)]
+async fn finish(
+    store: &Mutex<Store>,
+    google: &Google,
+    client: &ClientSecret,
+    callback: google::Callback,
+    state: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    generation: u64,
+) -> Result<ConnectResult> {
+    if callback.state.as_deref() != Some(state) {
+        return Err(GoogleError::StateMismatch);
+    }
+    if let Some(error) = &callback.error {
+        return Err(google::callback_error(error));
+    }
+    let code = callback.code.as_deref().filter(|c| !c.is_empty()).ok_or_else(|| GoogleError::Google("no code".into()))?;
+    let tokens = google.http.exchange(client, code, verifier, redirect_uri).await?;
+    // Past this point Google has granted something: forget it on any failure.
+    let grant = tokens.refresh_token.clone().unwrap_or_else(|| tokens.access_token.clone());
+    let saved = save(store, google, &tokens, generation).await;
+    if saved.is_err() {
+        google.http.revoke(&grant).await;
+    }
+    saved
+}
+
+async fn save(store: &Mutex<Store>, google: &Google, tokens: &google::Tokens, generation: u64) -> Result<ConnectResult> {
+    if !tokens.has_gmail_scope() {
+        return Err(GoogleError::NoGmailScope);
+    }
+    let refresh_token = tokens.refresh_token.clone().ok_or_else(|| GoogleError::Google("no refresh token".into()))?;
+    let account = google.http.email(&tokens.access_token).await?;
+    // A disconnect, remove, import or newer sign-in happened meanwhile.
+    if google.generation() != generation {
+        return Err(GoogleError::Cancelled);
+    }
+    google.set_secret(TOKEN_KEY, refresh_token).await?;
+    let scopes = tokens.scope.clone().unwrap_or_default();
+    if let Err(e) = with_store(store, |s| s.set_connector_connected(GMAIL, &account, &scopes, now_ms())) {
+        let _ = google.delete_secret(TOKEN_KEY).await;
+        return Err(e);
+    }
+    google.cache_token(&tokens.access_token, tokens.expires_in);
+    Ok(ConnectResult { account, status: ConnectorStatus::Connected })
+}
+
+/// `disconnect_gmail` (F4): revokes and forgets the sign-in, keeps the
+/// client. From `client_only` it changes nothing (R10).
+pub async fn disconnect(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<Connector> {
+    google.cancel_pending();
+    if row(store)?.is_none() {
+        return Err(GoogleError::NoClient);
+    }
+    disconnect_inner(store, google).await?;
+    on_change();
+    row(store)?.ok_or_else(|| GoogleError::Database("unknown connector gmail".into()))
+}
+
+/// Deletes the refresh token (E17 stops here), revokes it (best effort,
+/// E16) and clears the row's connection.
+async fn disconnect_inner(store: &Mutex<Store>, google: &Google) -> Result<()> {
+    google.cancel_pending();
+    google.bump_generation();
+    google.clear_cache();
+    if let Some(token) = google.secret(TOKEN_KEY).await? {
+        // Deleted first, so a failed delete (E17) leaves everything as it was.
+        google.delete_secret(TOKEN_KEY).await?;
+        google.http.revoke(&token).await;
+    }
+    if row(store)?.is_some_and(|r| r.status != ConnectorStatus::ClientOnly || r.account.is_some()) {
+        with_store(store, |s| s.clear_connector_connection(GMAIL))?;
+    }
+    Ok(())
+}
+
+/// `remove_google_client` (F5): disconnects if needed, then deletes the
+/// client and the row. From `none` it changes nothing (R10).
+pub async fn remove(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<()> {
+    google.cancel_pending();
+    if row(store)?.is_some() {
+        disconnect_inner(store, google).await?;
+        google.delete_secret(CLIENT_KEY).await?;
+        with_store(store, |s| s.delete_connector(GMAIL))?;
+    }
+    on_change();
+    Ok(())
+}
+
+/// A valid Google access token (F3), from memory or refreshed silently; one
+/// refresh at a time (R7). `invalid_grant` turns the connector to
+/// `reconnect` (AC-3b). First caller: TASK-020.
+#[allow(dead_code)]
+pub async fn access_token(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<String> {
+    if let Some(token) = google.cached_token() {
+        return Ok(token);
+    }
+    let _refreshing = google.refresh_lock.lock().await;
+    if let Some(token) = google.cached_token() {
+        return Ok(token);
+    }
+    let generation = google.generation();
+    match row(store)?.map(|r| r.status) {
+        None | Some(ConnectorStatus::ClientOnly) => return Err(GoogleError::NotConnected),
+        Some(ConnectorStatus::Reconnect) => return Err(GoogleError::Reconnect),
+        Some(ConnectorStatus::Connected) => {}
+    }
+    let client = google.client().await?.ok_or(GoogleError::NoClient)?;
+    let Some(refresh_token) = google.secret(TOKEN_KEY).await? else {
+        // The keychain entry is gone (e.g. deleted by hand).
+        if google.generation() == generation {
+            with_store(store, |s| s.set_connector_status(GMAIL, ConnectorStatus::Reconnect))?;
+            on_change();
+        }
+        return Err(GoogleError::Reconnect);
+    };
+    let tokens = match google.http.refresh(&client, &refresh_token).await {
+        Ok(tokens) => tokens,
+        Err(GoogleError::Reconnect) => {
+            if google.generation() == generation {
+                with_store(store, |s| s.set_connector_status(GMAIL, ConnectorStatus::Reconnect))?;
+                let _ = google.delete_secret(TOKEN_KEY).await;
+                google.clear_cache();
+                on_change();
+            }
+            return Err(GoogleError::Reconnect);
+        }
+        Err(e) => return Err(e),
+    };
+    // Disconnected (or signed in again) while refreshing: save nothing.
+    if google.generation() != generation {
+        return google.cached_token().ok_or(GoogleError::NotConnected);
+    }
+    if let Some(rotated) = tokens.refresh_token.as_ref().filter(|t| **t != refresh_token) {
+        let _ = google.set_secret(TOKEN_KEY, rotated.clone()).await;
+    }
+    google.cache_token(&tokens.access_token, tokens.expires_in);
+    Ok(tokens.access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::google::{Endpoints, MemoryStore, SCOPE};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const DESKTOP: &str = include_str!("fixtures/google/desktop.json");
+    const SECRET: &str = "fixture-desktop-secret-0001";
+    const REFRESH: &str = "rt-fixture-refresh-token-1";
+    const ACCESS: &str = "at-fixture-access-token-1";
+    const EMAIL: &str = "name@gmail.com";
+
+    // --- A fake Google: /token, /revoke, /gmail/v1/users/me/profile -------
+
+    #[derive(Clone, Debug)]
+    struct Request {
+        path: String,
+        body: String,
+        authorization: Option<String>,
+    }
+
+    type Answer = (u16, String);
+
+    struct Fake {
+        base: String,
+        requests: Mutex<Vec<Request>>,
+        answers: Mutex<HashMap<&'static str, Answer>>,
+        token_delay: Mutex<Duration>,
+    }
+
+    impl Fake {
+        async fn start() -> Arc<Self> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let fake = Arc::new(Self {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                requests: Mutex::new(Vec::new()),
+                answers: Mutex::new(HashMap::new()),
+                token_delay: Mutex::new(Duration::ZERO),
+            });
+            fake.answer("/token", 200, &tokens_json(Some(REFRESH), SCOPE));
+            fake.answer("/revoke", 200, "{}");
+            fake.answer("/gmail/v1/users/me/profile", 200, &format!(r#"{{"emailAddress":"{EMAIL}","messagesTotal":1}}"#));
+            let server = fake.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { continue };
+                    let server = server.clone();
+                    tokio::spawn(async move { server.serve(stream).await });
+                }
+            });
+            fake
+        }
+
+        fn answer(&self, path: &'static str, status: u16, body: &str) {
+            self.answers.lock().unwrap().insert(path, (status, body.to_string()));
+        }
+
+        fn endpoints(&self) -> Endpoints {
+            Endpoints {
+                auth: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+                token: format!("{}/token", self.base),
+                revoke: format!("{}/revoke", self.base),
+                api: self.base.clone(),
+            }
+        }
+
+        fn requests(&self, path: &str) -> Vec<Request> {
+            self.requests.lock().unwrap().iter().filter(|r| r.path == path).cloned().collect()
+        }
+
+        async fn serve(&self, mut stream: TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head, mut body) = loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break (String::from_utf8_lossy(&buf[..i]).into_owned(), buf[i + 4..].to_vec());
+                }
+            };
+            let header = |name: &str| {
+                head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            while body.len() < length {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            let target = head.lines().next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_string();
+            let path = target.split('?').next().unwrap_or_default().to_string();
+            self.requests.lock().unwrap().push(Request {
+                path: path.clone(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+                authorization: header("authorization"),
+            });
+            if path == "/token" {
+                let delay = *self.token_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
+            }
+            let (status, body) = self.answers.lock().unwrap().get(path.as_str()).cloned().unwrap_or((404, "{}".into()));
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    }
+
+    fn tokens_json(refresh: Option<&str>, scope: &str) -> String {
+        let refresh = refresh.map(|r| format!(r#","refresh_token":"{r}""#)).unwrap_or_default();
+        format!(r#"{{"access_token":"{ACCESS}","expires_in":3599,"scope":"{scope}","token_type":"Bearer"{refresh}}}"#)
+    }
+
+    fn form(body: &str) -> HashMap<String, String> {
+        reqwest::Url::parse(&format!("http://x/?{body}")).unwrap().query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+    }
+
+    // --- A fake browser: what it does with the sign-in URL ----------------
+
+    #[derive(Clone)]
+    enum Browser {
+        /// Comes back with this query; `{state}` is replaced by the real state.
+        Answer(&'static str),
+        /// GETs `/favicon.ico` first, then answers.
+        StrayThen(&'static str),
+        /// Never comes back (cancel / timeout tests).
+        Nothing,
+    }
+
+    struct Seen {
+        urls: Mutex<Vec<String>>,
+        pages: Mutex<Vec<String>>,
+        stray: Mutex<Vec<String>>,
+    }
+
+    async fn get(url: &str) -> String {
+        let url = reqwest::Url::parse(url).unwrap();
+        let mut stream = TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).await.unwrap();
+        let target = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        stream.write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out).await;
+        out
+    }
+
+    fn opener(browser: Browser, seen: Arc<Seen>) -> google::Opener {
+        Arc::new(move |url: &str| {
+            seen.urls.lock().unwrap().push(url.to_string());
+            let parsed = reqwest::Url::parse(url).unwrap();
+            let param = |k: &str| parsed.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned()).unwrap();
+            let (redirect, state) = (param("redirect_uri"), param("state"));
+            let (query, stray) = match &browser {
+                Browser::Answer(q) => (*q, false),
+                Browser::StrayThen(q) => (*q, true),
+                Browser::Nothing => return Ok(()),
+            };
+            let query = query.replace("{state}", &state);
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                if stray {
+                    let page = get(&format!("{redirect}/favicon.ico")).await;
+                    seen.stray.lock().unwrap().push(page);
+                }
+                let page = get(&format!("{redirect}/?{query}")).await;
+                seen.pages.lock().unwrap().push(page);
+            });
+            Ok(())
+        })
+    }
+
+    struct Harness {
+        fake: Arc<Fake>,
+        secrets: Arc<MemoryStore>,
+        google: Arc<Google>,
+        store: Arc<Mutex<Store>>,
+        seen: Arc<Seen>,
+        changes: Arc<AtomicUsize>,
+        clock: Arc<Mutex<Duration>>,
+    }
+
+    impl Harness {
+        async fn new(browser: Browser) -> Self {
+            Self::with_store(browser, Store::open_in_memory().unwrap()).await
+        }
+
+        async fn with_store(browser: Browser, store: Store) -> Self {
+            let fake = Fake::start().await;
+            let secrets = Arc::new(MemoryStore::default());
+            let seen = Arc::new(Seen { urls: Mutex::default(), pages: Mutex::default(), stray: Mutex::default() });
+            let clock = Arc::new(Mutex::new(Duration::ZERO));
+            let start = Instant::now();
+            let offset = clock.clone();
+            let google = Google::new(fake.endpoints(), secrets.clone(), opener(browser, seen.clone()))
+                .with_clock(Arc::new(move || start + *offset.lock().unwrap()));
+            Self {
+                fake,
+                secrets,
+                google: Arc::new(google),
+                store: Arc::new(Mutex::new(store)),
+                seen,
+                changes: Arc::new(AtomicUsize::new(0)),
+                clock,
+            }
+        }
+
+        fn on_change(&self) -> impl Fn() + Send + Sync + 'static {
+            let changes = self.changes.clone();
+            move || {
+                changes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn changes(&self) -> usize {
+            self.changes.load(Ordering::SeqCst)
+        }
+
+        fn row(&self) -> Option<Connector> {
+            self.store.lock().unwrap().connector(GMAIL).unwrap()
+        }
+
+        async fn import(&self) -> Result<Connector> {
+            import(&self.store, &self.google, DESKTOP, &self.on_change()).await
+        }
+
+        async fn connect(&self) -> Result<ConnectResult> {
+            connect(&self.store, &self.google, &self.on_change()).await
+        }
+
+        async fn disconnect(&self) -> Result<Connector> {
+            disconnect(&self.store, &self.google, &self.on_change()).await
+        }
+
+        async fn remove(&self) -> Result<()> {
+            remove(&self.store, &self.google, &self.on_change()).await
+        }
+
+        async fn access_token(&self) -> Result<String> {
+            access_token(&self.store, &self.google, &self.on_change()).await
+        }
+
+        /// Imported and connected, with the counters reset.
+        async fn connected() -> Self {
+            let h = Self::new(Browser::Answer("code=good-code&state={state}")).await;
+            h.import().await.unwrap();
+            h.connect().await.unwrap();
+            h.fake.requests.lock().unwrap().clear();
+            h.changes.store(0, Ordering::SeqCst);
+            h
+        }
+
+        fn expire(&self) {
+            *self.clock.lock().unwrap() += Duration::from_secs(3600);
+        }
+
+        async fn page(&self) -> String {
+            for _ in 0..200 {
+                if let Some(page) = self.seen.pages.lock().unwrap().first().cloned() {
+                    return page;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the browser got no page");
+        }
+
+        fn auth_url(&self) -> reqwest::Url {
+            reqwest::Url::parse(self.seen.urls.lock().unwrap().last().unwrap()).unwrap()
+        }
+    }
+
+    async fn wait_for_url(h: &Harness, count: usize) {
+        for _ in 0..400 {
+            if h.seen.urls.lock().unwrap().len() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the browser was never opened");
+    }
+
+    /// Port still accepting connections?
+    async fn port_open(url: &reqwest::Url) -> bool {
+        let redirect = url.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+        let redirect = reqwest::Url::parse(&redirect).unwrap();
+        TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).await.is_ok()
+    }
+
+    // --- Import -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn import_saves_the_client() {
+        let h = Harness::new(Browser::Nothing).await;
+        let connector = h.import().await.unwrap();
+        assert_eq!(connector.status, ConnectorStatus::ClientOnly);
+        assert_eq!(connector.project_id, "my-kbot-123");
+        assert_eq!(connector.client_id, "1234567890-abcdefg.apps.googleusercontent.com");
+        let saved: serde_json::Value = serde_json::from_str(&h.secrets.value(CLIENT_KEY).unwrap()).unwrap();
+        assert_eq!(saved["client_secret"], SECRET);
+        assert_eq!(saved["client_id"], "1234567890-abcdefg.apps.googleusercontent.com");
+        assert_eq!(h.changes(), 1);
+        assert_eq!(list(&h.store).unwrap(), vec![connector]);
+        let json = serde_json::to_string(&list(&h.store).unwrap()).unwrap();
+        assert!(!json.contains(SECRET), "the list never carries the secret");
+        assert!(json.contains("\"projectId\":\"my-kbot-123\"") && json.contains("\"status\":\"client_only\""), "{json}");
+    }
+
+    #[tokio::test]
+    async fn rejected_import_changes_nothing() {
+        let h = Harness::new(Browser::Nothing).await;
+        let web = include_str!("fixtures/google/web.json");
+        assert_eq!(import(&h.store, &h.google, web, &h.on_change()).await.unwrap_err().to_string(), google::WEB_CLIENT);
+        assert_eq!(list(&h.store).unwrap(), vec![]);
+        assert_eq!(h.secrets.value(CLIENT_KEY), None);
+        h.import().await.unwrap();
+        let before = h.row();
+        assert_eq!(import(&h.store, &h.google, "nope", &h.on_change()).await, Err(GoogleError::NotAClient));
+        assert_eq!(h.row(), before);
+        assert_eq!(h.changes(), 1, "failures don't fire the event");
+    }
+
+    #[tokio::test]
+    async fn import_keychain_failure_is_e4_and_saves_nothing() {
+        let h = Harness::new(Browser::Nothing).await;
+        h.secrets.fail_write.store(true, Ordering::SeqCst);
+        assert_eq!(h.import().await.unwrap_err().to_string(), "Couldn't save to the keychain: Fake keychain error");
+        assert_eq!(h.row(), None);
+        assert_eq!(h.changes(), 0);
+    }
+
+    #[tokio::test]
+    async fn import_while_connected_disconnects_first() {
+        let h = Harness::connected().await;
+        let other = DESKTOP.replace("my-kbot-123", "other-project");
+        let connector = import(&h.store, &h.google, &other, &h.on_change()).await.unwrap();
+        assert_eq!(connector.status, ConnectorStatus::ClientOnly);
+        assert_eq!(connector.project_id, "other-project");
+        assert_eq!(connector.account, None);
+        assert_eq!(h.fake.requests("/revoke").len(), 1, "the old sign-in is revoked (R3)");
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+        assert_eq!(h.google.cached_token(), None);
+        // A rejected file while connected changes nothing.
+        let h = Harness::connected().await;
+        let before = h.row();
+        assert_eq!(import(&h.store, &h.google, "{}", &h.on_change()).await, Err(GoogleError::NotAClient));
+        assert_eq!(h.row(), before);
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some(REFRESH));
+        assert!(h.fake.requests("/revoke").is_empty());
+    }
+
+    // --- Connect ----------------------------------------------------------
+
+    #[tokio::test]
+    async fn connect_happy_path() {
+        let h = Harness::new(Browser::Answer("code=good-code&state={state}&scope=x")).await;
+        h.import().await.unwrap();
+        let result = h.connect().await.unwrap();
+        assert_eq!(result, ConnectResult { account: EMAIL.into(), status: ConnectorStatus::Connected });
+        let row = h.row().unwrap();
+        assert_eq!(row.status, ConnectorStatus::Connected);
+        assert_eq!(row.account.as_deref(), Some(EMAIL));
+        assert_eq!(row.scopes.as_deref(), Some(SCOPE));
+        assert!(row.connected_at.is_some());
+        assert!(h.secrets.value(CLIENT_KEY).is_some());
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some(REFRESH));
+        assert_eq!(h.google.cached_token().as_deref(), Some(ACCESS));
+        assert_eq!(h.changes(), 2, "import + connect");
+
+        // The URL and the code exchange carry a matching PKCE pair.
+        let url = h.auth_url();
+        let challenge = url.query_pairs().find(|(k, _)| k == "code_challenge").unwrap().1.into_owned();
+        let token = form(&h.fake.requests("/token")[0].body);
+        assert_eq!(token["grant_type"], "authorization_code");
+        assert_eq!(token["code"], "good-code");
+        assert_eq!(token["client_secret"], SECRET);
+        assert_eq!(google::challenge(&token["code_verifier"]), challenge);
+        assert!(token["redirect_uri"].starts_with("http://127.0.0.1:"));
+        assert_eq!(h.fake.requests("/gmail/v1/users/me/profile")[0].authorization.as_deref(), Some(&*format!("Bearer {ACCESS}")));
+
+        let page = h.page().await;
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+        assert!(page.contains("text/html; charset=utf-8"));
+        assert!(page.contains(google::SUCCESS_TEXT));
+        assert!(!port_open(&url).await, "the listener is gone");
+    }
+
+    #[tokio::test]
+    async fn no_secrets_in_the_database() {
+        let dir = std::env::temp_dir().join(format!("kbot-test-{}", uuid::Uuid::new_v4()));
+        let h = Harness::with_store(Browser::Answer("code=good-code&state={state}"), Store::open(dir.clone()).unwrap()).await;
+        h.import().await.unwrap();
+        h.connect().await.unwrap();
+        let mut bytes = Vec::new();
+        for file in ["kbot.db", "kbot.db-wal"] {
+            if let Ok(b) = std::fs::read(dir.join(file)) {
+                bytes.extend(b);
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains(EMAIL), "the scan reads the data that was written");
+        for secret in [SECRET, REFRESH, ACCESS] {
+            assert!(!text.contains(secret), "{secret} is in kbot.db");
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn connect_fails(browser: Browser, setup: impl FnOnce(&Fake), expected: &str, page: bool) -> Harness {
+        let h = Harness::new(browser).await;
+        h.import().await.unwrap();
+        setup(&h.fake);
+        let err = h.connect().await.unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let row = h.row().unwrap();
+        assert_eq!(row.status, ConnectorStatus::ClientOnly, "nothing saved");
+        assert_eq!(row.account, None);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None, "no refresh token saved");
+        assert_eq!(h.google.cached_token(), None);
+        assert_eq!(h.changes(), 1, "only the import fired");
+        if page {
+            let page = h.page().await;
+            assert!(page.contains(&google::html_escape(&google::error_text(expected))), "{page}");
+        }
+        h
+    }
+
+    #[tokio::test]
+    async fn state_mismatch_is_e7() {
+        let h = connect_fails(Browser::Answer("code=x&state=wrong"), |_| {}, google::STATE_MISMATCH, true).await;
+        assert!(h.fake.requests("/token").is_empty(), "no exchange");
+        assert!(h.page().await.contains("Couldn&#39;t connect: the sign-in didn&#39;t match. Try again. Go back to Kbot to try again."));
+    }
+
+    #[tokio::test]
+    async fn access_denied_is_e8() {
+        connect_fails(Browser::Answer("error=access_denied&state={state}"), |_| {}, google::ACCESS_DENIED, true).await;
+    }
+
+    #[tokio::test]
+    async fn other_callback_error_is_e15() {
+        connect_fails(Browser::Answer("error=server_error&state={state}"), |_| {}, "Google returned an error: server_error", true).await;
+    }
+
+    #[tokio::test]
+    async fn missing_scope_is_e9_and_revokes() {
+        let h = connect_fails(
+            Browser::Answer("code=c&state={state}"),
+            |f| f.answer("/token", 200, &tokens_json(Some(REFRESH), "openid")),
+            google::NO_GMAIL_SCOPE,
+            true,
+        )
+        .await;
+        let revoked = h.fake.requests("/revoke");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(form(&revoked[0].body)["token"], REFRESH);
+    }
+
+    #[tokio::test]
+    async fn invalid_client_is_e10() {
+        connect_fails(
+            Browser::Answer("code=c&state={state}"),
+            |f| f.answer("/token", 401, r#"{"error":"invalid_client","error_description":"The OAuth client was not found."}"#),
+            google::INVALID_CLIENT,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_at_exchange_is_e15() {
+        connect_fails(
+            Browser::Answer("code=c&state={state}"),
+            |f| f.answer("/token", 400, r#"{"error":"invalid_grant"}"#),
+            "Google returned an error: invalid_grant",
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_refresh_token_is_e15() {
+        connect_fails(
+            Browser::Answer("code=c&state={state}"),
+            |f| f.answer("/token", 200, &tokens_json(None, SCOPE)),
+            "Google returned an error: no refresh token",
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn gmail_api_off_is_e12() {
+        let h = connect_fails(
+            Browser::Answer("code=c&state={state}"),
+            |f| {
+                f.answer(
+                    "/gmail/v1/users/me/profile",
+                    403,
+                    r#"{"error":{"code":403,"message":"Gmail API has not been used","errors":[{"reason":"accessNotConfigured"}],"status":"PERMISSION_DENIED"}}"#,
+                )
+            },
+            google::GMAIL_API_OFF,
+            true,
+        )
+        .await;
+        assert_eq!(h.fake.requests("/revoke").len(), 1, "the new grant is revoked");
+    }
+
+    #[tokio::test]
+    async fn keychain_failure_at_connect_is_e11() {
+        let h = Harness::new(Browser::Answer("code=c&state={state}")).await;
+        h.import().await.unwrap();
+        h.secrets.fail_write.store(true, Ordering::SeqCst);
+        let err = h.connect().await.unwrap_err();
+        assert_eq!(err.to_string(), "Couldn't save to the keychain: Fake keychain error");
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::ClientOnly);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+        assert_eq!(h.fake.requests("/revoke").len(), 1);
+        assert!(h.page().await.contains("Couldn&#39;t connect: Couldn&#39;t save to the keychain: Fake keychain error. Go back"));
+    }
+
+    #[tokio::test]
+    async fn google_unreachable_is_e14() {
+        let h = Harness::new(Browser::Answer("code=c&state={state}")).await;
+        h.import().await.unwrap();
+        // A port nothing listens on.
+        let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let dead = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let google = Google::new(
+            Endpoints { token: format!("{dead}/token"), revoke: format!("{dead}/revoke"), api: dead.clone(), ..h.fake.endpoints() },
+            h.secrets.clone(),
+            opener(Browser::Answer("code=c&state={state}"), h.seen.clone()),
+        );
+        assert_eq!(connect(&h.store, &google, &h.on_change()).await, Err(GoogleError::Offline));
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::ClientOnly);
+        assert!(h.page().await.contains("Couldn&#39;t reach Google. Check your connection and try again. Go back"));
+    }
+
+    #[tokio::test]
+    async fn no_client_is_e13_and_opens_nothing() {
+        let h = Harness::new(Browser::Answer("code=c&state={state}")).await;
+        assert_eq!(h.connect().await.unwrap_err().to_string(), google::NO_CLIENT);
+        assert!(h.seen.urls.lock().unwrap().is_empty());
+        // A row without its keychain entry is the same.
+        h.store.lock().unwrap().set_connector_client(GMAIL, "p", "c").unwrap();
+        assert_eq!(h.connect().await, Err(GoogleError::NoClient));
+        assert!(h.seen.urls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_failure_is_reported() {
+        let h = Harness::new(Browser::Nothing).await;
+        h.import().await.unwrap();
+        let google = Google::new(h.fake.endpoints(), h.secrets.clone(), Arc::new(|_: &str| Err("no default browser".into())));
+        assert_eq!(
+            connect(&h.store, &google, &h.on_change()).await.unwrap_err().to_string(),
+            "Couldn't open your browser: no default browser"
+        );
+        assert!(!google.cancel_pending(), "no sign-in left waiting");
+    }
+
+    #[tokio::test]
+    async fn cancel_is_e5_and_closes_the_port() {
+        let h = Harness::new(Browser::Nothing).await;
+        h.import().await.unwrap();
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let task = tokio::spawn(async move { connect(&store, &google, &on_change).await });
+        wait_for_url(&h, 1).await;
+        let url = h.auth_url();
+        assert!(port_open(&url).await, "listening while it waits");
+        assert!(cancel(&h.google));
+        assert_eq!(task.await.unwrap(), Err(GoogleError::Cancelled));
+        assert!(!cancel(&h.google), "nothing waits any more");
+        assert!(!port_open(&url).await, "the listener is closed");
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::ClientOnly);
+        assert_eq!(h.changes(), 1);
+    }
+
+    #[tokio::test]
+    async fn second_connect_cancels_the_first() {
+        let h = Harness::new(Browser::Nothing).await;
+        h.import().await.unwrap();
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let first = tokio::spawn(async move { connect(&store, &google, &on_change).await });
+        wait_for_url(&h, 1).await;
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let second = tokio::spawn(async move { connect(&store, &google, &on_change).await });
+        assert_eq!(first.await.unwrap(), Err(GoogleError::Cancelled));
+        wait_for_url(&h, 2).await;
+        assert!(cancel(&h.google), "the second one is the one waiting");
+        assert_eq!(second.await.unwrap(), Err(GoogleError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn timeout_is_e6() {
+        let h = Harness::new(Browser::Nothing).await;
+        h.import().await.unwrap();
+        let mut google = Google::new(h.fake.endpoints(), h.secrets.clone(), opener(Browser::Nothing, h.seen.clone()));
+        google.connect_timeout = Duration::from_millis(50);
+        assert_eq!(connect(&h.store, &google, &h.on_change()).await.unwrap_err().to_string(), google::TIMED_OUT);
+        assert!(!port_open(&h.auth_url()).await);
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::ClientOnly);
+    }
+
+    #[tokio::test]
+    async fn stray_requests_get_404_and_the_sign_in_completes() {
+        let h = Harness::new(Browser::StrayThen("code=c&state={state}")).await;
+        h.import().await.unwrap();
+        assert_eq!(h.connect().await.unwrap().account, EMAIL);
+        let stray = h.seen.stray.lock().unwrap().clone();
+        assert_eq!(stray.len(), 1);
+        assert!(stray[0].starts_with("HTTP/1.1 404"), "{}", stray[0]);
+        assert!(h.page().await.contains(google::SUCCESS_TEXT));
+    }
+
+    #[tokio::test]
+    async fn connect_again_from_reconnect_overwrites_the_account() {
+        let h = Harness::connected().await;
+        h.store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+        h.fake.answer("/gmail/v1/users/me/profile", 200, r#"{"emailAddress":"other@gmail.com"}"#);
+        assert_eq!(h.connect().await.unwrap().account, "other@gmail.com");
+        let row = h.row().unwrap();
+        assert_eq!(row.status, ConnectorStatus::Connected);
+        assert_eq!(row.account.as_deref(), Some("other@gmail.com"));
+    }
+
+    // --- access_token -----------------------------------------------------
+
+    #[tokio::test]
+    async fn fresh_token_needs_no_http() {
+        let h = Harness::connected().await;
+        assert_eq!(h.access_token().await.unwrap(), ACCESS);
+        assert!(h.fake.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_token_refreshes_once_for_many_callers() {
+        let h = Harness::connected().await;
+        h.expire();
+        *h.fake.token_delay.lock().unwrap() = Duration::from_millis(100);
+        h.fake.answer("/token", 200, r#"{"access_token":"at-2","expires_in":3599,"scope":"x"}"#);
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+            tasks.push(tokio::spawn(async move { access_token(&store, &google, &on_change).await }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap(), "at-2");
+        }
+        let refreshes = h.fake.requests("/token");
+        assert_eq!(refreshes.len(), 1, "one refresh (R7)");
+        let body = form(&refreshes[0].body);
+        assert_eq!(body["grant_type"], "refresh_token");
+        assert_eq!(body["refresh_token"], REFRESH);
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::Connected);
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some(REFRESH), "not rotated");
+        assert_eq!(h.changes(), 0);
+    }
+
+    #[tokio::test]
+    async fn after_restart_the_first_call_refreshes() {
+        let h = Harness::connected().await;
+        h.google.clear_cache();
+        h.fake.answer("/token", 200, r#"{"access_token":"at-2","expires_in":3599,"refresh_token":"rt-rotated"}"#);
+        assert_eq!(h.access_token().await.unwrap(), "at-2");
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some("rt-rotated"), "a rotated refresh token is saved");
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_turns_to_reconnect() {
+        let h = Harness::connected().await;
+        h.expire();
+        h.fake.answer("/token", 400, r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#);
+        assert_eq!(h.access_token().await, Err(GoogleError::Reconnect));
+        let row = h.row().unwrap();
+        assert_eq!(row.status, ConnectorStatus::Reconnect);
+        assert_eq!(row.account.as_deref(), Some(EMAIL), "account kept (R8)");
+        assert_eq!(h.secrets.value(TOKEN_KEY), None, "the dead token is gone (T8)");
+        assert!(h.secrets.value(CLIENT_KEY).is_some(), "the client stays");
+        assert_eq!(h.changes(), 1);
+        // From here on it says Reconnect without calling Google.
+        assert_eq!(h.access_token().await, Err(GoogleError::Reconnect));
+        assert_eq!(h.fake.requests("/token").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_keychain_entry_turns_to_reconnect() {
+        let h = Harness::connected().await;
+        h.expire();
+        h.secrets.values.lock().unwrap().remove(TOKEN_KEY);
+        assert_eq!(h.access_token().await, Err(GoogleError::Reconnect));
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::Reconnect);
+        assert_eq!(h.changes(), 1);
+        assert!(h.fake.requests("/token").is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_refresh_keeps_the_state() {
+        let h = Harness::connected().await;
+        h.expire();
+        h.fake.answer("/token", 503, "<html>down</html>");
+        assert_eq!(h.access_token().await, Err(GoogleError::Google("HTTP 503".into())));
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::Connected);
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some(REFRESH));
+        assert_eq!(h.changes(), 0);
+    }
+
+    #[tokio::test]
+    async fn access_token_when_not_connected() {
+        let h = Harness::new(Browser::Nothing).await;
+        assert_eq!(h.access_token().await, Err(GoogleError::NotConnected));
+        h.import().await.unwrap();
+        assert_eq!(h.access_token().await, Err(GoogleError::NotConnected));
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_refresh_saves_nothing() {
+        let h = Harness::connected().await;
+        h.expire();
+        *h.fake.token_delay.lock().unwrap() = Duration::from_millis(200);
+        h.fake.answer("/token", 200, r#"{"access_token":"at-late","expires_in":3599,"refresh_token":"rt-late"}"#);
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let refresh = tokio::spawn(async move { access_token(&store, &google, &on_change).await });
+        for _ in 0..200 {
+            if !h.fake.requests("/token").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.disconnect().await.unwrap();
+        assert_eq!(refresh.await.unwrap(), Err(GoogleError::NotConnected));
+        assert_eq!(h.google.cached_token(), None, "the late token isn't cached");
+        assert_eq!(h.secrets.value(TOKEN_KEY), None, "nor the rotated refresh token saved");
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::ClientOnly);
+    }
+
+    // --- Disconnect / remove ----------------------------------------------
+
+    #[tokio::test]
+    async fn disconnect_revokes_and_keeps_the_client() {
+        let h = Harness::connected().await;
+        let connector = h.disconnect().await.unwrap();
+        assert_eq!(connector.status, ConnectorStatus::ClientOnly);
+        assert_eq!(connector.account, None);
+        assert_eq!(connector.project_id, "my-kbot-123");
+        let revoked = h.fake.requests("/revoke");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(form(&revoked[0].body)["token"], REFRESH);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+        assert!(h.secrets.value(CLIENT_KEY).is_some());
+        assert_eq!(h.google.cached_token(), None);
+        assert_eq!(h.changes(), 1);
+        // Connect works again with the same client.
+        assert_eq!(h.connect().await.unwrap().account, EMAIL);
+        // From client_only it changes nothing (R10).
+        h.disconnect().await.unwrap();
+        let before = h.row();
+        assert_eq!(h.disconnect().await.unwrap(), before.unwrap());
+    }
+
+    #[tokio::test]
+    async fn disconnect_offline_still_succeeds() {
+        let h = Harness::connected().await;
+        h.fake.answer("/revoke", 503, "down");
+        assert_eq!(h.disconnect().await.unwrap().status, ConnectorStatus::ClientOnly);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+        // Unreachable altogether (E16).
+        let h = Harness::connected().await;
+        let google = Google::new(
+            Endpoints { revoke: "http://127.0.0.1:9/revoke".into(), ..h.fake.endpoints() },
+            h.secrets.clone(),
+            Arc::new(|_: &str| Ok(())),
+        );
+        assert_eq!(disconnect(&h.store, &google, &h.on_change()).await.unwrap().status, ConnectorStatus::ClientOnly);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+    }
+
+    #[tokio::test]
+    async fn disconnect_keychain_failure_is_e17() {
+        let h = Harness::connected().await;
+        h.secrets.fail_delete.store(true, Ordering::SeqCst);
+        let before = h.row();
+        assert_eq!(h.disconnect().await.unwrap_err().to_string(), "Couldn't remove from the keychain: Fake keychain error");
+        assert_eq!(h.row(), before, "state unchanged");
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some(REFRESH));
+        assert!(h.fake.requests("/revoke").is_empty(), "nothing revoked either");
+        assert_eq!(h.changes(), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_from_reconnect() {
+        let h = Harness::connected().await;
+        h.store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+        h.secrets.values.lock().unwrap().remove(TOKEN_KEY);
+        let connector = h.disconnect().await.unwrap();
+        assert_eq!((connector.status, connector.account), (ConnectorStatus::ClientOnly, None));
+        assert!(h.fake.requests("/revoke").is_empty(), "nothing to revoke");
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_remove_cancel_a_waiting_sign_in() {
+        for remove_it in [false, true] {
+            let h = Harness::new(Browser::Nothing).await;
+            h.import().await.unwrap();
+            let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+            let task = tokio::spawn(async move { connect(&store, &google, &on_change).await });
+            wait_for_url(&h, 1).await;
+            if remove_it {
+                h.remove().await.unwrap();
+            } else {
+                h.disconnect().await.unwrap();
+            }
+            assert_eq!(task.await.unwrap(), Err(GoogleError::Cancelled), "R9");
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_everything() {
+        let h = Harness::connected().await;
+        h.remove().await.unwrap();
+        assert_eq!(list(&h.store).unwrap(), vec![]);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+        assert_eq!(h.secrets.value(CLIENT_KEY), None);
+        assert_eq!(h.fake.requests("/revoke").len(), 1);
+        assert_eq!(h.changes(), 1);
+        // From none it is a no-op.
+        h.remove().await.unwrap();
+        assert_eq!(list(&h.store).unwrap(), vec![]);
+        assert_eq!(h.fake.requests("/revoke").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_keychain_failure_is_e17() {
+        let h = Harness::new(Browser::Nothing).await;
+        h.import().await.unwrap();
+        h.secrets.fail_delete.store(true, Ordering::SeqCst);
+        assert_eq!(h.remove().await.unwrap_err().to_string(), "Couldn't remove from the keychain: Fake keychain error");
+        assert!(h.row().is_some(), "the row stays");
+        assert!(h.secrets.value(CLIENT_KEY).is_some());
+    }
+
+    #[tokio::test]
+    async fn disconnect_with_nothing_imported() {
+        let h = Harness::new(Browser::Nothing).await;
+        assert_eq!(h.disconnect().await, Err(GoogleError::NoClient));
+        assert!(!cancel(&h.google));
+    }
+}
