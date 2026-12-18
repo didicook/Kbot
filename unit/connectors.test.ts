@@ -1,0 +1,120 @@
+// Unit tests for the Gmail connector rules shared by the browser mock and the
+// Connectors screen (TASK-018). The client-file fixtures are the same ones the
+// Rust tests use (src-tauri/src/fixtures/google/), so both sides must agree.
+// Run with `npm run test:unit`.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, test } from "node:test";
+import {
+  ACCESS_DENIED,
+  CANCELLED,
+  GMAIL_API_OFF,
+  GMAIL_SCOPE,
+  googleError,
+  INVALID_CLIENT,
+  keychainRemove,
+  keychainSave,
+  MAX_CLIENT_FILE,
+  NO_CLIENT,
+  NO_GMAIL_SCOPE,
+  NOT_A_CLIENT,
+  OFFLINE,
+  parseGoogleClient,
+  STATE_MISMATCH,
+  SUCCESS_TEXT,
+  TIMED_OUT,
+  WEB_CLIENT,
+} from "../src/lib/connectors.ts";
+
+const fixture = (name: string) =>
+  readFileSync(new URL(`../src-tauri/src/fixtures/google/${name}`, import.meta.url), "utf8");
+
+const rejects = (text: string, message: string) => assert.throws(() => parseGoogleClient(text), { message });
+
+describe("parseGoogleClient", () => {
+  test("a Desktop app client", () => {
+    assert.deepEqual(parseGoogleClient(fixture("desktop.json")), {
+      projectId: "my-kbot-123",
+      clientId: "1234567890-abcdefg.apps.googleusercontent.com",
+      clientSecret: "fixture-desktop-secret-0001",
+    });
+  });
+
+  test("every bad fixture gets the same message as Rust", () => {
+    const cases: [string, string][] = [
+      ["web.json", WEB_CLIENT],
+      ["no-secret.json", NOT_A_CLIENT],
+      ["no-client-id.json", NOT_A_CLIENT],
+      ["no-project-id.json", NOT_A_CLIENT],
+      ["not-a-client.json", NOT_A_CLIENT],
+      ["garbage.txt", NOT_A_CLIENT],
+    ];
+    for (const [file, message] of cases) rejects(fixture(file), message);
+  });
+
+  test("edge inputs", () => {
+    const desktop = fixture("desktop.json");
+    assert.equal(parseGoogleClient(`\uFEFF${desktop}`).projectId, "my-kbot-123", "a BOM is fine");
+    rejects("", NOT_A_CLIENT);
+    rejects("[]", NOT_A_CLIENT);
+    rejects("null", NOT_A_CLIENT);
+    rejects('"installed"', NOT_A_CLIENT);
+    rejects('{"installed":"x"}', NOT_A_CLIENT);
+    rejects('{"installed":{"client_id":"a","client_secret":"","project_id":"p"}}', NOT_A_CLIENT);
+    rejects('{"installed":{"client_id":"a","client_secret":5,"project_id":"p"}}', NOT_A_CLIENT);
+    rejects('{"installed":{"client_id":"  ","client_secret":"s","project_id":"p"}}', NOT_A_CLIENT);
+    rejects(desktop.replace("{", '{"web":{},'), WEB_CLIENT);
+    rejects(desktop.replace("{", `{"pad":"${"x".repeat(MAX_CLIENT_FILE)}",`), NOT_A_CLIENT);
+  });
+});
+
+describe("messages", () => {
+  test("equal the plan's A5 texts", () => {
+    assert.equal(NOT_A_CLIENT, "This isn't a Google client file. Download the JSON of a Desktop app client.");
+    assert.equal(WEB_CLIENT, "This is a Web application client. Create a Desktop app client instead.");
+    assert.equal(keychainSave("denied"), "Couldn't save to the keychain: denied");
+    assert.equal(CANCELLED, "Connection cancelled");
+    assert.equal(TIMED_OUT, "Google didn't answer in time. Try again.");
+    assert.equal(STATE_MISMATCH, "Couldn't connect: the sign-in didn't match. Try again.");
+    assert.equal(
+      ACCESS_DENIED,
+      "Google refused the sign-in. Add your account as a test user in your project (Audience), or publish the app. See the README.",
+    );
+    assert.equal(NO_GMAIL_SCOPE, "Kbot needs permission to read your email. Connect again and tick it.");
+    assert.equal(INVALID_CLIENT, "Google doesn't recognize this client. Import the JSON again.");
+    assert.equal(GMAIL_API_OFF, "Turn on the Gmail API in your Google Cloud project.");
+    assert.equal(NO_CLIENT, "Import your Google client first.");
+    assert.equal(OFFLINE, "Couldn't reach Google. Check your connection and try again.");
+    assert.equal(googleError("server_error"), "Google returned an error: server_error");
+    assert.equal(keychainRemove("denied"), "Couldn't remove from the keychain: denied");
+    assert.equal(SUCCESS_TEXT, "Kbot is connected. You can close this tab.");
+    assert.equal(GMAIL_SCOPE, "https://www.googleapis.com/auth/gmail.readonly");
+  });
+
+  test("match the Rust constants", () => {
+    const rust = readFileSync(new URL("../src-tauri/src/google.rs", import.meta.url), "utf8");
+    // Rust string literals as they appear in `pub const NAME: &str = "...";` (possibly wrapped).
+    const constant = (name: string) => {
+      const m = new RegExp(`pub const ${name}: &str =\\s*"((?:[^"\\\\]|\\\\.)*)";`).exec(rust);
+      assert.ok(m, `${name} not found in google.rs`);
+      return m[1];
+    };
+    const pairs: [string, string][] = [
+      ["NOT_A_CLIENT", NOT_A_CLIENT],
+      ["WEB_CLIENT", WEB_CLIENT],
+      ["CANCELLED", CANCELLED],
+      ["TIMED_OUT", TIMED_OUT],
+      ["STATE_MISMATCH", STATE_MISMATCH],
+      ["ACCESS_DENIED", ACCESS_DENIED],
+      ["NO_GMAIL_SCOPE", NO_GMAIL_SCOPE],
+      ["INVALID_CLIENT", INVALID_CLIENT],
+      ["GMAIL_API_OFF", GMAIL_API_OFF],
+      ["NO_CLIENT", NO_CLIENT],
+      ["OFFLINE", OFFLINE],
+      ["SUCCESS_TEXT", SUCCESS_TEXT],
+      ["SCOPE", GMAIL_SCOPE],
+    ];
+    for (const [name, ts] of pairs) assert.equal(constant(name), ts, name);
+  });
+});

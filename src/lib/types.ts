@@ -647,3 +647,29 @@ export type ClaudeStatus =
   | { state: "loggedOut" }
   | { state: "notSubscription"; authMethod: string }
   | { state: "ready"; subscription: string; email: string | null };
+
+/** Mirrors `models::ConnectorStatus` (TASK-018). */
+export type ConnectorStatus = "client_only" | "connected" | "reconnect";
+
+/**
+ * Mirrors `models::Connector` (TASK-018): the Gmail connector. Never carries
+ * the client secret or a token (they stay in the OS keychain).
+ */
+export interface Connector {
+  /** `"gmail"`. */
+  id: string;
+  projectId: string;
+  clientId: string;
+  /** The signed-in Google account; kept in `reconnect` so the UI can say who. */
+  account: string | null;
+  /** Granted scopes, space-separated. */
+  scopes: string | null;
+  status: ConnectorStatus;
+  connectedAt: number | null;
+}
+
+/** What `connect_gmail` resolves with. */
+export interface ConnectResult {
+  account: string;
+  status: ConnectorStatus;
+}

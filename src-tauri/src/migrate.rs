@@ -60,5 +60,16 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pragma_table_info('bots') WHERE name = 'memory_from'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(memory_from, 0);
+        // 0013 added `connectors` (TASK-018): status is checked, permissions default to '{}'.
+        conn.execute("INSERT INTO connectors (id, project_id, client_id, status) VALUES ('gmail', 'p', 'c', 'client_only')", [])
+            .unwrap();
+        let permissions: String =
+            conn.query_row("SELECT permissions FROM connectors WHERE id = 'gmail'", [], |r| r.get(0)).unwrap();
+        assert_eq!(permissions, "{}");
+        assert!(
+            conn.execute("INSERT INTO connectors (id, project_id, client_id, status) VALUES ('x', 'p', 'c', 'bogus')", [])
+                .is_err(),
+            "status CHECK rejects unknown values"
+        );
     }
 }

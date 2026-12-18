@@ -26,7 +26,8 @@ import { type TestContext, test } from "node:test";
 import { type Browser, contextMenu, createBot, launch, send, sidebarRow, waitForRunEnd, waitForText } from "./app.ts";
 import { FX, appliedMigrations, columns, dataSnapshot, seed0011, withDb } from "./migration-fixtures.ts";
 
-const ALL_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+// Every migration on this branch; 0013 (connectors, TASK-018) runs after 0012 on the same launch.
+const ALL_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
 const NEW = 'button[aria-label="New"]';
 const dialog = '//*[@role="dialog"][starts-with(@aria-label, "Edit ")]';
@@ -129,9 +130,12 @@ test("TC-1: first launch on an empty data dir creates a schema without memory_fr
     assert.deepEqual(
       applied.map(([v]) => v),
       ALL_VERSIONS,
-      "versions 1..12 once each",
+      "versions 1..13 once each",
     );
-    assert.deepEqual(applied.at(-1), [12, "drop_memory_from"]);
+    assert.deepEqual(
+      applied.find(([v]) => v === 12),
+      [12, "drop_memory_from"],
+    );
   });
 });
 
@@ -157,7 +161,7 @@ test("TC-2: upgrading a 0011 database drops memory_from and records version 12",
   withDb(dataDir, (db) => {
     assert.ok(!columns(db, "bots").includes("memory_from"), `bots columns: ${columns(db, "bots")}`);
     const applied = appliedMigrations(db);
-    assert.equal(applied.length, 12);
+    assert.equal(applied.length, ALL_VERSIONS.length);
     assert.deepEqual(
       applied.find(([v]) => v === 12),
       [12, "drop_memory_from"],
@@ -247,7 +251,7 @@ test("TC-5: relaunching an upgraded database does not re-run the drop", async (t
   let session = await open(dataDir);
   await session.close();
   const first = migrationRows(dataDir);
-  assert.equal(first.length, 12);
+  assert.equal(first.length, ALL_VERSIONS.length);
 
   session = await open(dataDir);
   try {

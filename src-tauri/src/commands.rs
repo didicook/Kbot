@@ -12,7 +12,7 @@ use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
 use crate::memory;
 use crate::models::{
-    AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
+    AgentConfig, AppSettings, Avatar, Bot, BotImage, ConnectResult, Connector, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
     MessageBody, PermissionAnswer, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
 };
 use crate::setup;
@@ -1330,4 +1330,47 @@ mod tests {
         assert_eq!(fact(&undone, &a).text, "Team lead is An.");
         assert!(store.undo_memory(&bot, Some(v)).is_err(), "the pre-edit version is stale");
     }
+}
+
+// TASK-018: the Gmail connector. Errors are the exact texts of plan A5.
+
+fn connectors_changed(app: &AppHandle) -> impl Fn() + Send + Sync + use<> {
+    let app = app.clone();
+    move || events::connectors_changed(&app)
+}
+
+/// 0 or 1 connector; `[]` when no Google client is imported.
+#[tauri::command]
+pub fn connectors(state: State<AppState>) -> CmdResult<Vec<Connector>> {
+    Ok(crate::connectors::list(&state.store)?)
+}
+
+/// Checks and saves a Google client file's text; the connector, `client_only`.
+#[tauri::command]
+pub async fn import_google_client(app: AppHandle, state: State<'_, AppState>, json: String) -> CmdResult<Connector> {
+    Ok(crate::connectors::import(&state.store, &state.google, &json, &connectors_changed(&app)).await?)
+}
+
+/// Signs in to Gmail in the system browser; resolves when it ends.
+#[tauri::command]
+pub async fn connect_gmail(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ConnectResult> {
+    Ok(crate::connectors::connect(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+/// Cancels a waiting `connect_gmail`; whether one was waiting.
+#[tauri::command]
+pub fn cancel_connect(state: State<AppState>) -> bool {
+    crate::connectors::cancel(&state.google)
+}
+
+/// Forgets the Gmail sign-in, keeps the client.
+#[tauri::command]
+pub async fn disconnect_gmail(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Connector> {
+    Ok(crate::connectors::disconnect(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+/// Disconnects if needed, then deletes the client.
+#[tauri::command]
+pub async fn remove_google_client(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    Ok(crate::connectors::remove(&state.store, &state.google, &connectors_changed(&app)).await?)
 }

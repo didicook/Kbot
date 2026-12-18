@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use crate::memory;
 use crate::migrate;
 use crate::models::{
-    AgentConfig, AppSettings, Avatar, Bot, DEFAULT_MODEL, DEFAULT_ROTATE_TOKENS, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind,
+    AgentConfig, AppSettings, Avatar, Bot, Connector, ConnectorStatus, DEFAULT_MODEL, DEFAULT_ROTATE_TOKENS, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind,
     MemoryOps, MemoryRevision, MemorySource, Message, MessageBody, Provider, RevisionReason, ROTATE_CHOICES, SetupState, Tag,
     Team, TeamMode,
 };
@@ -121,6 +121,20 @@ fn team_from_row(row: &Row) -> rusqlite::Result<Team> {
 
 fn tag_from_row(row: &Row) -> rusqlite::Result<Tag> {
     Ok(Tag { id: row.get("id")?, name: row.get("name")?, color: row.get("color")? })
+}
+
+const CONNECTORS: &str = "SELECT id, project_id, client_id, account, scopes, status, connected_at FROM connectors";
+
+fn connector_from_row(row: &Row) -> rusqlite::Result<Connector> {
+    Ok(Connector {
+        id: row.get("id")?,
+        project_id: row.get("project_id")?,
+        client_id: row.get("client_id")?,
+        account: row.get("account")?,
+        scopes: row.get("scopes")?,
+        status: from_text(row, "status")?,
+        connected_at: row.get("connected_at")?,
+    })
 }
 
 /// "A tag named “x” already exists" instead of SQLite's UNIQUE error.
@@ -1551,6 +1565,96 @@ impl Store {
             .map_err(err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(err)
+    }
+
+    // Connectors (TASK-018). Only ids, the account and status are stored here;
+    // the client secret and tokens are in the OS keychain.
+
+    /// The connector `id`, if a client was imported for it.
+    pub fn connector(&self, id: &str) -> Result<Option<Connector>, String> {
+        self.conn.query_row(&format!("{CONNECTORS} WHERE id = ?1"), [id], connector_from_row).optional().map_err(err)
+    }
+
+    /// Every connector (0 or 1 today), by id.
+    pub fn connectors(&self) -> Result<Vec<Connector>, String> {
+        self.conn
+            .prepare_cached(&format!("{CONNECTORS} ORDER BY id"))
+            .map_err(err)?
+            .query_map([], connector_from_row)
+            .map_err(err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)
+    }
+
+    /// Saves an imported client: `client_only`, with no account; keeps `permissions`.
+    pub fn set_connector_client(&self, id: &str, project_id: &str, client_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO connectors (id, project_id, client_id, status) VALUES (?1, ?2, ?3, 'client_only')
+                 ON CONFLICT (id) DO UPDATE SET project_id = excluded.project_id, client_id = excluded.client_id,
+                    status = 'client_only', account = NULL, scopes = NULL, connected_at = NULL",
+                params![id, project_id, client_id],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// A sign-in finished: `connected` as `account` with the granted `scopes`.
+    pub fn set_connector_connected(&self, id: &str, account: &str, scopes: &str, now_ms: i64) -> Result<(), String> {
+        self.update_connector(
+            id,
+            "UPDATE connectors SET status = 'connected', account = ?2, scopes = ?3, connected_at = ?4 WHERE id = ?1",
+            params![id, account, scopes, now_ms],
+        )
+    }
+
+    /// Sets the status alone (`reconnect` keeps the account).
+    pub fn set_connector_status(&self, id: &str, status: ConnectorStatus) -> Result<(), String> {
+        self.update_connector(id, "UPDATE connectors SET status = ?2 WHERE id = ?1", params![id, to_text(&status)])
+    }
+
+    /// Disconnected: back to `client_only` with no account.
+    pub fn clear_connector_connection(&self, id: &str) -> Result<(), String> {
+        self.update_connector(
+            id,
+            "UPDATE connectors SET status = 'client_only', account = NULL, scopes = NULL, connected_at = NULL WHERE id = ?1",
+            params![id],
+        )
+    }
+
+    /// Puts a connector row back exactly as it was read (undoes a sign-in
+    /// or import that failed half-way); keeps `permissions`.
+    pub fn restore_connector(&self, c: &Connector) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO connectors (id, project_id, client_id, account, scopes, status, connected_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET project_id = excluded.project_id, client_id = excluded.client_id,
+                    account = excluded.account, scopes = excluded.scopes, status = excluded.status,
+                    connected_at = excluded.connected_at",
+                params![c.id, c.project_id, c.client_id, c.account, c.scopes, to_text(&c.status), c.connected_at],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Runs raw SQL (tests only: e.g. a trigger that makes the next write fail).
+    #[cfg(test)]
+    pub fn execute_batch_for_test(&self, sql: &str) -> Result<(), String> {
+        self.conn.execute_batch(sql).map_err(err)
+    }
+
+    /// Removes the row; a missing one is fine.
+    pub fn delete_connector(&self, id: &str) -> Result<(), String> {
+        self.conn.execute("DELETE FROM connectors WHERE id = ?1", [id]).map_err(err)?;
+        Ok(())
+    }
+
+    fn update_connector(&self, id: &str, sql: &str, params: impl rusqlite::Params) -> Result<(), String> {
+        match self.conn.execute(sql, params).map_err(err)? {
+            0 => Err(format!("unknown connector {id}")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -3711,5 +3815,90 @@ mod tests {
         let json = serde_json::to_value(store.app_settings()).unwrap();
         assert_eq!(json["memoryRotateTokens"], 100_000);
         assert!(json.get("memory_rotate_tokens").is_none());
+    }
+
+    // TASK-018: connector rows.
+
+    #[test]
+    fn connectors_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.connectors().unwrap(), Vec::<Connector>::new());
+        assert_eq!(store.connector("gmail").unwrap(), None);
+
+        store.set_connector_client("gmail", "proj-1", "client-1").unwrap();
+        let row = store.connector("gmail").unwrap().unwrap();
+        assert_eq!(row.project_id, "proj-1");
+        assert_eq!(row.client_id, "client-1");
+        assert_eq!(row.status, ConnectorStatus::ClientOnly);
+        assert_eq!((row.account, row.scopes, row.connected_at), (None, None, None));
+
+        store.set_connector_connected("gmail", "me@gmail.com", "scope-a", 42).unwrap();
+        let row = store.connector("gmail").unwrap().unwrap();
+        assert_eq!(row.status, ConnectorStatus::Connected);
+        assert_eq!(row.account.as_deref(), Some("me@gmail.com"));
+        assert_eq!(row.scopes.as_deref(), Some("scope-a"));
+        assert_eq!(row.connected_at, Some(42));
+
+        store.set_connector_status("gmail", ConnectorStatus::Reconnect).unwrap();
+        let row = store.connector("gmail").unwrap().unwrap();
+        assert_eq!(row.status, ConnectorStatus::Reconnect);
+        assert_eq!(row.account.as_deref(), Some("me@gmail.com"), "reconnect keeps the account (R8)");
+
+        store.clear_connector_connection("gmail").unwrap();
+        let row = store.connector("gmail").unwrap().unwrap();
+        assert_eq!(row.status, ConnectorStatus::ClientOnly);
+        assert_eq!((row.account, row.scopes, row.connected_at), (None, None, None));
+        assert_eq!(row.project_id, "proj-1");
+
+        assert_eq!(store.connectors().unwrap().len(), 1);
+        store.delete_connector("gmail").unwrap();
+        assert_eq!(store.connectors().unwrap(), Vec::<Connector>::new());
+        store.delete_connector("gmail").unwrap();
+    }
+
+    #[test]
+    fn set_connector_client_on_conflict_resets_connection_and_keeps_permissions() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_connector_client("gmail", "proj-1", "client-1").unwrap();
+        store.set_connector_connected("gmail", "me@gmail.com", "scope-a", 42).unwrap();
+        store.conn.execute("UPDATE connectors SET permissions = '{\"search\":\"ask\"}' WHERE id = 'gmail'", []).unwrap();
+
+        store.set_connector_client("gmail", "proj-2", "client-2").unwrap();
+        let row = store.connector("gmail").unwrap().unwrap();
+        assert_eq!((row.project_id.as_str(), row.client_id.as_str()), ("proj-2", "client-2"));
+        assert_eq!(row.status, ConnectorStatus::ClientOnly);
+        assert_eq!((row.account, row.scopes, row.connected_at), (None, None, None));
+        let permissions: String =
+            store.conn.query_row("SELECT permissions FROM connectors WHERE id = 'gmail'", [], |r| r.get(0)).unwrap();
+        assert_eq!(permissions, "{\"search\":\"ask\"}");
+    }
+
+    #[test]
+    fn restore_connector_puts_the_row_back_and_keeps_permissions() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_connector_client("gmail", "proj-1", "client-1").unwrap();
+        store.set_connector_connected("gmail", "me@gmail.com", "scope-a", 42).unwrap();
+        store.set_connector_status("gmail", ConnectorStatus::Reconnect).unwrap();
+        store.conn.execute("UPDATE connectors SET permissions = '{\"search\":\"ask\"}' WHERE id = 'gmail'", []).unwrap();
+        let before = store.connector("gmail").unwrap().unwrap();
+
+        store.set_connector_client("gmail", "proj-2", "client-2").unwrap();
+        store.restore_connector(&before).unwrap();
+        assert_eq!(store.connector("gmail").unwrap(), Some(before.clone()));
+        let permissions: String = store.conn.query_row("SELECT permissions FROM connectors WHERE id = 'gmail'", [], |r| r.get(0)).unwrap();
+        assert_eq!(permissions, "{\"search\":\"ask\"}");
+
+        // A deleted row comes back too.
+        store.delete_connector("gmail").unwrap();
+        store.restore_connector(&before).unwrap();
+        assert_eq!(store.connector("gmail").unwrap(), Some(before));
+    }
+
+    #[test]
+    fn connector_updates_need_a_row() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.set_connector_connected("gmail", "a", "b", 1), Err("unknown connector gmail".into()));
+        assert_eq!(store.set_connector_status("gmail", ConnectorStatus::Reconnect), Err("unknown connector gmail".into()));
+        assert_eq!(store.clear_connector_connection("gmail"), Err("unknown connector gmail".into()));
     }
 }

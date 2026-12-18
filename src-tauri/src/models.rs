@@ -1138,6 +1138,42 @@ pub struct MemoryEvent {
     pub bot_id: String,
 }
 
+/// Where a connector stands (TASK-018). Stored as `connectors.status`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorStatus {
+    /// A Google client is imported; Gmail isn't connected.
+    ClientOnly,
+    Connected,
+    /// Was connected; Google no longer accepts the sign-in.
+    Reconnect,
+}
+
+/// The Gmail connector as the UI sees it (TASK-018). Never carries the
+/// client secret or a token: those live in the OS keychain (and memory).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Connector {
+    /// `"gmail"`.
+    pub id: String,
+    pub project_id: String,
+    pub client_id: String,
+    /// The signed-in Google account; kept in `reconnect` so the UI can say who.
+    pub account: Option<String>,
+    /// Granted scopes, space-separated.
+    pub scopes: Option<String>,
+    pub status: ConnectorStatus,
+    pub connected_at: Option<i64>,
+}
+
+/// What `connect_gmail` resolves with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectResult {
+    pub account: String,
+    pub status: ConnectorStatus,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,3 +1394,4 @@ mod tests {
         assert_eq!(serde_json::to_string(&MessageBody::agent("hi")).unwrap(), r#"{"type":"agent","text":"hi"}"#);
     }
 }
+

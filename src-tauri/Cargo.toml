@@ -18,7 +18,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.41.0", features = ["bundled"] }
@@ -26,6 +26,12 @@ regex = "1"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-wdio-webdriver = { version = "1.5.1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "rustls", "http2"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+tauri-plugin-opener = "2"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # E2E-001: turns off WebKit's hidden-window throttling in e2e builds.
