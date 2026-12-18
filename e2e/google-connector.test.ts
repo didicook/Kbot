@@ -24,6 +24,7 @@
 
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -220,18 +221,36 @@ const pageText = (html: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
-/** True once a fetch to the local sign-in address fails to connect. */
+/**
+ * One bounded TCP connect to `host:port`: "refused" (nothing listens), "open"
+ * (a listener accepted), or "error" (timeout or any other failure, which proves nothing).
+ */
+function tcpProbe(host: string, port: number, ms = 1_000): Promise<{ result: "refused" | "open" | "error"; detail: string }> {
+  return new Promise((resolve) => {
+    const sock = connect({ host, port });
+    const done = (result: "refused" | "open" | "error", detail: string) => {
+      sock.destroy();
+      resolve({ result, detail });
+    };
+    sock.setTimeout(ms, () => done("error", `timeout after ${ms} ms`));
+    sock.once("connect", () => done("open", "connection accepted"));
+    sock.once("error", (e: NodeJS.ErrnoException) =>
+      done(e.code === "ECONNREFUSED" ? "refused" : "error", `${e.code ?? ""} ${e.message}`.trim()),
+    );
+  });
+}
+
+/**
+ * True only once a TCP connect to the local sign-in address is refused. A listener that
+ * still accepts, a timeout or any other error is retried until `timeout`, then reported.
+ */
 async function portClosed(redirect: string, timeout = 3_000) {
+  const u = new URL(redirect);
   const end = Date.now() + timeout;
-  let last = "";
   for (;;) {
-    try {
-      const r = await fetch(redirect, { signal: AbortSignal.timeout(1_500) });
-      last = `HTTP ${r.status} ${(await r.text()).slice(0, 80)}`;
-    } catch (e) {
-      return { closed: true, detail: String((e as Error & { cause?: Error }).cause ?? e) };
-    }
-    if (Date.now() > end) return { closed: false, detail: `still answers: ${last}` };
+    const p = await tcpProbe(u.hostname, Number(u.port));
+    if (p.result === "refused") return { closed: true, detail: p.detail };
+    if (Date.now() > end) return { closed: false, detail: `not refused (${p.result}): ${p.detail}` };
     await new Promise((r) => setTimeout(r, 100));
   }
 }
