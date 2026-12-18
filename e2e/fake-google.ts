@@ -27,7 +27,9 @@
 // files plus a few generated ones (`GENERATED`, not in the thread list);
 // `threads.json` / `messages.json` list the fixture ones newest first. A
 // message is `message-<id>.json` or any message of a thread. `fields`,
-// `format` and `q` are ignored: the fake always answers in full.
+// `format` and `q` are ignored: the fake always answers in full. Every
+// request logs its query string (`FakeRequest.query`), so tests can check
+// the `q` Kbot sent (TASK-022).
 
 import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
@@ -91,6 +93,8 @@ export interface FakeRequest {
   /** The status the fake answered with; `null` when it dropped the connection. */
   status: number | null;
   at: number;
+  /** The URL's query string (e.g. `{ q: "is:unread after:1766100000", maxResults: "25" }`). */
+  query: Record<string, string>;
 }
 
 export interface Hold {
@@ -521,7 +525,8 @@ export async function startFakeGoogle(opts: { account?: string; clients?: Record
   }
 
   const server = createServer((req, res) => {
-    const log: FakeRequest = { method: req.method ?? "", path: new URL(req.url ?? "/", "http://x").pathname, status: null, at: Date.now() };
+    const u = new URL(req.url ?? "/", "http://x");
+    const log: FakeRequest = { method: req.method ?? "", path: u.pathname, status: null, at: Date.now(), query: Object.fromEntries(u.searchParams) };
     requests.push(log);
     handle(req, res, log).catch((e) => {
       log.status = 500;
