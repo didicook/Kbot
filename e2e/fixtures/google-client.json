@@ -1,0 +1,13 @@
+{
+  "installed": {
+    "client_id": "desk-id.apps.googleusercontent.com",
+    "project_id": "my-kbot-123",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+    "client_secret": "SECRET-A-e2e",
+    "redirect_uris": [
+      "http://localhost"
+    ]
+  }
+}
