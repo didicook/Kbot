@@ -5,10 +5,17 @@
 //! keychain, the browser, Google). `on_change` runs after every successful
 //! state change; the app emits `kbot://connectors` from it. Never holds the
 //! store's lock across an `.await`.
+//!
+//! Every change to the saved credentials runs under `google.state_lock`
+//! (keychain calls, row update and cache update together), checks the
+//! generation inside it, and undoes its own earlier steps when a later one
+//! fails. Revoking at Google, which can't be undone, happens only after the
+//! local change is committed.
 
 use std::sync::Mutex;
 
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 use crate::google::{self, CLIENT_KEY, ClientSecret, Google, GoogleError, TOKEN_KEY};
 use crate::models::{ConnectResult, Connector, ConnectorStatus};
@@ -32,35 +39,56 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Puts a keychain entry back as it was read: `None` means it didn't exist.
+/// Best effort: it runs on a failure path whose own error is reported.
+async fn restore_secret(google: &Google, key: &'static str, previous: Option<String>) {
+    let _ = match previous {
+        Some(value) => google.set_secret(key, value).await,
+        None => google.delete_secret(key).await,
+    };
+}
+
 /// `connectors`: 0 or 1 connector.
 pub fn list(store: &Mutex<Store>) -> Result<Vec<Connector>> {
     with_store(store, |s| s.connectors())
 }
 
-/// `import_google_client` (F1, R3): checks the file, disconnects a
-/// connected Gmail, saves the client and leaves the connector `client_only`.
-/// A rejected file changes nothing.
+/// `import_google_client` (F1, R3): checks the file, saves the client and
+/// leaves the connector `client_only`, forgetting a connected Gmail. A
+/// rejected file or a failed save changes nothing: the old client, sign-in
+/// and row stay until the new client is committed, and the old sign-in is
+/// revoked only after that.
 pub async fn import(store: &Mutex<Store>, google: &Google, json: &str, on_change: &(dyn Fn() + Send + Sync)) -> Result<Connector> {
     let file = google::parse_client(json)?;
     // The waiting sign-in used the old client.
     google.cancel_pending();
-    if let Some(current) = row(store)?
-        && current.status != ConnectorStatus::ClientOnly
-    {
-        disconnect_inner(store, google).await?;
-    }
     google.bump_generation();
-    let previous = google.secret(CLIENT_KEY).await.ok().flatten();
+    let state = google.state_lock.lock().await;
+    let connected = row(store)?.is_some_and(|r| r.status != ConnectorStatus::ClientOnly || r.account.is_some());
+    let previous_client = google.secret(CLIENT_KEY).await?;
+    let previous_token = if connected { google.secret(TOKEN_KEY).await? } else { None };
     let value = serde_json::to_string(&ClientSecret { client_id: file.client_id.clone(), client_secret: file.client_secret.clone() })
         .map_err(|e| GoogleError::KeychainSave(e.to_string()))?;
+    // E4: nothing changed yet.
     google.set_secret(CLIENT_KEY, value).await?;
-    if let Err(e) = with_store(store, |s| s.set_connector_client(GMAIL, &file.project_id, &file.client_id)) {
-        // Put the old client back so the keychain matches the row.
-        let _ = match previous {
-            Some(previous) => google.set_secret(CLIENT_KEY, previous).await,
-            None => google.delete_secret(CLIENT_KEY).await,
-        };
+    if previous_token.is_some()
+        && let Err(e) = google.delete_secret(TOKEN_KEY).await
+    {
+        restore_secret(google, CLIENT_KEY, previous_client).await;
         return Err(e);
+    }
+    // One statement: the new client, `client_only`, no account.
+    if let Err(e) = with_store(store, |s| s.set_connector_client(GMAIL, &file.project_id, &file.client_id)) {
+        if previous_token.is_some() {
+            restore_secret(google, TOKEN_KEY, previous_token).await;
+        }
+        restore_secret(google, CLIENT_KEY, previous_client).await;
+        return Err(e);
+    }
+    let unsaved = google.forget_tokens();
+    drop(state);
+    if let Some(token) = unsaved.or(previous_token) {
+        google.http.revoke(&token).await;
     }
     on_change();
     row(store)?.ok_or_else(|| GoogleError::Database("unknown connector gmail".into()))
@@ -90,7 +118,7 @@ async fn sign_in(
     store: &Mutex<Store>,
     google: &Google,
     client: &ClientSecret,
-    mut cancelled: tokio::sync::oneshot::Receiver<()>,
+    mut cancelled: oneshot::Receiver<()>,
 ) -> Result<ConnectResult> {
     let generation = google.bump_generation();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| GoogleError::Google(format!("listener: {}", e.kind())))?;
@@ -110,11 +138,9 @@ async fn sign_in(
     // Single-use (R6): nothing else is accepted from here on.
     drop(listener);
 
-    let result = tokio::select! {
-        biased;
-        _ = &mut cancelled => Err(GoogleError::Cancelled),
-        r = finish(store, google, client, callback, &state, &verifier, &redirect_uri, generation) => r,
-    };
+    // Not raced against `cancelled` as a whole: `finish` watches it itself,
+    // so a cancel during the save waits for the keychain and undoes it.
+    let result = finish(store, google, client, callback, &state, &verifier, &redirect_uri, generation, &mut cancelled).await;
     let page = match &result {
         Ok(_) => google::success_page(),
         Err(e) => google::error_page(&e.to_string()),
@@ -134,6 +160,7 @@ async fn finish(
     verifier: &str,
     redirect_uri: &str,
     generation: u64,
+    cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<ConnectResult> {
     if callback.state.as_deref() != Some(state) {
         return Err(GoogleError::StateMismatch);
@@ -142,73 +169,155 @@ async fn finish(
         return Err(google::callback_error(error));
     }
     let code = callback.code.as_deref().filter(|c| !c.is_empty()).ok_or_else(|| GoogleError::Google("no code".into()))?;
-    let tokens = google.http.exchange(client, code, verifier, redirect_uri).await?;
+    let tokens = tokio::select! {
+        biased;
+        _ = &mut *cancelled => return Err(GoogleError::Cancelled),
+        tokens = google.http.exchange(client, code, verifier, redirect_uri) => tokens?,
+    };
     // Past this point Google has granted something: forget it on any failure.
     let grant = tokens.refresh_token.clone().unwrap_or_else(|| tokens.access_token.clone());
-    let saved = save(store, google, &tokens, generation).await;
+    let checked = tokio::select! {
+        biased;
+        _ = &mut *cancelled => Err(GoogleError::Cancelled),
+        checked = check_grant(google, &tokens) => checked,
+    };
+    let saved = match checked {
+        Ok((refresh_token, account)) => save(store, google, &tokens, refresh_token, account, generation, cancelled).await,
+        Err(e) => Err(e),
+    };
     if saved.is_err() {
-        google.http.revoke(&grant).await;
+        // A different refresh token still saved is an earlier sign-in that
+        // was kept; revoking this grant would end it too (same client).
+        let kept = google.secret(TOKEN_KEY).await.ok().flatten().is_some_and(|t| t != grant);
+        if !kept {
+            google.http.revoke(&grant).await;
+        }
     }
     saved
 }
 
-async fn save(store: &Mutex<Store>, google: &Google, tokens: &google::Tokens, generation: u64) -> Result<ConnectResult> {
+/// The granted scope, refresh token and account (E9, E12, E15).
+async fn check_grant(google: &Google, tokens: &google::Tokens) -> Result<(String, String)> {
     if !tokens.has_gmail_scope() {
         return Err(GoogleError::NoGmailScope);
     }
     let refresh_token = tokens.refresh_token.clone().ok_or_else(|| GoogleError::Google("no refresh token".into()))?;
     let account = google.http.email(&tokens.access_token).await?;
-    // A disconnect, remove, import or newer sign-in happened meanwhile.
-    if google.generation() != generation {
-        return Err(GoogleError::Cancelled);
-    }
-    google.set_secret(TOKEN_KEY, refresh_token).await?;
-    let scopes = tokens.scope.clone().unwrap_or_default();
-    if let Err(e) = with_store(store, |s| s.set_connector_connected(GMAIL, &account, &scopes, now_ms())) {
-        let _ = google.delete_secret(TOKEN_KEY).await;
-        return Err(e);
-    }
-    google.cache_token(&tokens.access_token, tokens.expires_in);
-    Ok(ConnectResult { account, status: ConnectorStatus::Connected })
+    Ok((refresh_token, account))
 }
 
-/// `disconnect_gmail` (F4): revokes and forgets the sign-in, keeps the
+/// Whether the sign-in was cancelled (Cancel, a newer sign-in, disconnect,
+/// remove or import). Polls the channel only once it is known to be open.
+fn superseded(google: &Google, generation: u64, cancelled: &mut oneshot::Receiver<()>) -> bool {
+    google.generation() != generation || cancelled.try_recv().is_ok()
+}
+
+/// Saves the sign-in under the state lock. A cancel that comes while the
+/// keychain is being written waits for the write, then puts the keychain and
+/// the row back as they were before this sign-in (AC-5).
+async fn save(
+    store: &Mutex<Store>,
+    google: &Google,
+    tokens: &google::Tokens,
+    refresh_token: String,
+    account: String,
+    generation: u64,
+    cancelled: &mut oneshot::Receiver<()>,
+) -> Result<ConnectResult> {
+    let _state = google.state_lock.lock().await;
+    if superseded(google, generation, cancelled) {
+        return Err(GoogleError::Cancelled);
+    }
+    let previous_row = row(store)?.ok_or(GoogleError::NoClient)?;
+    let previous_token = google.secret(TOKEN_KEY).await?;
+    google.set_secret(TOKEN_KEY, refresh_token).await?;
+    let scopes = tokens.scope.clone().unwrap_or_default();
+    let error = match with_store(store, |s| s.set_connector_connected(GMAIL, &account, &scopes, now_ms())) {
+        Err(e) => e,
+        Ok(()) if superseded(google, generation, cancelled) => GoogleError::Cancelled,
+        Ok(()) => {
+            google.forget_tokens();
+            google.cache_token(&tokens.access_token, tokens.expires_in);
+            return Ok(ConnectResult { account, status: ConnectorStatus::Connected });
+        }
+    };
+    restore_secret(google, TOKEN_KEY, previous_token).await;
+    let _ = with_store(store, |s| s.restore_connector(&previous_row));
+    Err(error)
+}
+
+/// `disconnect_gmail` (F4): forgets and revokes the sign-in, keeps the
 /// client. From `client_only` it changes nothing (R10).
 pub async fn disconnect(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<Connector> {
     google.cancel_pending();
     if row(store)?.is_none() {
         return Err(GoogleError::NoClient);
     }
-    disconnect_inner(store, google).await?;
+    google.bump_generation();
+    let state = google.state_lock.lock().await;
+    let revoke = forget_sign_in(store, google).await?;
+    drop(state);
+    if let Some(token) = revoke {
+        // Best effort (E16).
+        google.http.revoke(&token).await;
+    }
     on_change();
     row(store)?.ok_or_else(|| GoogleError::Database("unknown connector gmail".into()))
 }
 
-/// Deletes the refresh token (E17 stops here), revokes it (best effort,
-/// E16) and clears the row's connection.
-async fn disconnect_inner(store: &Mutex<Store>, google: &Google) -> Result<()> {
-    google.cancel_pending();
-    google.bump_generation();
-    google.clear_cache();
-    if let Some(token) = google.secret(TOKEN_KEY).await? {
-        // Deleted first, so a failed delete (E17) leaves everything as it was.
+/// Deletes the refresh token (E17 stops here with nothing changed) and
+/// clears the row's connection (on failure the token is put back). Runs
+/// under the state lock; returns the token to revoke once committed.
+async fn forget_sign_in(store: &Mutex<Store>, google: &Google) -> Result<Option<String>> {
+    let stored = google.secret(TOKEN_KEY).await?;
+    if stored.is_some() {
         google.delete_secret(TOKEN_KEY).await?;
-        google.http.revoke(&token).await;
     }
-    if row(store)?.is_some_and(|r| r.status != ConnectorStatus::ClientOnly || r.account.is_some()) {
-        with_store(store, |s| s.clear_connector_connection(GMAIL))?;
+    if row(store)?.is_some_and(|r| r.status != ConnectorStatus::ClientOnly || r.account.is_some())
+        && let Err(e) = with_store(store, |s| s.clear_connector_connection(GMAIL))
+    {
+        if stored.is_some() {
+            restore_secret(google, TOKEN_KEY, stored).await;
+        }
+        return Err(e);
     }
-    Ok(())
+    Ok(google.forget_tokens().or(stored))
 }
 
-/// `remove_google_client` (F5): disconnects if needed, then deletes the
-/// client and the row. From `none` it changes nothing (R10).
+/// `remove_google_client` (F5): deletes the sign-in, the client and the row
+/// as one change: on a failure (E17, database) the earlier steps are put
+/// back, and nothing is revoked. From `none` it changes nothing (R10).
 pub async fn remove(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<()> {
     google.cancel_pending();
+    google.bump_generation();
+    let state = google.state_lock.lock().await;
+    let mut revoke = None;
     if row(store)?.is_some() {
-        disconnect_inner(store, google).await?;
-        google.delete_secret(CLIENT_KEY).await?;
-        with_store(store, |s| s.delete_connector(GMAIL))?;
+        let token = google.secret(TOKEN_KEY).await?;
+        let client = google.secret(CLIENT_KEY).await?;
+        if token.is_some() {
+            google.delete_secret(TOKEN_KEY).await?;
+        }
+        if let Err(e) = google.delete_secret(CLIENT_KEY).await {
+            if token.is_some() {
+                restore_secret(google, TOKEN_KEY, token).await;
+            }
+            return Err(e);
+        }
+        if let Err(e) = with_store(store, |s| s.delete_connector(GMAIL)) {
+            if client.is_some() {
+                restore_secret(google, CLIENT_KEY, client).await;
+            }
+            if token.is_some() {
+                restore_secret(google, TOKEN_KEY, token).await;
+            }
+            return Err(e);
+        }
+        revoke = google.forget_tokens().or(token);
+    }
+    drop(state);
+    if let Some(token) = revoke {
+        google.http.revoke(&token).await;
     }
     on_change();
     Ok(())
@@ -216,7 +325,10 @@ pub async fn remove(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn()
 
 /// A valid Google access token (F3), from memory or refreshed silently; one
 /// refresh at a time (R7). `invalid_grant` turns the connector to
-/// `reconnect` (AC-3b). First caller: TASK-020.
+/// `reconnect` (AC-3b). A rotated refresh token is saved before the access
+/// token is handed out; if the keychain refuses it, the call fails and the
+/// rotated token is kept in memory and used (and saved) on the next call.
+/// First caller: TASK-020.
 #[allow(dead_code)]
 pub async fn access_token(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<String> {
     if let Some(token) = google.cached_token() {
@@ -233,36 +345,54 @@ pub async fn access_token(store: &Mutex<Store>, google: &Google, on_change: &(dy
         Some(ConnectorStatus::Connected) => {}
     }
     let client = google.client().await?.ok_or(GoogleError::NoClient)?;
-    let Some(refresh_token) = google.secret(TOKEN_KEY).await? else {
-        // The keychain entry is gone (e.g. deleted by hand).
-        if google.generation() == generation {
-            with_store(store, |s| s.set_connector_status(GMAIL, ConnectorStatus::Reconnect))?;
-            on_change();
-        }
-        return Err(GoogleError::Reconnect);
+    // A rotated token the keychain refused last time is the one Google takes.
+    let unsaved = google.unsaved_refresh();
+    let refresh_token = match unsaved.clone() {
+        Some(token) => token,
+        None => match google.secret(TOKEN_KEY).await? {
+            Some(token) => token,
+            // The keychain entry is gone (e.g. deleted by hand).
+            None => return to_reconnect(store, google, generation, on_change).await,
+        },
     };
     let tokens = match google.http.refresh(&client, &refresh_token).await {
         Ok(tokens) => tokens,
-        Err(GoogleError::Reconnect) => {
-            if google.generation() == generation {
-                with_store(store, |s| s.set_connector_status(GMAIL, ConnectorStatus::Reconnect))?;
-                let _ = google.delete_secret(TOKEN_KEY).await;
-                google.clear_cache();
-                on_change();
-            }
-            return Err(GoogleError::Reconnect);
-        }
+        Err(GoogleError::Reconnect) => return to_reconnect(store, google, generation, on_change).await,
         Err(e) => return Err(e),
     };
+    let _state = google.state_lock.lock().await;
     // Disconnected (or signed in again) while refreshing: save nothing.
     if google.generation() != generation {
         return google.cached_token().ok_or(GoogleError::NotConnected);
     }
-    if let Some(rotated) = tokens.refresh_token.as_ref().filter(|t| **t != refresh_token) {
-        let _ = google.set_secret(TOKEN_KEY, rotated.clone()).await;
+    let to_save = tokens.refresh_token.clone().filter(|t| *t != refresh_token).or(unsaved);
+    if let Some(token) = to_save {
+        if let Err(e) = google.set_secret(TOKEN_KEY, token.clone()).await {
+            google.set_unsaved_refresh(Some(token));
+            return Err(e);
+        }
+        google.set_unsaved_refresh(None);
+    }
+    // A disconnect, remove or import that started during the write bumped
+    // the generation and now waits for this lock; it clears what was saved.
+    if google.generation() != generation {
+        return Err(GoogleError::NotConnected);
     }
     google.cache_token(&tokens.access_token, tokens.expires_in);
     Ok(tokens.access_token)
+}
+
+/// Google no longer accepts the sign-in: `reconnect`, and the dead refresh
+/// token is forgotten (T8) — unless something changed the sign-in meanwhile.
+async fn to_reconnect(store: &Mutex<Store>, google: &Google, generation: u64, on_change: &(dyn Fn() + Send + Sync)) -> Result<String> {
+    let _state = google.state_lock.lock().await;
+    if google.generation() == generation {
+        with_store(store, |s| s.set_connector_status(GMAIL, ConnectorStatus::Reconnect))?;
+        let _ = google.delete_secret(TOKEN_KEY).await;
+        google.forget_tokens();
+        on_change();
+    }
+    Err(GoogleError::Reconnect)
 }
 
 #[cfg(test)]
@@ -271,7 +401,7 @@ mod tests {
     use crate::google::{Endpoints, MemoryStore, SCOPE};
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -453,8 +583,69 @@ mod tests {
         })
     }
 
+    // --- A keychain whose next write of a key can be held, or whose delete
+    // of one key fails (review r1) ------------------------------------------
+
+    #[derive(Default)]
+    struct Keys {
+        inner: Arc<MemoryStore>,
+        hold: Mutex<Option<&'static str>>,
+        held: AtomicBool,
+        released: AtomicBool,
+        fail_delete_of: Mutex<Option<&'static str>>,
+    }
+
+    impl Keys {
+        /// The next write of `key` blocks (on its keychain thread) until `release`.
+        fn hold(&self, key: &'static str) {
+            self.released.store(false, Ordering::SeqCst);
+            self.held.store(false, Ordering::SeqCst);
+            *self.hold.lock().unwrap() = Some(key);
+        }
+
+        async fn wait_held(&self) {
+            for _ in 0..1000 {
+                if self.held.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.release();
+            panic!("the keychain write was never reached");
+        }
+
+        fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl google::SecretStore for Keys {
+        fn get(&self, key: &str) -> std::result::Result<Option<String>, String> {
+            google::SecretStore::get(&*self.inner, key)
+        }
+
+        fn set(&self, key: &str, value: &str) -> std::result::Result<(), String> {
+            let hold = self.hold.lock().unwrap().take_if(|k| *k == key).is_some();
+            if hold {
+                self.held.store(true, Ordering::SeqCst);
+                while !self.released.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            google::SecretStore::set(&*self.inner, key, value)
+        }
+
+        fn delete(&self, key: &str) -> std::result::Result<(), String> {
+            if self.fail_delete_of.lock().unwrap().take_if(|k| *k == key).is_some() {
+                return Err("Fake keychain error".into());
+            }
+            google::SecretStore::delete(&*self.inner, key)
+        }
+    }
+
     struct Harness {
         fake: Arc<Fake>,
+        keys: Arc<Keys>,
         secrets: Arc<MemoryStore>,
         google: Arc<Google>,
         store: Arc<Mutex<Store>>,
@@ -470,15 +661,17 @@ mod tests {
 
         async fn with_store(browser: Browser, store: Store) -> Self {
             let fake = Fake::start().await;
-            let secrets = Arc::new(MemoryStore::default());
+            let keys = Arc::new(Keys::default());
+            let secrets = keys.inner.clone();
             let seen = Arc::new(Seen { urls: Mutex::default(), pages: Mutex::default(), stray: Mutex::default() });
             let clock = Arc::new(Mutex::new(Duration::ZERO));
             let start = Instant::now();
             let offset = clock.clone();
-            let google = Google::new(fake.endpoints(), secrets.clone(), opener(browser, seen.clone()))
+            let google = Google::new(fake.endpoints(), keys.clone(), opener(browser, seen.clone()))
                 .with_clock(Arc::new(move || start + *offset.lock().unwrap()));
             Self {
                 fake,
+                keys,
                 secrets,
                 google: Arc::new(google),
                 store: Arc::new(Mutex::new(store)),
@@ -533,6 +726,15 @@ mod tests {
             h
         }
 
+        /// What a failed change must leave as it was: row, client, refresh token.
+        fn saved(&self) -> (Option<Connector>, Option<String>, Option<String>) {
+            (self.row(), self.secrets.value(CLIENT_KEY), self.secrets.value(TOKEN_KEY))
+        }
+
+        fn sql(&self, sql: &str) {
+            self.store.lock().unwrap().execute_batch_for_test(sql).unwrap();
+        }
+
         fn expire(&self) {
             *self.clock.lock().unwrap() += Duration::from_secs(3600);
         }
@@ -549,6 +751,13 @@ mod tests {
 
         fn auth_url(&self) -> reqwest::Url {
             reqwest::Url::parse(self.seen.urls.lock().unwrap().last().unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Harness {
+        /// A failed test never leaves a keychain thread blocked.
+        fn drop(&mut self) {
+            self.keys.release();
         }
     }
 
@@ -1128,5 +1337,208 @@ mod tests {
         let h = Harness::new(Browser::Nothing).await;
         assert_eq!(h.disconnect().await, Err(GoogleError::NoClient));
         assert!(!cancel(&h.google));
+    }
+
+    // --- Review r1 regressions --------------------------------------------
+
+    const FAIL_UPDATE: &str =
+        "CREATE TRIGGER fail_update BEFORE UPDATE ON connectors BEGIN SELECT RAISE(ABORT, 'fake database error'); END;";
+    const FAIL_DELETE: &str =
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON connectors BEGIN SELECT RAISE(ABORT, 'fake database error'); END;";
+    const KEYCHAIN_SAVE: &str = "Couldn't save to the keychain: Fake keychain error";
+    const KEYCHAIN_REMOVE: &str = "Couldn't remove from the keychain: Fake keychain error";
+
+    /// Finding 1 (AC-5): Cancel while the refresh token is being written
+    /// waits for the write, then deletes it again and revokes the grant.
+    #[tokio::test]
+    async fn cancel_during_the_keychain_write_saves_nothing() {
+        let h = Harness::new(Browser::Answer("code=c&state={state}")).await;
+        h.import().await.unwrap();
+        h.keys.hold(TOKEN_KEY);
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let mut task = tokio::spawn(async move { connect(&store, &google, &on_change).await });
+        h.keys.wait_held().await;
+        assert!(cancel(&h.google), "the sign-in is still running");
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut task).await.is_err(), "it waits for the write under way");
+        h.keys.release();
+        assert_eq!(task.await.unwrap(), Err(GoogleError::Cancelled));
+        assert_eq!(h.secrets.value(TOKEN_KEY), None, "the written token is deleted again");
+        let row = h.row().unwrap();
+        assert_eq!((row.status, row.account), (ConnectorStatus::ClientOnly, None));
+        assert_eq!(h.google.cached_token(), None);
+        assert_eq!(h.changes(), 1, "only the import fired");
+        let revoked = h.fake.requests("/revoke");
+        assert_eq!(revoked.len(), 1, "the new grant is revoked");
+        assert_eq!(form(&revoked[0].body)["token"], REFRESH);
+        assert!(h.page().await.contains(google::CANCELLED));
+    }
+
+    /// Finding 1: cancelling a sign-in that would replace a connected one
+    /// keeps the earlier sign-in (row, token, cache) and doesn't revoke.
+    #[tokio::test]
+    async fn cancelling_a_replacement_sign_in_keeps_the_earlier_one() {
+        let h = Harness::connected().await;
+        let before = h.saved();
+        h.fake.answer("/token", 200, &tokens_json(Some("rt-new"), SCOPE));
+        h.fake.answer("/gmail/v1/users/me/profile", 200, r#"{"emailAddress":"other@gmail.com"}"#);
+        h.keys.hold(TOKEN_KEY);
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let task = tokio::spawn(async move { connect(&store, &google, &on_change).await });
+        h.keys.wait_held().await;
+        assert!(cancel(&h.google));
+        h.keys.release();
+        assert_eq!(task.await.unwrap(), Err(GoogleError::Cancelled));
+        assert_eq!(h.saved(), before, "the earlier sign-in is put back");
+        assert_eq!(h.google.cached_token().as_deref(), Some(ACCESS));
+        assert!(h.fake.requests("/revoke").is_empty(), "revoking the new grant would end the kept sign-in too");
+        assert_eq!(h.changes(), 0);
+    }
+
+    /// Finding 2 (AC-6): Disconnect while a refresh is writing a rotated
+    /// token waits for it, and the refresh then caches and returns nothing.
+    #[tokio::test]
+    async fn disconnect_during_the_rotated_token_write_restores_nothing() {
+        let h = Harness::connected().await;
+        h.expire();
+        h.fake.answer("/token", 200, r#"{"access_token":"at-new","expires_in":3599,"refresh_token":"rt-new"}"#);
+        h.keys.hold(TOKEN_KEY);
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let refresh = tokio::spawn(async move { access_token(&store, &google, &on_change).await });
+        h.keys.wait_held().await;
+        let (store, google, on_change) = (h.store.clone(), h.google.clone(), h.on_change());
+        let disconnecting = tokio::spawn(async move { disconnect(&store, &google, &on_change).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!disconnecting.is_finished(), "disconnect waits for the write under way");
+        h.keys.release();
+        assert_eq!(refresh.await.unwrap(), Err(GoogleError::NotConnected));
+        assert_eq!(disconnecting.await.unwrap().unwrap().status, ConnectorStatus::ClientOnly);
+        assert_eq!(h.google.cached_token(), None, "at-new isn't cached");
+        assert_eq!(h.secrets.value(TOKEN_KEY), None, "rt-new isn't left in the keychain");
+        let revoked = h.fake.requests("/revoke");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(form(&revoked[0].body)["token"], "rt-new", "the newest token is the one revoked");
+        assert_eq!(h.access_token().await, Err(GoogleError::NotConnected));
+        assert_eq!(h.changes(), 1);
+    }
+
+    /// Finding 3: an import that fails at any step keeps the old client,
+    /// sign-in and row, revokes nothing and fires no event; from `connected`
+    /// and from `reconnect`.
+    #[tokio::test]
+    async fn failed_import_keeps_the_connection() {
+        let other = DESKTOP.replace("my-kbot-123", "other-project");
+        for reconnect in [false, true] {
+            let h = Harness::connected().await;
+            if reconnect {
+                h.store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+                h.secrets.values.lock().unwrap().remove(TOKEN_KEY);
+            }
+            let before = h.saved();
+            let on_change = h.on_change();
+            let import_other = || import(&h.store, &h.google, &other, &on_change);
+
+            // Saving the new client fails (E4).
+            h.secrets.fail_write.store(true, Ordering::SeqCst);
+            assert_eq!(import_other().await.unwrap_err().to_string(), KEYCHAIN_SAVE);
+            assert_eq!(h.saved(), before, "reconnect={reconnect}: client write");
+
+            // Deleting the old refresh token fails (only when there is one).
+            if !reconnect {
+                h.secrets.fail_delete.store(true, Ordering::SeqCst);
+                assert_eq!(import_other().await.unwrap_err().to_string(), KEYCHAIN_REMOVE);
+                assert_eq!(h.saved(), before, "token delete");
+            }
+
+            // The database refuses the new row.
+            h.sql(FAIL_UPDATE);
+            assert!(import_other().await.unwrap_err().to_string().contains("fake database error"));
+            assert_eq!(h.saved(), before, "reconnect={reconnect}: database");
+            h.sql("DROP TRIGGER fail_update;");
+
+            // The old client can't be read: reported, not ignored.
+            h.secrets.fail_read.store(true, Ordering::SeqCst);
+            assert_eq!(import_other().await.unwrap_err().to_string(), "Couldn't read the keychain: Fake keychain error");
+            assert_eq!(h.saved(), before, "reconnect={reconnect}: client read");
+
+            assert!(h.fake.requests("/revoke").is_empty(), "reconnect={reconnect}: nothing revoked");
+            assert_eq!(h.changes(), 0, "failures don't fire the event");
+
+            // And it still works afterwards.
+            assert_eq!(import_other().await.unwrap().project_id, "other-project");
+            assert_eq!(h.secrets.value(TOKEN_KEY), None);
+            assert_eq!(h.fake.requests("/revoke").len(), usize::from(!reconnect));
+        }
+    }
+
+    /// Finding 4: a rotated refresh token the keychain refuses fails the
+    /// call (nothing cached), is kept in memory, and is used and saved by
+    /// the next call; Disconnect revokes it.
+    #[tokio::test]
+    async fn rotated_token_the_keychain_refuses_fails_the_call_and_is_kept() {
+        let h = Harness::connected().await;
+        h.expire();
+        h.fake.answer("/token", 200, r#"{"access_token":"at-new","expires_in":3599,"refresh_token":"rt-new"}"#);
+        h.secrets.fail_write.store(true, Ordering::SeqCst);
+        assert_eq!(h.access_token().await.unwrap_err().to_string(), KEYCHAIN_SAVE);
+        assert_eq!(h.google.cached_token(), None, "not handed out as a success");
+        assert_eq!(h.google.unsaved_refresh().as_deref(), Some("rt-new"));
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some(REFRESH));
+        assert_eq!(h.row().unwrap().status, ConnectorStatus::Connected);
+
+        h.fake.answer("/token", 200, r#"{"access_token":"at-3","expires_in":3599}"#);
+        assert_eq!(h.access_token().await.unwrap(), "at-3");
+        let refreshes = h.fake.requests("/token");
+        assert_eq!(refreshes.len(), 2);
+        assert_eq!(form(&refreshes[1].body)["refresh_token"], "rt-new", "the rotated token is the one used");
+        assert_eq!(h.secrets.value(TOKEN_KEY).as_deref(), Some("rt-new"), "and now saved");
+        assert_eq!(h.google.unsaved_refresh(), None);
+        assert_eq!(h.changes(), 0);
+
+        // Disconnect while the rotated token is still unsaved revokes it.
+        let h = Harness::connected().await;
+        h.expire();
+        h.fake.answer("/token", 200, r#"{"access_token":"at-new","expires_in":3599,"refresh_token":"rt-new"}"#);
+        h.secrets.fail_write.store(true, Ordering::SeqCst);
+        assert!(h.access_token().await.is_err());
+        h.disconnect().await.unwrap();
+        assert_eq!(h.google.unsaved_refresh(), None);
+        assert_eq!(h.secrets.value(TOKEN_KEY), None);
+        assert_eq!(form(&h.fake.requests("/revoke")[0].body)["token"], "rt-new");
+    }
+
+    /// Finding 5 (E17): Remove from `connected` that fails deleting the
+    /// client, or deleting the row, leaves everything as it was.
+    #[tokio::test]
+    async fn failed_remove_from_connected_changes_nothing() {
+        let h = Harness::connected().await;
+        let before = h.saved();
+        *h.keys.fail_delete_of.lock().unwrap() = Some(CLIENT_KEY);
+        assert_eq!(h.remove().await.unwrap_err().to_string(), KEYCHAIN_REMOVE);
+        assert_eq!(h.saved(), before, "client delete");
+
+        h.sql(FAIL_DELETE);
+        assert!(h.remove().await.unwrap_err().to_string().contains("fake database error"));
+        assert_eq!(h.saved(), before, "row delete");
+        h.sql("DROP TRIGGER fail_delete;");
+
+        assert!(h.fake.requests("/revoke").is_empty(), "nothing revoked");
+        assert_eq!(h.changes(), 0);
+        assert_eq!(h.access_token().await.unwrap(), ACCESS, "still connected");
+
+        h.remove().await.unwrap();
+        assert_eq!((h.row(), h.secrets.value(CLIENT_KEY), h.secrets.value(TOKEN_KEY)), (None, None, None));
+        assert_eq!(h.fake.requests("/revoke").len(), 1);
+    }
+
+    /// Disconnect whose row update fails puts the refresh token back.
+    #[tokio::test]
+    async fn failed_disconnect_puts_the_token_back() {
+        let h = Harness::connected().await;
+        let before = h.saved();
+        h.sql(FAIL_UPDATE);
+        assert!(h.disconnect().await.unwrap_err().to_string().contains("fake database error"));
+        assert_eq!(h.saved(), before);
+        assert!(h.fake.requests("/revoke").is_empty());
+        assert_eq!(h.changes(), 0);
     }
 }

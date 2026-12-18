@@ -1622,6 +1622,28 @@ impl Store {
         )
     }
 
+    /// Puts a connector row back exactly as it was read (undoes a sign-in
+    /// or import that failed half-way); keeps `permissions`.
+    pub fn restore_connector(&self, c: &Connector) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO connectors (id, project_id, client_id, account, scopes, status, connected_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET project_id = excluded.project_id, client_id = excluded.client_id,
+                    account = excluded.account, scopes = excluded.scopes, status = excluded.status,
+                    connected_at = excluded.connected_at",
+                params![c.id, c.project_id, c.client_id, c.account, c.scopes, to_text(&c.status), c.connected_at],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Runs raw SQL (tests only: e.g. a trigger that makes the next write fail).
+    #[cfg(test)]
+    pub fn execute_batch_for_test(&self, sql: &str) -> Result<(), String> {
+        self.conn.execute_batch(sql).map_err(err)
+    }
+
     /// Removes the row; a missing one is fine.
     pub fn delete_connector(&self, id: &str) -> Result<(), String> {
         self.conn.execute("DELETE FROM connectors WHERE id = ?1", [id]).map_err(err)?;
@@ -3849,6 +3871,27 @@ mod tests {
         let permissions: String =
             store.conn.query_row("SELECT permissions FROM connectors WHERE id = 'gmail'", [], |r| r.get(0)).unwrap();
         assert_eq!(permissions, "{\"search\":\"ask\"}");
+    }
+
+    #[test]
+    fn restore_connector_puts_the_row_back_and_keeps_permissions() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_connector_client("gmail", "proj-1", "client-1").unwrap();
+        store.set_connector_connected("gmail", "me@gmail.com", "scope-a", 42).unwrap();
+        store.set_connector_status("gmail", ConnectorStatus::Reconnect).unwrap();
+        store.conn.execute("UPDATE connectors SET permissions = '{\"search\":\"ask\"}' WHERE id = 'gmail'", []).unwrap();
+        let before = store.connector("gmail").unwrap().unwrap();
+
+        store.set_connector_client("gmail", "proj-2", "client-2").unwrap();
+        store.restore_connector(&before).unwrap();
+        assert_eq!(store.connector("gmail").unwrap(), Some(before.clone()));
+        let permissions: String = store.conn.query_row("SELECT permissions FROM connectors WHERE id = 'gmail'", [], |r| r.get(0)).unwrap();
+        assert_eq!(permissions, "{\"search\":\"ask\"}");
+
+        // A deleted row comes back too.
+        store.delete_connector("gmail").unwrap();
+        store.restore_connector(&before).unwrap();
+        assert_eq!(store.connector("gmail").unwrap(), Some(before));
     }
 
     #[test]

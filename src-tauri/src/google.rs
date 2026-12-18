@@ -649,6 +649,7 @@ pub struct MemoryStore {
     pub values: Mutex<BTreeMap<String, String>>,
     pub fail_write: std::sync::atomic::AtomicBool,
     pub fail_delete: std::sync::atomic::AtomicBool,
+    pub fail_read: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -661,6 +662,9 @@ impl MemoryStore {
 #[cfg(test)]
 impl SecretStore for MemoryStore {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
+        if self.fail_read.swap(false, Ordering::SeqCst) {
+            return Err("Fake keychain error".into());
+        }
         Ok(self.value(key))
     }
 
@@ -708,8 +712,16 @@ pub struct Google {
     /// that finishes under an older generation saves nothing.
     generation: AtomicU64,
     cache: Mutex<Option<CachedToken>>,
+    /// A rotated refresh token Google returned that the keychain refused to
+    /// save: the one Google accepts now, kept in memory until a save works.
+    unsaved_refresh: Mutex<Option<String>>,
     /// One refresh at a time (R7).
     pub refresh_lock: tokio::sync::Mutex<()>,
+    /// Held by every change to the saved credentials (import, a sign-in's
+    /// save, a refresh's save, disconnect, remove) across its keychain calls,
+    /// row update and cache update, so none of them interleave. Taken after
+    /// `refresh_lock`, never before it.
+    pub state_lock: tokio::sync::Mutex<()>,
 }
 
 impl Google {
@@ -724,7 +736,9 @@ impl Google {
             attempts: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             cache: Mutex::new(None),
+            unsaved_refresh: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
+            state_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -852,6 +866,22 @@ impl Google {
 
     pub fn clear_cache(&self) {
         *self.cache.lock().unwrap() = None;
+    }
+
+    /// The rotated refresh token the keychain hasn't saved yet, if any.
+    pub fn unsaved_refresh(&self) -> Option<String> {
+        self.unsaved_refresh.lock().unwrap().clone()
+    }
+
+    pub fn set_unsaved_refresh(&self, token: Option<String>) {
+        *self.unsaved_refresh.lock().unwrap() = token;
+    }
+
+    /// Forgets the in-memory sign-in (cache and unsaved refresh token);
+    /// returns the unsaved refresh token so it can be revoked.
+    pub fn forget_tokens(&self) -> Option<String> {
+        self.clear_cache();
+        self.unsaved_refresh.lock().unwrap().take()
     }
 }
 
