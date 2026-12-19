@@ -11,6 +11,7 @@ import { NewTeamWizard } from "./components/teams/NewTeamWizard";
 import { TeamChatView } from "./components/teams/TeamChatView";
 import { TeamSettingsDialog, type TeamSettingsTab } from "./components/teams/TeamSettingsDialog";
 import { backend, errorText } from "./lib/api";
+import { type AppSettingsTarget, onOpenAppSettings } from "./lib/appSettingsNav";
 import {
   useAntigravityStatus,
   useAppSettings,
@@ -36,6 +37,8 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string>();
   const [creating, setCreating] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Where Kbot Settings opens when something asked for a tab (TASK-021's "Set up Gmail").
+  const [settingsTarget, setSettingsTarget] = useState<AppSettingsTarget>();
   // "New team", with the bot it starts from ("New team with this bot…").
   const [newTeam, setNewTeam] = useState<{ botId?: string }>();
   const [teamSettings, setTeamSettings] = useState<{ teamId: string; tab?: TeamSettingsTab }>();
@@ -78,9 +81,14 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     const offSettings = backend.onOpenSettings(() => setSettingsOpen(true));
+    const offAppSettings = onOpenAppSettings((target) => {
+      setSettingsTarget(target);
+      setSettingsOpen(true);
+    });
     return () => {
       window.removeEventListener("keydown", onKey);
       offSettings();
+      offAppSettings();
     };
   }, []);
 
@@ -185,7 +193,16 @@ export default function App() {
           }}
         />
       )}
-      {settingsOpen && <AppSettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <AppSettingsDialog
+          initialTab={settingsTarget?.tab}
+          initialConnector={settingsTarget?.connector}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsTarget(undefined);
+          }}
+        />
+      )}
       {newTeam && (
         <NewTeamWizard
           bots={bots}

@@ -51,7 +51,16 @@
 // `importGoogleClientFile` (Import client JSON… / Change…) uses the browser's
 // own file picker, then imports the text like `importGoogleClient`; closing
 // the picker resolves `null`. `openConnectorHelp` opens the README address in
-// a new browser tab.
+// a new browser tab (`search`: Google's Gmail search help, TASK-021).
+// Emails in scheduled jobs (TASK-021): the Settings panel's Emails part follows
+// the mock connector (`?gmail=connected` shows the switch for a job without
+// emails). Saving a job with an empty custom search fails like Rust. Run now on
+// a job with emails, Gmail connected: "Daily job · Run now · 3 emails", then
+// the reply "Here's today's result for: <task> (Browser mock, 3 emails)";
+// `?jobEmails=<n>` sets the count (default 3), `?jobEmails=0` posts only "No
+// emails matched, so the job didn't run.". Gmail not connected (any other
+// `?gmail=`): only "Couldn't read Gmail: connect it again in Kbot Settings ›
+// Connectors.". The mock has no prompts, so the emails block is desktop-only.
 // Gmail per bot (TASK-023): the switch saves `connectors.gmail` like any
 // config field. The mock has no Gmail tools server, so a bot with Gmail on and
 // Gmail connected just replies as before; with Gmail not connected (`?gmail=`
@@ -79,11 +88,14 @@ import {
 import {
   ACCESS_DENIED,
   CANCELLED,
+  EMPTY_SEARCH,
   GMAIL_SCOPE,
   INVALID_CLIENT,
+  JOB_NOT_CONNECTED,
   keychainSave,
   NO_CLIENT,
   NO_GMAIL_SCOPE,
+  NO_EMAILS_MATCHED,
   parseGoogleClient,
   MAX_CLIENT_FILE,
   NOT_A_CLIENT,
@@ -225,6 +237,11 @@ const ANTIGRAVITY_MODELS: AntigravityModels = {
 };
 
 const query = new URLSearchParams(location.search);
+/** `?jobEmails=<n>` (TASK-021): emails a Run now with a feed gets; default 3. */
+const mockJobEmails = () => {
+  const n = Number(query.get("jobEmails") ?? 3);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 3;
+};
 const failAiSaves = query.get("saveConfig") === "fail";
 const slowAiSaves = query.get("saveConfig") === "slow";
 /** `?memwrite=slow` (TASK-011): Memory-tab writes wait 1 s, then check and apply. */
@@ -1712,6 +1729,13 @@ export const mockBackend: Backend = {
   updateBotConfig: async (botId, config: AgentConfig) => {
     const b = bot(botId);
     const old = b.config.schedule;
+    // Like `update_bot_config`: the feed's search is trimmed, an empty custom one refused.
+    config = structuredClone(config);
+    const feed = config.schedule?.gmail;
+    if (feed) {
+      feed.query = feed.query.trim();
+      if (!feed.sinceLastRun && feed.query === "") throw new Error(EMPTY_SEARCH);
+    }
     if (config.schedule) {
       validateSchedule(config.schedule);
       const s = config.schedule;
@@ -1733,10 +1757,33 @@ export const mockBackend: Backend = {
     const b = bot(botId);
     b.lastRunAt = Date.now();
     if (!b.config.schedule) throw new Error("This bot has no scheduled job.");
+    // Settings shows the new "Last run" even if the run posts nothing new (TASK-021 review r1).
+    emitBots();
     const s = b.config.schedule;
     const job = s.everyMinutes !== null ? `Every ${describeEvery(s.everyMinutes)}` : s.date !== null ? "Scheduled task" : "Daily job";
-    push(botId, { type: "system", text: `${job} · Run now` });
-    const result = `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`;
+    const task = b.config.schedule?.task || b.config.description;
+    let header = `${job} · Run now`;
+    let result = `Here's today's result for: ${task} (Browser mock)`;
+    // TASK-021: a job with emails reads them first (A7).
+    if (s.gmail) {
+      if (gmail?.status !== "connected") {
+        push(botId, { type: "system", text: JOB_NOT_CONNECTED });
+        if (viewing !== botId) {
+          b.unread = true;
+          emitBots();
+        }
+        return;
+      }
+      const n = mockJobEmails();
+      if (n === 0) {
+        push(botId, { type: "system", text: NO_EMAILS_MATCHED });
+        return;
+      }
+      const count = n === 1 ? "1 email" : `${n} emails`;
+      header = `${job} · Run now · ${count}`;
+      result = `Here's today's result for: ${task} (Browser mock, ${count})`;
+    }
+    push(botId, { type: "system", text: header });
     maybeRotate(botId, () => {
       gmailNotice(botId);
       reply(

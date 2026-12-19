@@ -10,13 +10,17 @@ import type { Connector, ConnectorStatus, HelpTopic } from "./types.ts";
 /** Gmail as the screen sees it: nothing imported, or the row's status. */
 export type GmailState = "none" | ConnectorStatus;
 
-/** The README sections the help links open (same as `connectors.rs`, plan B2). */
+/**
+ * The pages the help links open (same as `connectors.rs`, plan B2): two
+ * README sections and Google's Gmail search help (TASK-021).
+ */
 export const HELP_URLS: Record<HelpTopic, string> = {
   setup: "https://github.com/didicook/Kbot#connect-gmail",
   publish: "https://github.com/didicook/Kbot#publish-your-app",
+  search: "https://support.google.com/mail/answer/7190",
 };
 
-/** `open_connector_help` with a topic other than `setup` / `publish`. */
+/** `open_connector_help` with a topic other than `setup` / `publish` / `search`. */
 export const UNKNOWN_HELP_TOPIC = "Unknown help topic";
 
 export const isHelpTopic = (topic: string): topic is HelpTopic =>

@@ -722,6 +722,21 @@ impl Store {
         self.update_bot(bot_id, "last_run_at = ?2", &[&ms])
     }
 
+    /// When the bot's job last searched Gmail in a way that counted (TASK-021,
+    /// decision J1), in ms; `None` = never. An unknown bot is an error.
+    pub fn gmail_after(&self, bot_id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row("SELECT gmail_after FROM bots WHERE id = ?1", [bot_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?
+            .ok_or_else(|| format!("unknown bot {bot_id}"))
+    }
+
+    /// Sets (or, with `None`, clears) `gmail_after`.
+    pub fn set_gmail_after(&self, bot_id: &str, ms: Option<i64>) -> Result<(), String> {
+        self.update_bot(bot_id, "gmail_after = ?2", &[&ms])
+    }
+
     /// All tags, by name.
     pub fn tags(&self) -> Vec<Tag> {
         let query = || -> rusqlite::Result<Vec<Tag>> {
@@ -1528,6 +1543,19 @@ impl Store {
                 Ok(last)
             }
         }
+    }
+
+    /// The newest message of a bot's chat, if any (TASK-021: a Gmail error
+    /// line isn't posted twice in a row).
+    pub fn last_message(&self, bot_id: &str) -> Result<Option<Message>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, created_at, body FROM messages WHERE bot_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [bot_id],
+                message_from_row,
+            )
+            .optional()
+            .map_err(err)
     }
 
     /// When the newest message of a bot's chat (any kind) was posted.
@@ -2732,6 +2760,63 @@ mod tests {
 
     /// Migration 0012 on a database from 0011 (TASK-017 AC-2): `bots.memory_from`
     /// is dropped, set or not, and every bot keeps everything else.
+    /// TASK-021 U11: 0014 adds `bots.gmail_after` (NULL) to a database at
+    /// 0013, keeping its bots; then it is read, set and cleared.
+    #[test]
+    fn store_gmail_after() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for m in migrate::MIGRATIONS.iter().filter(|m| m.version <= 13) {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, ?2, 0)", params![m.version, m.name]).unwrap();
+        }
+        assert!(!has_column(&conn, "bots", "gmail_after"));
+        conn.execute_batch(
+            "INSERT INTO bots (id, name, kind, icon, shape, color, pinned, created_at, updated_at, preview, unread, setup_state, config, last_run_at)
+             VALUES ('old', 'Old', 'icon', 'happy', NULL, '#ff8800', 0, 1, 5, '', 0, 'done',
+                     '{\"schedule\":{\"time\":\"08:00\",\"days\":[\"mon\"],\"task\":\"Brief me\"}}', 42);",
+        )
+        .unwrap();
+        let before = bots_json(&conn);
+        let store = Store::init(conn).unwrap();
+        assert!(has_column(&store.conn, "bots", "gmail_after"));
+        let name: String = store.conn.query_row("SELECT name FROM schema_migrations WHERE version = 14", [], |r| r.get(0)).unwrap();
+        assert_eq!(name, "gmail_after");
+        assert_eq!(bots_json(&store.conn), before, "nothing else changed");
+        let old = store.bot("old").unwrap();
+        assert_eq!((old.last_run_at, old.config.schedule.unwrap().gmail), (Some(42), None));
+
+        assert_eq!(store.gmail_after("old"), Ok(None), "never searched");
+        store.set_gmail_after("old", Some(1_734_500_000_123)).unwrap();
+        assert_eq!(store.gmail_after("old"), Ok(Some(1_734_500_000_123)));
+        store.set_gmail_after("old", None).unwrap();
+        assert_eq!(store.gmail_after("old"), Ok(None));
+        assert_eq!(store.gmail_after("nobody"), Err("unknown bot nobody".to_string()));
+        assert_eq!(store.set_gmail_after("nobody", Some(1)), Err("unknown bot nobody".to_string()));
+        assert_eq!(store.bot("old").unwrap().last_run_at, Some(42), "last_run_at is separate");
+    }
+
+    /// TASK-021 U11: `last_message` is the newest message, or `None`.
+    #[test]
+    fn last_message_is_the_newest() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bot(bot("a", 1)).unwrap();
+        assert!(store.last_message("a").unwrap().is_none());
+        let first = store.push_message("a", Message { created_at: 10, ..Message::new(MessageBody::User { text: "hi".into() }) }).unwrap();
+        assert_eq!(store.last_message("a").unwrap().map(|m| m.id), Some(first.id));
+        // Same time: the one posted later wins.
+        store.push_message("a", Message { created_at: 20, ..Message::new(MessageBody::agent("one")) }).unwrap();
+        let last = store.push_message("a", Message { created_at: 20, ..Message::new(MessageBody::System { text: "two".into() }) }).unwrap();
+        let got = store.last_message("a").unwrap().unwrap();
+        assert_eq!(got.id, last.id);
+        assert!(matches!(got.body, MessageBody::System { text } if text == "two"));
+        assert!(store.last_message("nobody").unwrap().is_none());
+    }
+
     #[test]
     fn migration_0012_drops_memory_from_on_an_upgraded_db() {
         let conn = Connection::open_in_memory().unwrap();

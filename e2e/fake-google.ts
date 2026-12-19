@@ -26,10 +26,18 @@
 // Gmail data (TASK-020): threads are the `fixtures/gmail/thread-*.json`
 // files plus a few generated ones (`GENERATED`, not in the thread list);
 // `threads.json` / `messages.json` list the fixture ones newest first. A
-// message is `message-<id>.json` or any message of a thread. `fields`,
-// `format` and `q` are ignored: the fake always answers in full. Every
-// request logs its query string (`FakeRequest.query`), so tests can check
-// the `q` Kbot sent (TASK-022).
+// message is `message-<id>.json` or any message of a thread. `fields` and
+// `format` are ignored: the fake always answers in full.
+//
+// Scheduled-job emails (TASK-021): `setInbox(emails)` replaces the Gmail data
+// with the test's own emails (dated by the test, e.g. "now − 10 min"), each
+// its own thread unless it names one. The `messages` list (and, while an
+// inbox is set, the `threads` list) honours only these `q` terms, as Gmail
+// does: `is:unread` (the `UNREAD` label), `after:<unix seconds>` (on or
+// after that second) and `newer_than:<n>d`; every other term is ignored. The
+// lists answer newest first and leave out their `messages` / `threads` key
+// when nothing matches, like Gmail. Every request logs its query string
+// (`FakeRequest.query`), so tests can check the `q` and `maxResults` Kbot sent.
 
 import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
@@ -97,6 +105,20 @@ export interface FakeRequest {
   query: Record<string, string>;
 }
 
+/** One email of a test inbox (`setInbox`). */
+export interface InboxEmail {
+  id: string;
+  /** Gmail's `internalDate`, ms. */
+  at: number;
+  /** Adds the `UNREAD` label. */
+  unread?: boolean;
+  subject: string;
+  body: string;
+  from?: string;
+  /** Default: its own thread, `t-<id>`. */
+  threadId?: string;
+}
+
 export interface Hold {
   /** Resolves when a sign-in request reached the hold. */
   reached: Promise<void>;
@@ -111,7 +133,7 @@ export interface FakeGoogle {
   env(): { KBOT_GOOGLE_AUTH_URL: string; KBOT_GOOGLE_API_URL: string };
   /** Changes switches; they stay until changed or `reset()`. */
   set(s: Partial<Switches>): void;
-  /** Default switches, empty request log, no holds. Issued tokens stay as they are. */
+  /** Default switches, empty request log, no holds, no test inbox. Issued tokens stay as they are. */
   reset(): void;
   /** The next sign-in (`/o/oauth2/auth`) waits until `release()`. */
   hold(): Hold;
@@ -124,6 +146,13 @@ export interface FakeGoogle {
   expireAccessTokens(): void;
   /** The most Gmail requests that were being answered at once since the start or the last `reset()`. */
   maxGmailInFlight(): number;
+  /**
+   * Replaces the Gmail data with these emails (TASK-021), or goes back to the
+   * fixtures with `null`. Kept until changed or `reset()`.
+   */
+  setInbox(emails: InboxEmail[] | null): void;
+  /** The `messages` list calls (Kbot's job searches) since the last `reset()`, oldest first. */
+  messageSearches(): { q: string | undefined; maxResults: string | undefined; status: number | null; at: number }[];
   close(): Promise<void>;
 }
 
@@ -268,6 +297,27 @@ function findMessage(id: string): GmailMessage | null {
   return gen ? extraThread(Number(gen[1].slice(6))).messages[0] : null;
 }
 
+/** A test inbox email as Gmail's `format=full` message. */
+function inboxMessage(e: InboxEmail): GmailMessage {
+  const m = plainMessage({ id: e.id, threadId: e.threadId ?? `t-${e.id}`, at: e.at, body: e.body, subject: e.subject, from: e.from });
+  m.labelIds = e.unread ? ["UNREAD", "INBOX"] : ["INBOX"];
+  return m;
+}
+
+/** Whether a message matches the `q` terms the fake knows (`is:unread`, `after:<secs>`, `newer_than:<n>d`). */
+function matches(q: string, m: GmailMessage, now: number): boolean {
+  const at = Number(m.internalDate);
+  const labels = (m.labelIds as string[] | undefined) ?? [];
+  for (const term of q.split(/\s+/).filter(Boolean)) {
+    if (term.toLowerCase() === "is:unread" && !labels.includes("UNREAD")) return false;
+    const after = term.match(/^after:(\d+)$/i);
+    if (after && at < Number(after[1]) * 1000) return false;
+    const newer = term.match(/^newer_than:(\d+)d$/i);
+    if (newer && at <= now - Number(newer[1]) * 86_400_000) return false;
+  }
+  return true;
+}
+
 const rand = (n = 24) => randomBytes(n).toString("base64url");
 const s256 = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
 
@@ -308,6 +358,7 @@ export async function startFakeGoogle(opts: { account?: string; clients?: Record
   const holds: { reached: () => void; released: Promise<void>; release: () => void }[] = [];
   const requests: FakeRequest[] = [];
   let failuresLeft = 0;
+  let inbox: GmailMessage[] | null = null;
   let gmailInFlight = 0;
   let maxInFlight = 0;
 
@@ -495,25 +546,49 @@ export async function startFakeGoogle(opts: { account?: string; clients?: Record
       const page = (items: unknown[], key: string, total: number) => {
         const max = Number(u.searchParams.get("maxResults") ?? 100) || 100;
         const from = Number(u.searchParams.get("pageToken") ?? 0) || 0;
-        const out: Record<string, unknown> = { [key]: items.slice(from, from + max), resultSizeEstimate: total };
+        const slice = items.slice(from, from + max);
+        // Gmail leaves the key out when there is nothing to list.
+        const out: Record<string, unknown> = slice.length ? { [key]: slice, resultSizeEstimate: total } : { resultSizeEstimate: 0 };
         if (from + max < items.length) out.nextPageToken = String(from + max);
         return out;
       };
+      const q = u.searchParams.get("q") ?? "";
+      const now = Date.now();
       if (rest === "profile") {
         const threads = gmailFixture("threads.json").threads.length;
         const messages = gmailFixture("messages.json").messages.length;
         return json(200, { emailAddress: g.account, messagesTotal: messages, threadsTotal: threads, historyId: "1003" });
       }
       if (rest === "labels") return json(200, gmailFixture("labels.json"));
+      if (isList && inbox) {
+        const hits = inbox.filter((m) => matches(q, m, now)).sort((a, b) => Number(b.internalDate) - Number(a.internalDate));
+        if (rest === "messages") return json(200, page(hits.map((m) => ({ id: m.id, threadId: m.threadId })), rest, hits.length));
+        const threads = [...new Set(hits.map((m) => m.threadId))].map((id) => ({ id, snippet: hits.find((m) => m.threadId === id)?.snippet, historyId: "5000" }));
+        return json(200, page(threads, rest, threads.length));
+      }
       if (isList) {
         const all = [...gmailFixture(`${rest}.json`)[rest]];
         for (let n = 1; n <= sw.extraThreads; n++) {
           const t = extraThread(n);
           all.push(rest === "threads" ? { id: t.id, snippet: `Generated thread ${pad2(n)}.`, historyId: t.historyId } : { id: t.messages[0].id, threadId: t.id });
         }
+        if (rest === "messages") {
+          const hits = all.filter((r: { id: string }) => {
+            const m = findMessage(r.id);
+            return !m || matches(q, m, now);
+          });
+          return json(200, page(hits, rest, hits.length));
+        }
         return json(200, page(all, rest, all.length));
       }
       const one = rest.match(/^(threads|messages)\/([\w-]+)$/);
+      if (one && inbox) {
+        const id = one[2];
+        const msgs = one[1] === "threads" ? inbox.filter((m) => m.threadId === id).sort((a, b) => Number(a.internalDate) - Number(b.internalDate)) : inbox.filter((m) => m.id === id);
+        if (one[1] === "threads" && msgs.length) return json(200, { id, historyId: "5000", messages: msgs });
+        if (msgs.length) return json(200, msgs[0]);
+        return json(404, { error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" } });
+      }
       if (one) {
         const found = one[1] === "threads" ? findThread(one[2]) : findMessage(one[2]);
         if (found) return json(200, found);
@@ -548,6 +623,7 @@ export async function startFakeGoogle(opts: { account?: string; clients?: Record
       sw = defaults();
       requests.length = 0;
       failuresLeft = 0;
+      inbox = null;
       maxInFlight = gmailInFlight;
       for (const h of holds.splice(0)) h.release();
     },
@@ -566,6 +642,13 @@ export async function startFakeGoogle(opts: { account?: string; clients?: Record
       for (const g of accessTokens.values()) g.live = false;
     },
     maxGmailInFlight: () => maxInFlight,
+    setInbox(emails) {
+      inbox = emails && emails.map(inboxMessage);
+    },
+    messageSearches: () =>
+      requests
+        .filter((r) => r.path === "/gmail/v1/users/me/messages")
+        .map((r) => ({ q: r.query.q, maxResults: r.query.maxResults, status: r.status, at: r.at })),
     async close() {
       for (const h of holds.splice(0)) h.release();
       server.closeAllConnections();

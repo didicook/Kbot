@@ -335,6 +335,9 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     config.model = clean(config.model);
     config.codex_model = clean(config.codex_model);
     config.antigravity_model = clean(config.antigravity_model);
+    if let Some(feed) = config.schedule.as_mut().and_then(|s| s.gmail.as_mut()) {
+        feed.query = feed.query.trim().to_string();
+    }
     if let Some(schedule) = &config.schedule {
         schedule.validate()?;
     }
@@ -363,14 +366,25 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
 /// session (no `--resume`). Saving the same config again changes nothing.
 /// The memory watermark is left alone, so turning memory back on still
 /// learns what was said while it was off (owner decision, TASK-005).
+/// Turning a job's emails on clears when it last searched Gmail, so its
+/// first run reads the last 24 hours (TASK-021, decision J1).
 fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentConfig) -> Result<(), String> {
     if old != config {
         store.set_config(bot_id, config)?;
         if !same_session(old, config) {
             store.forget_sessions(bot_id)?;
         }
+        if feed_turned_on(old, config) {
+            store.set_gmail_after(bot_id, None)?;
+        }
     }
     Ok(())
+}
+
+/// Whether a job's emails go from off (or no job) to on (TASK-021).
+fn feed_turned_on(old: &AgentConfig, new: &AgentConfig) -> bool {
+    let feed = |c: &AgentConfig| c.schedule.as_ref().is_some_and(|s| s.gmail.is_some());
+    !feed(old) && feed(new)
 }
 
 /// Whether a bot keeps its CLI sessions after its config changed from `old`
@@ -379,6 +393,8 @@ fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentCon
 /// are passed on every run, so changing only them keeps the conversation
 /// (each provider has its own session). `memory` is not one of them: turning
 /// it on or off starts a new session with (or without) the memory block.
+/// A job's emails go only into its turn prompts, so they keep it too
+/// (TASK-021, decision J5).
 fn same_session(old: &AgentConfig, new: &AgentConfig) -> bool {
     let ai = |c: &AgentConfig| AgentConfig {
         provider: None,
@@ -386,6 +402,7 @@ fn same_session(old: &AgentConfig, new: &AgentConfig) -> bool {
         codex_model: None,
         antigravity_model: None,
         effort: None,
+        schedule: c.schedule.clone().map(|s| crate::models::Schedule { gmail: None, ..s }),
         ..c.clone()
     };
     ai(old) == ai(new)
@@ -486,8 +503,28 @@ pub fn run_now(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdRes
     }
     let ticket = state.runs.start_job(&app, &bot_id).ok_or(BUSY)?;
     state.store.lock().unwrap().set_last_run_at(&bot_id, chrono::Local::now().timestamp_millis())?;
+    // Settings shows the new "Last run" even if the run posts nothing new (review r1 finding 2).
+    events::bots_changed(&app);
     agent::spawn(app, ticket, Trigger::Job { manual: true, late: None });
     Ok(())
+}
+
+/// Runs a bot's job as the scheduler would (not "Run now"), now. e2e builds
+/// only (TASK-021 B7): lets tests check scheduled-run behaviour (the job's
+/// time in the header, the silent skip) without waiting for the clock. Same
+/// code path as `scheduler::run_due` (`start_job`). Not in `api.ts` /
+/// `mockBackend.ts`: test plumbing that never ships.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_run_scheduled(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdResult<()> {
+    let bot = state.store.lock().unwrap().bot(&bot_id)?;
+    if bot.config.schedule.is_none() {
+        return Err("This bot has no scheduled job.".into());
+    }
+    match crate::scheduler::start_job(&app, &bot, chrono::Local::now()) {
+        true => Ok(()),
+        false => Err(BUSY.into()),
+    }
 }
 
 /// The chat on screen while the window is focused, `None` otherwise. That
@@ -1265,6 +1302,65 @@ mod tests {
         assert_eq!(pending, [200, 201], "the off period is still to learn");
     }
 
+    /// TASK-021 U12: changing only a job's emails keeps the CLI sessions.
+    #[test]
+    fn same_session_ignores_feed() {
+        use crate::models::{GmailFeed, Schedule};
+        let old = AgentConfig { schedule: Some(Schedule { task: "Brief me".into(), ..Schedule::default() }), ..AgentConfig::for_new_bot() };
+        let with =
+            |gmail: Option<GmailFeed>| AgentConfig { schedule: Some(Schedule { gmail, ..old.schedule.clone().unwrap() }), ..old.clone() };
+        let unread = GmailFeed::default();
+        let custom = GmailFeed { query: "from:a".into(), since_last_run: false, max: 10 };
+        assert!(same_session(&old, &with(Some(unread.clone()))), "off -> on");
+        assert!(same_session(&with(Some(unread.clone())), &with(Some(custom.clone()))), "changed");
+        assert!(same_session(&with(Some(custom)), &old), "on -> off");
+        // Other schedule fields and the instructions still start a new session.
+        let feed = with(Some(unread));
+        let later = AgentConfig { schedule: Some(Schedule { time: "09:00".into(), ..feed.schedule.clone().unwrap() }), ..feed.clone() };
+        assert!(!same_session(&feed, &later));
+        assert!(!same_session(&feed, &AgentConfig { instructions: "New".into(), ..feed.clone() }));
+        assert!(!same_session(&old, &AgentConfig { schedule: None, ..old.clone() }));
+
+        // Through `save_config`: the session survives a feed-only change.
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = Bot { config: old.clone(), ..new_bot("Feed", BotImage::Bot01).unwrap() };
+        store.insert_bot(bot.clone()).unwrap();
+        store.set_session_id(&bot.id, crate::models::Provider::Claude, Some("s1")).unwrap();
+        save_config(&store, &bot.id, &old, &feed).unwrap();
+        assert_eq!(store.session_id(&bot.id, crate::models::Provider::Claude).unwrap().as_deref(), Some("s1"));
+        assert_eq!(store.bot(&bot.id).unwrap().config, feed);
+    }
+
+    /// TASK-021 U13: turning emails on clears when the job last searched,
+    /// so its first run reads the last 24 hours; other changes keep it.
+    #[test]
+    fn feed_turned_on_clears_watermark() {
+        use crate::models::{GmailFeed, Schedule};
+        let off = AgentConfig { schedule: Some(Schedule::default()), ..AgentConfig::for_new_bot() };
+        let on = |query: &str| AgentConfig {
+            schedule: Some(Schedule { gmail: Some(GmailFeed { query: query.into(), ..GmailFeed::default() }), ..Schedule::default() }),
+            ..off.clone()
+        };
+        assert!(feed_turned_on(&off, &on("is:unread")));
+        assert!(feed_turned_on(&AgentConfig::for_new_bot(), &on("is:unread")), "no job -> a job with emails");
+        assert!(!feed_turned_on(&on("is:unread"), &on("from:a")), "on -> on");
+        assert!(!feed_turned_on(&on("is:unread"), &off), "on -> off");
+        assert!(!feed_turned_on(&off, &off));
+
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = Bot { config: off.clone(), ..new_bot("Feed", BotImage::Bot01).unwrap() };
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        store.set_gmail_after(id, Some(42)).unwrap();
+        save_config(&store, id, &off, &on("is:unread")).unwrap();
+        assert_eq!(store.gmail_after(id), Ok(None), "off -> on clears");
+        store.set_gmail_after(id, Some(42)).unwrap();
+        save_config(&store, id, &on("is:unread"), &on("from:a")).unwrap();
+        assert_eq!(store.gmail_after(id), Ok(Some(42)), "on -> on keeps");
+        save_config(&store, id, &on("from:a"), &off).unwrap();
+        assert_eq!(store.gmail_after(id), Ok(Some(42)), "on -> off keeps (harmless)");
+    }
+
     #[test]
     fn new_bots_have_memory_on() {
         assert!(new_bot("A", BotImage::Bot01).unwrap().config.memory);
@@ -1421,8 +1517,8 @@ async fn pick_client_file(_window: &tauri::WebviewWindow) -> CmdResult<Option<st
     Ok(crate::e2e_faults::picked_client_file())
 }
 
-/// "How to set it up" / "See the README.": opens one of two fixed README
-/// addresses in the system browser (`setup`, `publish`).
+/// "How to set it up" / "See the README." / "Gmail search help": opens one
+/// of three fixed addresses in the system browser (`setup`, `publish`, `search`).
 #[tauri::command]
 pub fn open_connector_help(state: State<AppState>, topic: String) -> CmdResult<()> {
     crate::connectors::open_help(&state.google, &topic)

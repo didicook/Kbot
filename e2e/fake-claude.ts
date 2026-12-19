@@ -41,6 +41,12 @@
 //   1 without the `system/init` event: a CLI that fails before the session
 //   starts. A file, not a flag, so a test can arm one run mid-test.
 //
+// - FAKE_CLAUDE_NO_RESULT_FILE (a path, TASK-021 review r1): while that file
+//   exists, the next chat run deletes it and exits 0 without a `result` line.
+//   File text "empty": right after the `system/init` event (no output);
+//   anything else: after streaming the reply and its `assistant` event
+//   (output cut before the result). A CLI that ends without finishing its turn.
+//
 // - FAKE_CLAUDE_TEAM (a path to a JSON file, read on every call; missing =
 //   stock answers, TASK-016) drives a team lead's structured calls, told
 //   apart by their `--json-schema`: **plan** (has "tasks"), **review** (has
@@ -238,6 +244,11 @@ if (schema) {
 }
 
 const last = prompt.trim().split("\n").at(-1) ?? "";
+// A chat run that ends without a result (TASK-021 review r1).
+const noResultFile = process.env.FAKE_CLAUDE_NO_RESULT_FILE;
+const noResult = noResultFile && existsSync(noResultFile) ? readFileSync(noResultFile, "utf8").trim() || "cut" : undefined;
+if (noResultFile && noResult) rmSync(noResultFile, { force: true });
+if (noResult === "empty") process.exit(0);
 
 /** Asks like `--permission-prompt-tool stdio` and waits for Kbot's answer. */
 async function ask(tool: string, input: object) {
@@ -314,6 +325,7 @@ out({
 });
 stream({ type: "content_block_stop", index: 0 });
 out({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } });
+if (noResult) process.exit(0);
 out({
   type: "result",
   subtype: "success",

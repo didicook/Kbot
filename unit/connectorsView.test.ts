@@ -116,16 +116,20 @@ describe("help addresses", () => {
     };
     assert.equal(HELP_URLS.setup, constant("HELP_SETUP_URL"));
     assert.equal(HELP_URLS.publish, constant("HELP_PUBLISH_URL"));
+    // TASK-021: "Gmail search help" (decision J8).
+    assert.equal(HELP_URLS.search, constant("HELP_SEARCH_URL"));
+    assert.equal(HELP_URLS.search, "https://support.google.com/mail/answer/7190");
     assert.equal(UNKNOWN_HELP_TOPIC, constant("UNKNOWN_HELP_TOPIC"));
     assert.ok(HELP_URLS.setup.endsWith("#connect-gmail"));
     assert.ok(HELP_URLS.publish.endsWith("#publish-your-app"));
-    assert.deepEqual(Object.keys(HELP_URLS).sort(), ["publish", "setup"]);
+    assert.deepEqual(Object.keys(HELP_URLS).sort(), ["publish", "search", "setup"]);
   });
 
-  test("only the two topics are topics", () => {
+  test("only the three topics are topics", () => {
     assert.ok(isHelpTopic("setup"));
     assert.ok(isHelpTopic("publish"));
-    for (const t of ["", "SETUP", "toString", "constructor", "__proto__", "https://evil.example"]) assert.ok(!isHelpTopic(t), t);
+    assert.ok(isHelpTopic("search"));
+    for (const t of ["", "SETUP", "Search", "toString", "constructor", "__proto__", "https://evil.example"]) assert.ok(!isHelpTopic(t), t);
   });
 });
 
