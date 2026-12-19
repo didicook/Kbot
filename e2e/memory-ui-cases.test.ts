@@ -1614,6 +1614,11 @@ async function slowMemoryWrites(c: Case, ms: number) {
 // the open edit B. A blur or a second Enter on B while B's own save is still in
 // flight must not send a second save (it would carry the old start and be
 // refused with a false CHANGED).
+// The e2e page is hidden (see runFrames in app.ts), so WebKit throttles its
+// timers to about once a second: a 100 ms sleep in the page can take 1 s. The
+// writes are held 3 s (not 1 s) and the page waits on DOM changes, not sleeps,
+// so "after A is saved and before B is" still holds with that throttling.
+const SLOW_WRITE_MS = 3_000;
 for (const [n, how] of [
   [1, "click outside B"],
   [2, "press Enter in B again"],
@@ -1624,7 +1629,7 @@ for (const [n, how] of [
       await c.seedD();
       await c.openMem();
       const v = (await c.memory()).version;
-      await slowMemoryWrites(c, 1_000);
+      await slowMemoryWrites(c, SLOW_WRITE_MS);
       const stop = await watchConflicts(c);
       const r = (await browser.execute(
         async (how: number, a: string, a2: string, b: string, b2: string) => {
@@ -1638,13 +1643,28 @@ for (const [n, how] of [
             el.click();
           };
           const enter = (el: HTMLElement) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
-          const until = async (ok: () => unknown, what: string, ms = 4_000) => {
-            const end = performance.now() + ms;
-            let v: unknown;
-            while (!(v = ok()) && performance.now() < end) await sleep(5);
-            if (!v) throw new Error(`timed out waiting for ${what}`);
-            return v;
-          };
+          // Checked on every DOM change (timers are throttled in the hidden page).
+          const until = (ok: () => unknown, what: string, ms = 10_000) =>
+            new Promise<unknown>((resolve, reject) => {
+              const first = ok();
+              if (first) return resolve(first);
+              const done = (v: unknown) => {
+                obs.disconnect();
+                clearTimeout(timer);
+                resolve(v);
+              };
+              const obs = new MutationObserver(() => {
+                const v = ok();
+                if (v) done(v);
+              });
+              obs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+              const timer = setTimeout(() => {
+                obs.disconnect();
+                const v = ok();
+                if (v) resolve(v);
+                else reject(new Error(`timed out waiting for ${what}`));
+              }, ms);
+            });
           const inputOf = (text: string) =>
             panel().querySelector(`li[aria-label="${CSS.escape(`Editing ${text}`)}"] input[aria-label="Memory text"]`) as HTMLInputElement | null;
           const editRow = async (text: string, value: string) => {
@@ -1691,7 +1711,7 @@ for (const [n, how] of [
       )) as { aSavedAt: number; actedAt: number; bOpen: boolean; bPending: boolean };
       assert.ok(r.bOpen && r.bPending, `acted on B after A was saved and while B's own save was in flight: ${JSON.stringify(r)}`);
       await waitSavedAsYou(c, [A11_NEW, B11_NEW]);
-      await sleep(1_500); // a second save of B would come back within its 1 s delay
+      await sleep(SLOW_WRITE_MS + 500); // a second save of B would come back within its delay
       const seen = await stop();
       const calls = (await browser.execute(() => (window as unknown as { __memCalls: unknown }).__memCalls)) as { cmd: string; error: boolean }[];
       assert.deepEqual(seen, { banner: 0, danger: [] }, `no CHANGED banner and no error line at any point: ${JSON.stringify({ r, calls })}`);

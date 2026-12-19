@@ -95,6 +95,23 @@ export async function focusWindow(browser: Browser) {
   await browser.execute(() => window.dispatchEvent(new Event("focus")));
 }
 
+/**
+ * Runs `requestAnimationFrame` callbacks in the hidden e2e window, as a shown
+ * window would. The e2e build keeps its window out of view (E2E-001), and on
+ * this macOS WebKit reports the page as hidden (`document.visibilityState`
+ * "hidden"), so it never runs a frame: app code that waits for the next frame
+ * (e.g. AiChip keeping focus in the popover after "Use Kbot Settings") never
+ * runs. This hands those callbacks to a timer instead. Call it after `launch`;
+ * a page reload undoes it. Does nothing when the page is shown.
+ */
+export async function runFrames(browser: Browser) {
+  await browser.execute(() => {
+    if (document.visibilityState !== "hidden") return;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => window.setTimeout(() => cb(performance.now()), 0);
+    window.cancelAnimationFrame = (id: number) => window.clearTimeout(id);
+  });
+}
+
 export const sidebarRow = (name: string) => `//nav//button[.//p[normalize-space()="${name}"]]`;
 
 /** Right-clicks the bot in the sidebar and picks `item` from its context menu. */
