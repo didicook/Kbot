@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { type Browser, button, createBot, launch, send, waitForText } from "./app.ts";
+import { type Browser, button, createBot, launch, runFrames, send, waitForText } from "./app.ts";
 
 let dataDir: string;
 
@@ -53,6 +53,8 @@ test("the chat box switches the bot's model and effort and keeps the conversatio
   let before: Record<string, unknown>;
   try {
     const { browser } = session;
+    // The popover moves focus on the next frame, which the hidden e2e window never draws.
+    await runFrames(browser);
     await createBot(browser, name);
     await waitForText(browser, `Hi, I'm ${name}!`);
     await browser.$(button("Skip setup")).click();
