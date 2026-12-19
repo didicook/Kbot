@@ -1,6 +1,6 @@
 //! UI -> Rust commands, called from `src/lib/api.ts` via `invoke()`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 use tauri::{AppHandle, State};
@@ -10,10 +10,12 @@ use crate::claude::{self, ClaudeStatus};
 use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
+use crate::mcp_server;
 use crate::memory;
 use crate::models::{
     AgentConfig, AppSettings, Avatar, Bot, BotImage, ConnectResult, Connector, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
-    MessageBody, PermissionAnswer, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
+    MessageBody, PermissionAnswer, PermissionOrigin, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
+    ToolPermission,
 };
 use crate::setup;
 use crate::sharing;
@@ -145,8 +147,15 @@ pub fn set_computer_control(
     Ok(message)
 }
 
+/// The error for a card that isn't pending any more.
+const ALREADY_ANSWERED: &str = "This was already answered.";
+/// The error for a card whose run (or wait) is over; the card shows Expired.
+const EXPIRED: &str = "This request expired: the run already ended.";
+
 /// Answers a `Permission` card: lets the waiting Claude Code use the tool,
-/// refuses it, or gives it the picked options of an `AskUserQuestion`.
+/// refuses it, or gives it the picked options of an `AskUserQuestion`. A
+/// card from Kbot's Gmail tools (TASK-024) answers the tool call waiting
+/// on it instead.
 #[tauri::command]
 pub fn answer_permission(
     app: AppHandle,
@@ -156,24 +165,58 @@ pub fn answer_permission(
     answer: PermissionAnswer,
 ) -> CmdResult<Message> {
     let mut store = state.store.lock().unwrap();
-    let message = store.messages(&bot_id).into_iter().find(|m| m.id == message_id).ok_or("Message not found.")?;
-    let MessageBody::Permission { request_id, input, status: PermissionStatus::Pending, .. } = message.body else {
-        return Err("This was already answered.".into());
+    let (message, sent) = answer_card(&mut store, &state.runs, &bot_id, &message_id, answer)?;
+    drop(store);
+    events::message_only(&app, &bot_id, message.clone());
+    match sent {
+        true => Ok(message),
+        false => Err(EXPIRED.into()),
+    }
+}
+
+/// `answer_permission` without the app: delivers the answer and saves the
+/// card's new status (`Expired` when nobody took the answer). The card and
+/// whether the answer was delivered; `Err` when nothing changed. Runs under
+/// the store lock; `Runs` takes only its own locks (store → runs).
+pub(crate) fn answer_card(
+    store: &mut Store,
+    runs: &crate::runs::Runs,
+    bot_id: &str,
+    message_id: &str,
+    answer: PermissionAnswer,
+) -> CmdResult<(Message, bool)> {
+    let message = store.messages(bot_id).into_iter().find(|m| m.id == message_id).ok_or("Message not found.")?;
+    let MessageBody::Permission { request_id, input, status: PermissionStatus::Pending, origin, .. } = message.body else {
+        return Err(ALREADY_ANSWERED.into());
     };
-    let (decision, status, picked) = match answer {
-        PermissionAnswer::Allow => (Ok(input), PermissionStatus::Approved, None),
-        PermissionAnswer::Deny => (Err("The user denied this.".to_string()), PermissionStatus::Denied, None),
-        PermissionAnswer::Answers { answers } => {
-            let mut input = input;
-            if let Some(fields) = input.as_object_mut() {
-                fields.insert("answers".into(), serde_json::json!(answers));
-            }
-            (Ok(input), PermissionStatus::Answered, Some(answers))
+    let (sent, status, picked) = match origin {
+        // Kbot's Gmail tools: the waiting call gets Approve or Deny.
+        PermissionOrigin::Kbot => {
+            let (allow, status) = match answer {
+                PermissionAnswer::Allow => (true, PermissionStatus::Approved),
+                PermissionAnswer::Deny => (false, PermissionStatus::Denied),
+                // The UI never sends it for a card without questions.
+                PermissionAnswer::Answers { .. } => return Err(ALREADY_ANSWERED.into()),
+            };
+            (runs.answer(bot_id, &request_id, allow), status, None)
+        }
+        PermissionOrigin::Cli => {
+            let (decision, status, picked) = match answer {
+                PermissionAnswer::Allow => (Ok(input), PermissionStatus::Approved, None),
+                PermissionAnswer::Deny => (Err(mcp_server::DENIED.to_string()), PermissionStatus::Denied, None),
+                PermissionAnswer::Answers { answers } => {
+                    let mut input = input;
+                    if let Some(fields) = input.as_object_mut() {
+                        fields.insert("answers".into(), serde_json::json!(answers));
+                    }
+                    (Ok(input), PermissionStatus::Answered, Some(answers))
+                }
+            };
+            // The run that asked is gone (stopped, or the app restarted).
+            (runs.send(bot_id, claude::permission_reply(&request_id, decision)), status, picked)
         }
     };
-    // The run that asked is gone (stopped, or the app restarted).
-    let sent = state.runs.send(&bot_id, claude::permission_reply(&request_id, decision));
-    let message = store.update_message(&bot_id, &message_id, |m| {
+    let message = store.update_message(bot_id, message_id, |m| {
         if let MessageBody::Permission { status: s, answers, .. } = &mut m.body {
             *s = if sent { status } else { PermissionStatus::Expired };
             if let (true, Some(picked)) = (sent, picked) {
@@ -181,12 +224,7 @@ pub fn answer_permission(
             }
         }
     })?;
-    drop(store);
-    events::message_only(&app, &bot_id, message.clone());
-    match sent {
-        true => Ok(message),
-        false => Err("This request expired: the run already ended.".into()),
-    }
+    Ok((message, sent))
 }
 
 /// Whether Claude Code is installed and signed in; `refresh` skips the cache ("Check again").
@@ -1362,6 +1400,83 @@ mod tests {
         assert_eq!(fact(&undone, &a).text, "Team lead is An.");
         assert!(store.undo_memory(&bot, Some(v)).is_err(), "the pre-edit version is stale");
     }
+
+    /// TASK-024 U7: Kbot's Gmail cards go to the waiting tool call; Claude
+    /// Code's still go to its stdin.
+    #[tokio::test]
+    async fn answer_kbot_card() {
+        use crate::runs::{RunKind, Runs};
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mail", BotImage::Bot01).unwrap();
+        let bot_id = bot.id.clone();
+        store.insert_bot(bot).unwrap();
+        let card = |request_id: &str, origin: PermissionOrigin| MessageBody::Permission {
+            request_id: request_id.into(),
+            tool: "Read Gmail thread".into(),
+            summary: "Q4 numbers".into(),
+            detail: String::new(),
+            input: serde_json::json!({"thread_id": "t1"}),
+            questions: Vec::new(),
+            status: PermissionStatus::Pending,
+            answers: Default::default(),
+            origin,
+        };
+        let status = |m: &Message| match &m.body {
+            MessageBody::Permission { status, .. } => *status,
+            _ => panic!(),
+        };
+        let runs = Runs::default();
+        let (secret, _) = runs.register(&bot_id, RunKind::Chat);
+        let grant = runs.grant(&secret).unwrap();
+        let push =
+            |store: &mut Store, request_id: &str, origin| store.push_message(&bot_id, Message::new(card(request_id, origin))).unwrap();
+
+        // Allow: the waiter gets true, the card shows Approved.
+        let m = push(&mut store, "kbot-1", PermissionOrigin::Kbot);
+        let waiter = grant.wait_for("kbot-1").unwrap();
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Allow).unwrap();
+        assert!(sent);
+        assert_eq!(status(&saved), PermissionStatus::Approved);
+        assert_eq!(waiter.await, Ok(true));
+        // Answered: a second click changes nothing.
+        assert_eq!(answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Deny).unwrap_err(), ALREADY_ANSWERED);
+        assert_eq!(answer_card(&mut store, &runs, &bot_id, "no-such", PermissionAnswer::Deny).unwrap_err(), "Message not found.");
+        // Deny: false, Denied.
+        let m = push(&mut store, "kbot-2", PermissionOrigin::Kbot);
+        let waiter = grant.wait_for("kbot-2").unwrap();
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Deny).unwrap();
+        assert!(sent);
+        assert_eq!(status(&saved), PermissionStatus::Denied);
+        assert_eq!(waiter.await, Ok(false));
+        // `Answers` on a Kbot card: refused, still pending, the waiter untouched.
+        let m = push(&mut store, "kbot-3", PermissionOrigin::Kbot);
+        let _waiter = grant.wait_for("kbot-3").unwrap();
+        let answers = PermissionAnswer::Answers { answers: Default::default() };
+        assert_eq!(answer_card(&mut store, &runs, &bot_id, &m.id, answers).unwrap_err(), ALREADY_ANSWERED);
+        assert_eq!(status(store.messages(&bot_id).iter().find(|x| x.id == m.id).unwrap()), PermissionStatus::Pending);
+        // Nobody waits (the run ended, or the wait timed out): Expired.
+        grant.close();
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Allow).unwrap();
+        assert!(!sent);
+        assert_eq!(status(&saved), PermissionStatus::Expired);
+        let m = push(&mut store, "kbot-never", PermissionOrigin::Kbot);
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Deny).unwrap();
+        assert!(!sent);
+        assert_eq!(status(&saved), PermissionStatus::Expired);
+        // A Claude Code card still goes to `runs.send` (Expired while the bot
+        // isn't running, as today), never to a Kbot waiter with the same id.
+        let (secret2, _) = runs.register(&bot_id, RunKind::Chat);
+        let mut kbot_waiter = runs.grant(&secret2).unwrap().wait_for("toolu_1").unwrap();
+        let m = push(&mut store, "toolu_1", PermissionOrigin::Cli);
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Allow).unwrap();
+        assert!(!sent);
+        assert_eq!(status(&saved), PermissionStatus::Expired);
+        assert!(kbot_waiter.try_recv().is_err(), "the Kbot waiter got nothing");
+        assert!(runs.answer(&bot_id, "toolu_1", true), "it still waits");
+        assert_eq!(mcp_server::DENIED, "The user denied this.");
+        assert_eq!(EXPIRED, "This request expired: the run already ended.");
+    }
+
 }
 
 // TASK-018: the Gmail connector. Errors are the exact texts of plan A5.
@@ -1450,6 +1565,22 @@ pub async fn disconnect_gmail(app: AppHandle, state: State<'_, AppState>) -> Cmd
 #[tauri::command]
 pub async fn remove_google_client(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     Ok(crate::connectors::remove(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+/// TASK-024: what bots may do with each Gmail tool (`Allow` when not saved).
+#[tauri::command]
+pub fn gmail_permissions(state: State<AppState>) -> CmdResult<BTreeMap<String, ToolPermission>> {
+    Ok(crate::connectors::permissions(&state.store)?)
+}
+
+/// TASK-024: saves one Gmail tool's permission; the whole map.
+#[tauri::command]
+pub fn set_gmail_permission(
+    state: State<AppState>,
+    tool: String,
+    permission: ToolPermission,
+) -> CmdResult<BTreeMap<String, ToolPermission>> {
+    crate::connectors::set_permission(&state.store, &tool, permission)
 }
 
 /// e2e builds only (E2E-003, decision T3): asks for an access token exactly

@@ -19,7 +19,7 @@ use crate::e2e_window;
 use crate::events;
 use crate::memory::Rotation;
 use crate::models::{
-    AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
+    AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionOrigin, PermissionStatus, Provider, Question, Schedule, Weekday,
 };
 use crate::runs::Ticket;
 use crate::store::TurnMemory;
@@ -604,7 +604,7 @@ fn failure_text(text: String, provider: Provider, extended: bool) -> String {
     )
 }
 
-fn notify(app: &AppHandle, title: &str, body: String) {
+pub(crate) fn notify(app: &AppHandle, title: &str, body: String) {
     // E2E-002: an e2e build never shows a banner; it records it for the tests.
     if !e2e_window::SHOWS_NOTIFICATIONS {
         eprintln!("e2e: notification not shown: {title}");
@@ -620,7 +620,7 @@ fn notify(app: &AppHandle, title: &str, body: String) {
 }
 
 /// Marks `bot_id` unread (sidebar dot, Dock badge) unless its chat is on screen.
-fn mark_unread(app: &AppHandle, bot_id: &str) {
+pub(crate) fn mark_unread(app: &AppHandle, bot_id: &str) {
     let state = app.state::<AppState>();
     if state.viewing.lock().unwrap().as_deref() == Some(bot_id) {
         return;
@@ -905,6 +905,7 @@ fn permission_card(request_id: String, tool: String, input: Value) -> MessageBod
         questions,
         status: PermissionStatus::Pending,
         answers: Default::default(),
+        origin: PermissionOrigin::Cli,
     }
 }
 

@@ -583,6 +583,11 @@ export type MessageBody =
       status: PermissionStatus;
       /** Picked option labels by question text (comma-separated if several). */
       answers: Record<string, string>;
+      /**
+       * Who asked (TASK-024): the CLI, or Kbot's own Gmail tools server.
+       * Missing on cards saved before TASK-024, which are the CLI's.
+       */
+      origin?: PermissionOrigin;
     }
   /** In a member's chat: a brief or review from its team's orchestrator. */
   | { type: "brief"; from: string; to: string; text: string; review: boolean }
@@ -598,7 +603,11 @@ export type Question = {
   multiSelect: boolean;
 };
 
-export type PermissionStatus = "pending" | "approved" | "denied" | "answered" | "expired";
+/** `timedOut`: Kbot's Gmail tools stopped waiting for an answer (TASK-024). */
+export type PermissionStatus = "pending" | "approved" | "denied" | "answered" | "expired" | "timedOut";
+
+/** Mirrors `models::PermissionOrigin` (TASK-024). */
+export type PermissionOrigin = "cli" | "kbot";
 
 export type PermissionAnswer =
   | { type: "allow" }
@@ -680,6 +689,12 @@ export interface Connector {
   status: ConnectorStatus;
   connectedAt: number | null;
 }
+
+/**
+ * Mirrors `models::ToolPermission` (TASK-024): what bots may do with one
+ * Gmail tool. `allow` = Always allow, `ask` = Needs approval, `block` = Blocked.
+ */
+export type ToolPermission = "allow" | "ask" | "block";
 
 /** What `connect_gmail` resolves with. */
 export interface ConnectResult {

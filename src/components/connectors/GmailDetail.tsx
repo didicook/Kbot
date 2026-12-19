@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { backend, errorText } from "../../lib/api";
 import { PUBLISH_HINT, SIGN_IN_EXPIRED } from "../../lib/connectors";
 import type { GmailAction } from "../../lib/connectorsView";
@@ -6,6 +6,7 @@ import type { Connector, HelpTopic } from "../../lib/types";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { primaryButton, secondaryButton } from "../fields";
 import { MailIcon } from "../Icons";
+import { GmailPermissions } from "./GmailPermissions";
 import { gmailActions, reloadConnectors, useGmailActions } from "./useConnectors";
 
 const SEE_README = "See the README.";
@@ -24,13 +25,21 @@ function HelpLink({ onClick, children }: { onClick: () => void; children: ReactN
 /**
  * Settings › Connectors › Gmail (plan A4): header, the status block for the
  * connector's state (or the waiting sign-in), its actions and inline errors,
- * and the Overview tab.
+ * and the Overview and Permissions tabs. Permissions (TASK-024) shows only
+ * while a Google client is imported; Overview is selected when it opens.
  */
 export function GmailDetail({ gmail }: { gmail: Connector | undefined }) {
   const actions = useGmailActions();
   const [confirm, setConfirm] = useState<"disconnect" | "change" | null>(null);
   const [helpError, setHelpError] = useState<{ topic: HelpTopic; text: string }>();
   const state = gmail?.status ?? "none";
+  const [tab, setTab] = useState<"overview" | "permissions">("overview");
+  const hasPermissions = state !== "none";
+  // The client was removed while Permissions was open: back to Overview.
+  useEffect(() => {
+    if (!hasPermissions) setTab("overview");
+  }, [hasPermissions]);
+  const shown = hasPermissions ? tab : "overview";
 
   const errorFor = (action: GmailAction) =>
     actions.error?.action === action ? <ErrorLine text={actions.error.text} /> : null;
@@ -206,21 +215,25 @@ export function GmailDetail({ gmail }: { gmail: Connector | undefined }) {
         {status}
       </div>
 
-      <div role="tablist" aria-label="Gmail" className="flex shrink-0 gap-1 border-b border-divider pt-2">
-        <button
-          type="button"
-          role="tab"
-          id="gmail-tab-overview"
-          aria-selected="true"
-          aria-controls="gmail-panel-overview"
-          className="-mb-px border-b-2 border-ink px-1 pb-2 text-[13.5px] font-medium text-ink"
-        >
+      <div role="tablist" aria-label="Gmail" className="flex shrink-0 gap-3 border-b border-divider pt-2">
+        <TabButton id="overview" selected={shown === "overview"} onSelect={() => setTab("overview")}>
           Overview
-        </button>
+        </TabButton>
+        {hasPermissions && (
+          <TabButton id="permissions" selected={shown === "permissions"} onSelect={() => setTab("permissions")}>
+            Permissions
+          </TabButton>
+        )}
       </div>
-      <div role="tabpanel" id="gmail-panel-overview" aria-labelledby="gmail-tab-overview" className="shrink-0">
-        <Overview />
-      </div>
+      {shown === "overview" ? (
+        <div role="tabpanel" id="gmail-panel-overview" aria-labelledby="gmail-tab-overview" className="shrink-0">
+          <Overview />
+        </div>
+      ) : (
+        <div role="tabpanel" id="gmail-panel-permissions" aria-labelledby="gmail-tab-permissions" className="shrink-0">
+          <GmailPermissions />
+        </div>
+      )}
 
       {confirm === "disconnect" && (
         <ConfirmDialog
@@ -245,6 +258,35 @@ export function GmailDetail({ gmail }: { gmail: Connector | undefined }) {
         />
       )}
     </>
+  );
+}
+
+/** One tab of the Gmail detail view; `id` names the tab and its panel. */
+function TabButton({
+  id,
+  selected,
+  onSelect,
+  children,
+}: {
+  id: string;
+  selected: boolean;
+  onSelect: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      id={`gmail-tab-${id}`}
+      aria-selected={selected}
+      aria-controls={`gmail-panel-${id}`}
+      onClick={onSelect}
+      className={`-mb-px border-b-2 px-1 pb-2 text-[13.5px] font-medium ${
+        selected ? "border-ink text-ink" : "border-transparent text-hint hover:text-ink"
+      }`}
+    >
+      {children}
+    </button>
   );
 }
 

@@ -16,6 +16,7 @@
 //! fails makes the change fail with `UndoFailed` (never its ordinary error)
 //! and is owed: the next change retries it first and fails while it can't.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
@@ -26,7 +27,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::google::{self, CLIENT_KEY, ClientSecret, Google, GoogleError, SavedToken, TOKEN_KEY};
-use crate::models::{ConnectResult, Connector, ConnectorStatus};
+use crate::mcp_server;
+use crate::models::{ConnectResult, Connector, ConnectorStatus, ToolPermission};
 use crate::store::Store;
 
 /// The only connector today.
@@ -143,6 +145,61 @@ pub fn gmail_connected(store: &Mutex<Store>) -> bool {
             false
         }
     }
+}
+
+/// What bots may do with each Gmail tool (TASK-024 B2): exactly the keys of
+/// `mcp_server::TOOLS`, a missing or invalid value being the tool's default
+/// (`mcp_server::default_permission`). No row, `{}` or JSON that doesn't
+/// parse give every default; unknown keys are ignored. Only a database
+/// error is an `Err`. Takes the store lock itself.
+pub fn permissions(store: &Mutex<Store>) -> Result<BTreeMap<String, ToolPermission>> {
+    let raw = with_store(store, |s| s.connector_permissions(GMAIL))?;
+    Ok(parse_permissions(raw.as_deref()))
+}
+
+fn parse_permissions(raw: Option<&str>) -> BTreeMap<String, ToolPermission> {
+    let saved: serde_json::Map<String, serde_json::Value> = match raw.map(serde_json::from_str::<serde_json::Value>) {
+        None => serde_json::Map::new(),
+        Some(Ok(serde_json::Value::Object(map))) => map,
+        Some(Ok(_)) => {
+            eprintln!("gmail permissions: unreadable, using defaults: not a JSON object");
+            serde_json::Map::new()
+        }
+        Some(Err(e)) => {
+            eprintln!("gmail permissions: unreadable, using defaults: {e}");
+            serde_json::Map::new()
+        }
+    };
+    mcp_server::TOOLS
+        .iter()
+        .map(|tool| {
+            let saved = saved.get(*tool).and_then(|v| serde_json::from_value::<ToolPermission>(v.clone()).ok());
+            (tool.to_string(), saved.unwrap_or_else(|| mcp_server::default_permission(tool)))
+        })
+        .collect()
+}
+
+/// Saves one tool's permission (TASK-024 B2) and returns the whole map,
+/// which is written in full (unknown keys dropped). Errors are plain text:
+/// `Unknown Gmail tool: {tool}`, E13 when no client is imported, or the
+/// database's. Takes the store lock itself; no `on_change`.
+pub fn set_permission(
+    store: &Mutex<Store>,
+    tool: &str,
+    permission: ToolPermission,
+) -> std::result::Result<BTreeMap<String, ToolPermission>, String> {
+    if !mcp_server::TOOLS.contains(&tool) {
+        return Err(format!("Unknown Gmail tool: {tool}"));
+    }
+    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(raw) = store.connector_permissions(GMAIL)? else {
+        return Err(GoogleError::NoClient.to_string());
+    };
+    let mut map = parse_permissions(Some(&raw));
+    map.insert(tool.to_string(), permission);
+    let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+    store.set_connector_permissions(GMAIL, &json)?;
+    Ok(map)
 }
 
 /// At startup (review r3 C2): undo steps owed before a restart are lost, so
@@ -2371,5 +2428,74 @@ mod tests {
         assert!(gmail_connected(&store));
         store.lock().unwrap().clear_connector_connection(GMAIL).unwrap();
         assert!(!gmail_connected(&store), "disconnected");
+    }
+
+    /// TASK-024 U1: permissions are read with defaults filled in, saved in
+    /// full, and kept by every write but Remove.
+    #[test]
+    fn permissions_default_and_saved() {
+        use crate::models::ToolPermission::{Allow, Ask, Block};
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let raw = || store.lock().unwrap().connector_permissions(GMAIL).unwrap();
+        let all = |p: ToolPermission| crate::mcp_server::TOOLS.iter().map(|t| (t.to_string(), p)).collect::<BTreeMap<_, _>>();
+        // No row: every default, and nothing to save to.
+        assert_eq!(raw(), None);
+        assert_eq!(permissions(&store).unwrap(), all(Allow));
+        assert_eq!(set_permission(&store, "gmail_get_thread", Ask), Err("Import your Google client first.".to_string()));
+        assert_eq!(set_permission(&store, "gmail_send_message", Ask), Err("Unknown Gmail tool: gmail_send_message".to_string()));
+        // A new row holds `{}`: every default.
+        store.lock().unwrap().set_connector_client(GMAIL, "my-kbot-123", "client-1").unwrap();
+        assert_eq!(raw().as_deref(), Some("{}"));
+        assert_eq!(permissions(&store).unwrap(), all(Allow));
+        // A change returns and stores the whole map.
+        let mut expected = all(Allow);
+        expected.insert("gmail_get_thread".into(), Ask);
+        assert_eq!(set_permission(&store, "gmail_get_thread", Ask).unwrap(), expected);
+        assert_eq!(permissions(&store).unwrap(), expected);
+        let stored: BTreeMap<String, ToolPermission> = serde_json::from_str(&raw().unwrap()).unwrap();
+        assert_eq!(stored, expected);
+        assert!(raw().unwrap().contains(r#""gmail_get_thread":"ask""#), "{:?}", raw());
+        assert_eq!(set_permission(&store, "", Block), Err("Unknown Gmail tool: ".to_string()));
+        assert_eq!(permissions(&store).unwrap(), expected, "a refused change saves nothing");
+        // Bad JSON, a bad value and an extra key: defaults; the extra key is dropped on the next write.
+        let put = |json: &str| store.lock().unwrap().set_connector_permissions(GMAIL, json).unwrap();
+        for bad in ["not json", "[1,2]", "null", r#""ask""#] {
+            put(bad);
+            assert_eq!(permissions(&store).unwrap(), all(Allow), "{bad}");
+        }
+        put(r#"{"gmail_list_labels":"never","gmail_get_message":"block","gmail_send_message":"allow","gmail_search_threads":7}"#);
+        let mut expected = all(Allow);
+        expected.insert("gmail_get_message".into(), Block);
+        assert_eq!(permissions(&store).unwrap(), expected);
+        expected.insert("gmail_search_threads".into(), Ask);
+        assert_eq!(set_permission(&store, "gmail_search_threads", Ask).unwrap(), expected);
+        assert!(!raw().unwrap().contains("gmail_send_message"), "{:?}", raw());
+        assert_eq!(serde_json::from_str::<BTreeMap<String, ToolPermission>>(&raw().unwrap()).unwrap(), expected);
+        // Kept by re-import, sign-in, disconnect, status changes and restore.
+        let kept = |what: &str| assert_eq!(permissions(&store).unwrap(), expected, "{what}");
+        store.lock().unwrap().set_connector_connected(GMAIL, EMAIL, SCOPE, 1).unwrap();
+        kept("connected");
+        let row = store.lock().unwrap().connector(GMAIL).unwrap().unwrap();
+        store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+        kept("reconnect");
+        store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Connected).unwrap();
+        kept("reconnected");
+        store.lock().unwrap().clear_connector_connection(GMAIL).unwrap();
+        kept("disconnected");
+        store.lock().unwrap().set_connector_client(GMAIL, "other-project", "client-2").unwrap();
+        kept("another client");
+        store.lock().unwrap().restore_connector(&row).unwrap();
+        kept("restored");
+        // Remove resets them.
+        store.lock().unwrap().delete_connector(GMAIL).unwrap();
+        assert_eq!(raw(), None);
+        assert_eq!(permissions(&store).unwrap(), all(Allow));
+        store.lock().unwrap().set_connector_client(GMAIL, "my-kbot-123", "client-1").unwrap();
+        assert_eq!(permissions(&store).unwrap(), all(Allow));
+        assert_eq!(store.lock().unwrap().set_connector_permissions("nope", "{}"), Err("unknown connector nope".to_string()));
+        // A database error is an error.
+        store.lock().unwrap().execute_batch_for_test("ALTER TABLE connectors RENAME COLUMN permissions TO perms").unwrap();
+        assert!(matches!(permissions(&store), Err(GoogleError::Database(_))));
+        assert!(set_permission(&store, "gmail_get_thread", Ask).unwrap_err().contains("permissions"));
     }
 }

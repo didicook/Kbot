@@ -449,6 +449,7 @@ fn tc_005_13_only_user_and_bot_messages_in_the_exact_block_format() {
         questions: Vec::new(),
         status: PermissionStatus::Approved,
         answers: Default::default(),
+        origin: Default::default(),
     };
     push(
         &store,

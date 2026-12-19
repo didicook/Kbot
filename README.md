@@ -250,6 +250,41 @@ Changing it starts a new conversation with the CLI (the chat stays). Kbot
 never changes your own Claude Code or Codex setup for this: the Gmail tools
 are given to each run of that bot only.
 
+### Gmail permissions
+
+Kbot Settings › Connectors › Gmail › **Permissions** (shown once a Google
+client is imported) says "Choose what bots can do with Gmail." and lists each
+Gmail tool with a dropdown: **Always allow**, **Needs approval** or
+**Blocked**. Every tool starts as Always allow. A change saves at once and
+applies to every bot with Gmail on, from its next Gmail call.
+
+| Tool | What it does |
+|---|---|
+| **Search threads** | Find emails with a Gmail search. Sees subjects, senders and a short preview. |
+| **Get thread** | Read every email in a conversation. |
+| **Get message** | Read one email. |
+| **List labels** | See the names of your Gmail labels. |
+
+Applies when a bot uses Gmail in chat or a job. Emails you add to a job in its settings are always included.
+
+- **Needs approval:** the bot's chat shows a card, for example "May I use
+  **Read Gmail thread**?" with the thread's subject ("Read an email" shows
+  the email's subject, "Search Gmail" the search, or "All mail" when it is
+  empty; "List Gmail labels" shows nothing more). The tool runs only after
+  **Approve**. On **Deny** the bot is told "The user denied this." A job
+  that asks marks the bot unread and, with notifications on, says
+  "{bot name} wants to use {card name}."
+- **Blocked:** the tool never runs and no card is shown. The bot is told
+  "The user blocked this Gmail tool."
+- **No answer:** after 4 minutes the card shows "Not answered in time." and
+  the bot is told "The user didn't answer in time." If the run ends first
+  (Stop, finished, or Kbot quit), the card shows "Not answered in time: the
+  run ended." and the bot is told "The run ended before the user answered."
+- If saving a change fails, the dropdown goes back and the tab shows
+  "Couldn't save: …"; if the tab can't read the settings it shows "Couldn't
+  load permissions: …". "Couldn't ask the user for approval." means the card
+  couldn't be saved (for example, the bot was deleted).
+
 ### Publish your app
 
 - While your project's publishing status is **Testing**, Google ends the

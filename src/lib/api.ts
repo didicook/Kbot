@@ -41,6 +41,7 @@ import type {
   TaskAction,
   Team,
   TeamInfo,
+  ToolPermission,
 } from "./types";
 import { exportFileName } from "./types";
 
@@ -219,6 +220,16 @@ export interface Backend {
   removeGoogleClient(): Promise<void>;
   /** The connector list after every change (`kbot://connectors`). */
   onConnectors(cb: (connectors: Connector[]) => void): () => void;
+  /**
+   * What bots may do with each Gmail tool (TASK-024): every tool of
+   * `GMAIL_TOOL_ROWS` once, `allow` when nothing is saved.
+   */
+  gmailPermissions(): Promise<Record<string, ToolPermission>>;
+  /**
+   * Saves one Gmail tool's permission and resolves the whole map. Rejects
+   * `NO_CLIENT` with nothing imported, or `Unknown Gmail tool: {tool}`.
+   */
+  setGmailPermission(tool: string, permission: ToolPermission): Promise<Record<string, ToolPermission>>;
 }
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
@@ -333,6 +344,8 @@ const tauriBackend: Backend = {
   disconnectGmail: () => invoke("disconnect_gmail"),
   removeGoogleClient: () => invoke("remove_google_client"),
   onConnectors: (cb) => subscribe("kbot://connectors", cb),
+  gmailPermissions: () => invoke("gmail_permissions"),
+  setGmailPermission: (tool, permission) => invoke("set_gmail_permission", { tool, permission }),
 };
 
 export const backend: Backend = isTauri ? tauriBackend : mockBackend;
