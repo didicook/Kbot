@@ -49,6 +49,13 @@ const API_ENV: [&str; 6] = [
 
 const STATUS_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Claude Code's timeout for one MCP tool call, in milliseconds (TASK-024
+/// Step 5 fix r1). Its default (about 60 s) ends a Gmail call that waits on
+/// an approval card; Kbot's wait is `mcp_server::APPROVAL_WAIT` (4 minutes).
+pub const MCP_TOOL_TIMEOUT_ENV: &str = "MCP_TOOL_TIMEOUT";
+/// 5 minutes, the same as Codex's `tool_timeout_sec` (`mcp_server::TOOL_TIMEOUT_SECS`).
+pub const MCP_TOOL_TIMEOUT_MS: u64 = crate::mcp_server::TOOL_TIMEOUT_SECS as u64 * 1000;
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ClaudeStatus {
@@ -479,6 +486,29 @@ pub enum Exit {
     Stopped,
 }
 
+/// The `MCP_TOOL_TIMEOUT` a run's process gets, or `None` to leave its
+/// environment alone: only a run with Kbot's Gmail server gets one, and a
+/// value the user already has that is at least as long is kept. In own-setup
+/// mode it covers the user's own MCP servers too (accepted, README).
+fn mcp_tool_timeout(gmail: bool, inherited: Option<&std::ffi::OsStr>) -> Option<String> {
+    let theirs = inherited.and_then(|v| v.to_str()).and_then(|v| v.trim().parse::<u64>().ok());
+    match (gmail, theirs) {
+        (false, _) => None,
+        (true, Some(ms)) if ms >= MCP_TOOL_TIMEOUT_MS => None,
+        (true, _) => Some(MCP_TOOL_TIMEOUT_MS.to_string()),
+    }
+}
+
+/// The process for `spec`; `inherited` is the app's own `MCP_TOOL_TIMEOUT`.
+fn run_command(bin: &Path, spec: &RunSpec, inherited: Option<&std::ffi::OsStr>) -> Command {
+    let mut cmd = command(bin);
+    cmd.args(spec.args()).current_dir(&spec.cwd).stdin(Stdio::piped());
+    if let Some(ms) = mcp_tool_timeout(spec.mcp.is_some(), inherited) {
+        cmd.env(MCP_TOOL_TIMEOUT_ENV, ms);
+    }
+    cmd
+}
+
 /// Runs `claude` with `spec`, calling `on_event` for every parsed event.
 /// Returning `false` from `on_event` kills the process. Notifying `cancel`
 /// kills it too. Lines from `input` are written to its stdin until the
@@ -491,8 +521,7 @@ pub async fn run(
     mut on_event: impl FnMut(Event) -> bool,
 ) -> Result<Exit, String> {
     std::fs::create_dir_all(&spec.cwd).map_err(|e| format!("can't create {}: {e}", spec.cwd.display()))?;
-    let mut cmd = command(bin);
-    cmd.args(spec.args()).current_dir(&spec.cwd).stdin(Stdio::piped());
+    let mut cmd = run_command(bin, spec, std::env::var_os(MCP_TOOL_TIMEOUT_ENV).as_deref());
     let mut child = cmd.spawn().map_err(|e| format!("can't start Claude Code: {e}"))?;
 
     let mut stdin = Some(child.stdin.take().expect("piped stdin"));
@@ -879,6 +908,45 @@ mod tests {
         let cmd = command(Path::new("/bin/echo"));
         let envs: Vec<_> = cmd.as_std().get_envs().collect();
         assert!(envs.contains(&(std::ffi::OsStr::new("KBOT_MCP_TOKEN"), None)), "{envs:?}");
+    }
+
+    /// TASK-024 Step 5 fix r1: `MCP_TOOL_TIMEOUT=300000` only on a run with
+    /// Kbot's Gmail server (isolated and own setup); a longer value of the
+    /// user's is kept; nothing set without Gmail or on other Claude calls.
+    #[test]
+    fn mcp_tool_timeout_only_with_gmail() {
+        use std::ffi::OsStr;
+        assert_eq!(MCP_TOOL_TIMEOUT_MS, 300_000);
+        let ours = Some("300000".to_string());
+        assert_eq!(mcp_tool_timeout(true, None), ours);
+        for small in ["60000", "299999", "", "abc", "-1", "5m"] {
+            assert_eq!(mcp_tool_timeout(true, Some(OsStr::new(small))), ours, "{small}");
+        }
+        for large in ["300000", "600000", " 900000 "] {
+            assert_eq!(mcp_tool_timeout(true, Some(OsStr::new(large))), None, "{large}: the user's value is kept");
+        }
+        for inherited in [None, Some(OsStr::new("1000")), Some(OsStr::new("600000"))] {
+            assert_eq!(mcp_tool_timeout(false, inherited), None);
+        }
+        let env_of = |cmd: &Command| -> Option<Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new(MCP_TOOL_TIMEOUT_ENV))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let bin = Path::new("/bin/echo");
+        for extended_tools in [false, true] {
+            let on = chat_spec(extended_tools, Some(gmail_server()));
+            assert_eq!(env_of(&run_command(bin, &on, None)), Some(ours.clone()), "{extended_tools}");
+            assert_eq!(env_of(&run_command(bin, &on, Some(OsStr::new("60000")))), Some(ours.clone()));
+            // Not set: the child inherits the user's own longer value.
+            assert_eq!(env_of(&run_command(bin, &on, Some(OsStr::new("600000")))), None);
+            let off = chat_spec(extended_tools, None);
+            assert_eq!(env_of(&run_command(bin, &off, None)), None, "Gmail off");
+            assert_eq!(env_of(&run_command(bin, &off, Some(OsStr::new("1000")))), None, "Gmail off");
+        }
+        // Status, purge and the like use `command` alone.
+        assert_eq!(env_of(&command(bin)), None);
     }
 
     #[test]

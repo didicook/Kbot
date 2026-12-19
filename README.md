@@ -277,13 +277,18 @@ Applies when a bot uses Gmail in chat or a job. Emails you add to a job in its s
 - **Blocked:** the tool never runs and no card is shown. The bot is told
   "The user blocked this Gmail tool."
 - **No answer:** after 4 minutes the card shows "Not answered in time." and
-  the bot is told "The user didn't answer in time." If the run ends first
-  (Stop, finished, or Kbot quit), the card shows "Not answered in time: the
-  run ended." and the bot is told "The run ended before the user answered."
+  the bot is told "The user didn't answer in time." The card shows the same,
+  and Approve then reads nothing, if the bot's CLI stops waiting first. If
+  the run ends first (Stop, finished, or Kbot quit), the card shows "Not
+  answered in time: the run ended." and the bot is told "The run ended before
+  the user answered."
 - If saving a change fails, the dropdown goes back and the tab shows
   "Couldn't save: …"; if the tab can't read the settings it shows "Couldn't
   load permissions: …". "Couldn't ask the user for approval." means the card
   couldn't be saved (for example, the bot was deleted).
+- On Claude Code runs with Gmail on, Kbot sets `MCP_TOOL_TIMEOUT=300000` (5
+  minutes, unless yours is longer) so a call can wait for your answer; with
+  your own setup it also applies to your own MCP servers.
 
 ### Emails in scheduled jobs
 

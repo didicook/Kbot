@@ -659,6 +659,8 @@ mod tests {
         let cmd = command(Path::new("/bin/echo"));
         let envs: Vec<_> = cmd.as_std().get_envs().collect();
         assert!(envs.contains(&(std::ffi::OsStr::new("KBOT_MCP_TOKEN"), None)), "{envs:?}");
+        // TASK-024 Step 5 fix r1: Claude Code's `MCP_TOOL_TIMEOUT` is never set here.
+        assert!(!envs.iter().any(|(k, _)| *k == std::ffi::OsStr::new("MCP_TOOL_TIMEOUT")), "{envs:?}");
     }
 
     #[test]

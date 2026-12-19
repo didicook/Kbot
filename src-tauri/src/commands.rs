@@ -148,7 +148,7 @@ pub fn set_computer_control(
 }
 
 /// The error for a card that isn't pending any more.
-const ALREADY_ANSWERED: &str = "This was already answered.";
+pub(crate) const ALREADY_ANSWERED: &str = "This was already answered.";
 /// The error for a card whose run (or wait) is over; the card shows Expired.
 const EXPIRED: &str = "This request expired: the run already ended.";
 

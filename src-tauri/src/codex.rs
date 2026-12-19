@@ -749,6 +749,11 @@ model = "not-top-level"
         assert_eq!(env_of(&command(bin, &user, Some("s3cr3t"))), Some(Some("s3cr3t".into())), "the spec's value wins");
         assert_eq!(env_of(&command(bin, &[], None)), Some(None), "removed without a server");
         assert_eq!(env_of(&command(bin, &user, None)), Some(None), "removed without a server");
+        // TASK-024 Step 5 fix r1: Claude Code's `MCP_TOOL_TIMEOUT` is never set
+        // on Codex (it has `tool_timeout_sec`).
+        for token in [Some("s3cr3t"), None] {
+            assert!(!command(bin, &[], token).as_std().get_envs().any(|(k, _)| k == OsStr::new("MCP_TOOL_TIMEOUT")));
+        }
     }
 
     /// Output of a real `codex exec --json` run on a local model that reads a file.

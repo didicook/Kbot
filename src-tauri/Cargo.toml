@@ -39,6 +39,8 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 http = "1"
+# TASK-024: rmcp's per-call `CancellationToken` (the CLI dropped the call).
+tokio-util = { version = "0.7", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # E2E-001: turns off WebKit's hidden-window throttling in e2e builds.
