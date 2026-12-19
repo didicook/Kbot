@@ -662,6 +662,42 @@ pub struct Schedule {
     pub task: String,
     /// Show an OS notification when the run finishes.
     pub notify: bool,
+    /// Emails read before each run and added to its prompt (TASK-021); `None` = off.
+    pub gmail: Option<GmailFeed>,
+}
+
+/// The error when a custom Gmail search is empty (TASK-021 A2).
+pub const EMPTY_SEARCH: &str = "Type a Gmail search, or pick another option.";
+
+/// Emails a scheduled job reads before each run (TASK-021, A.8). In `bots.config`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GmailFeed {
+    /// Gmail search text: "is:unread", "newer_than:1d" or the user's own.
+    pub query: String,
+    /// Add `after:<last search>` (first run: the last 24 hours).
+    pub since_last_run: bool,
+    /// Emails per run, newest first; 1–100 (clamped at run time by the reader).
+    pub max: u32,
+}
+
+impl Default for GmailFeed {
+    fn default() -> Self {
+        Self { query: "is:unread".into(), since_last_run: true, max: Self::DEFAULT_MAX }
+    }
+}
+
+impl GmailFeed {
+    pub const DEFAULT_MAX: u32 = 25;
+
+    /// A custom search needs some text; "since the last run" works with none.
+    /// `max` isn't checked, only clamped by the reader (decision J11).
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.since_last_run && self.query.trim().is_empty() {
+            return Err(EMPTY_SEARCH.into());
+        }
+        Ok(())
+    }
 }
 
 impl Bot {
@@ -691,6 +727,7 @@ impl Default for Schedule {
             monthly: false,
             task: String::new(),
             notify: true,
+            gmail: None,
         }
     }
 }
@@ -718,8 +755,11 @@ impl Schedule {
     }
 
     /// Checks `every_minutes`, or `time` for a daily job or a task on a date,
-    /// and `days`, or `date` for a task on a date.
+    /// `days`, or `date` for a task on a date, and the email feed.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(feed) = &self.gmail {
+            feed.validate()?;
+        }
         match self.every_minutes {
             Some(n) if !(Self::MIN_EVERY..=Self::MAX_EVERY).contains(&n) => {
                 return Err(format!("Pick an interval from {} minutes to 24 hours", Self::MIN_EVERY));
@@ -1255,6 +1295,56 @@ mod tests {
         assert_eq!(json["status"], "timedOut");
         assert_eq!(serde_json::to_value(serde_json::from_value::<MessageBody>(json.clone()).unwrap()).unwrap(), json);
         assert_eq!(serde_json::to_value(PermissionOrigin::Cli).unwrap(), "cli");
+    }
+
+    /// TASK-021 U1: the feed's JSON shape, and configs saved before it.
+    #[test]
+    fn gmail_feed_serde() {
+        let feed = GmailFeed::default();
+        assert_eq!(feed, GmailFeed { query: "is:unread".into(), since_last_run: true, max: 25 });
+        assert_eq!(GmailFeed::DEFAULT_MAX, 25);
+        let json = serde_json::to_value(&feed).unwrap();
+        assert_eq!(json, serde_json::json!({"query": "is:unread", "sinceLastRun": true, "max": 25}));
+        assert_eq!(serde_json::from_value::<GmailFeed>(json).unwrap(), feed);
+        let custom: GmailFeed = serde_json::from_str(r#"{"query":"from:a","sinceLastRun":false,"max":10}"#).unwrap();
+        assert_eq!(custom, GmailFeed { query: "from:a".into(), since_last_run: false, max: 10 });
+
+        assert_eq!(Schedule::default().gmail, None);
+        let old: Schedule = serde_json::from_str(r#"{"time":"08:00","days":["mon"],"task":"Brief me","notify":true}"#).unwrap();
+        assert_eq!(old.gmail, None, "a schedule saved before TASK-021 has no feed");
+        let off = serde_json::to_value(Schedule::default()).unwrap();
+        assert_eq!(off["gmail"], serde_json::Value::Null);
+        let on = Schedule { gmail: Some(feed.clone()), ..Schedule::default() };
+        let back: Schedule = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert_eq!(back, on);
+        let config: AgentConfig = serde_json::from_str(
+            r#"{"schedule":{"time":"08:00","days":["mon"],"gmail":{"query":"newer_than:1d","sinceLastRun":false,"max":50}}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.schedule.unwrap().gmail, Some(GmailFeed { query: "newer_than:1d".into(), since_last_run: false, max: 50 }));
+    }
+
+    /// TASK-021 U2: only an empty custom search is refused.
+    #[test]
+    fn gmail_feed_validate() {
+        let with = |query: &str, since_last_run: bool, max: u32| Schedule {
+            gmail: Some(GmailFeed { query: query.into(), since_last_run, max }),
+            ..Schedule::default()
+        };
+        for query in ["", "  ", "\t\n"] {
+            assert_eq!(with(query, false, 25).validate(), Err(EMPTY_SEARCH.to_string()), "{query:?}");
+        }
+        assert_eq!(EMPTY_SEARCH, "Type a Gmail search, or pick another option.");
+        assert_eq!(with("is:unread", true, 25).validate(), Ok(()));
+        assert_eq!(with("", true, 25).validate(), Ok(()), "since the last run needs no text");
+        assert_eq!(with("newer_than:1d", false, 25).validate(), Ok(()));
+        assert_eq!(with("from:alice@example.com has:attachment", false, 100).validate(), Ok(()));
+        assert_eq!(Schedule::default().validate(), Ok(()), "no feed");
+        assert_eq!(with("is:unread", true, 0).validate(), Ok(()), "max isn't checked (J11)");
+        assert_eq!(with("is:unread", true, 500).validate(), Ok(()));
+        // The schedule's own checks still come first for the rest.
+        let no_days = Schedule { days: Vec::new(), ..with("x", false, 25) };
+        assert_eq!(no_days.validate(), Err("Pick at least one day".to_string()));
     }
 
     #[test]

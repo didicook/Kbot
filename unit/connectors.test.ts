@@ -32,6 +32,14 @@ import {
   TIMED_OUT,
   undoFailed,
   WEB_CLIENT,
+  JOB_NOT_CONNECTED,
+  JOB_OFFLINE,
+  jobGmailError,
+  gmailApiOffFor,
+  badSearch,
+  GMAIL_BUSY,
+  EMPTY_SEARCH,
+  NO_EMAILS_MATCHED,
 } from "../src/lib/connectors.ts";
 
 const fixture = (name: string) =>
@@ -143,5 +151,44 @@ describe("messages", () => {
     assert.ok(rust.includes('write!(f, "{UNDO_FAILED} ({e}). It will try again before the next change.")'));
     assert.ok(rust.includes(`write!(f, "Couldn't read the keychain: {e}")`));
     assert.ok(rust.includes(`write!(f, "Couldn't open your browser: {e}")`));
+  });
+});
+
+// TASK-021 T2: the scheduled-job texts (plan B6.3 / A5), equal to the Rust ones.
+describe("scheduled jobs with emails", () => {
+  const rust = (file: string) => readFileSync(new URL(`../src-tauri/src/${file}`, import.meta.url), "utf8");
+  const constant = (file: string, name: string) => {
+    const m = new RegExp(`(?:pub )?const ${name}: &str =\\s*"([^"]*)";`).exec(rust(file));
+    assert.ok(m, `${name} not found in ${file}`);
+    // Rust writes "›" as \u{203a}.
+    return m[1].replace(/\\u\{([0-9a-f]+)\}/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
+  };
+
+  test("exact texts", () => {
+    assert.equal(JOB_NOT_CONNECTED, "Couldn't read Gmail: connect it again in Kbot Settings › Connectors.");
+    assert.equal(JOB_OFFLINE, "Couldn't read Gmail: no internet connection.");
+    assert.equal(jobGmailError("Google returned an error: HTTP 503"), "Couldn't read Gmail: Google returned an error: HTTP 503");
+    assert.equal(
+      jobGmailError(gmailApiOffFor("my-kbot-123")),
+      "Couldn't read Gmail: Turn on the Gmail API in your Google Cloud project: https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=my-kbot-123",
+    );
+    assert.equal(jobGmailError(badSearch("Invalid query")), "Couldn't read Gmail: Gmail didn't accept the search: Invalid query");
+    assert.equal(jobGmailError(GMAIL_BUSY), "Couldn't read Gmail: Gmail is busy right now. Try again in a minute.");
+    assert.equal(jobGmailError(INVALID_CLIENT), "Couldn't read Gmail: Google doesn't recognize this client. Import the JSON again.");
+    assert.equal(EMPTY_SEARCH, "Type a Gmail search, or pick another option.");
+    assert.equal(NO_EMAILS_MATCHED, "No emails matched, so the job didn't run.");
+  });
+
+  test("equal the Rust constants", () => {
+    assert.equal(JOB_NOT_CONNECTED, constant("job_emails.rs", "NOT_CONNECTED_LINE"));
+    assert.equal(JOB_OFFLINE, constant("job_emails.rs", "OFFLINE_LINE"));
+    assert.equal(NO_EMAILS_MATCHED, constant("job_emails.rs", "NO_EMAILS"));
+    assert.equal(EMPTY_SEARCH, constant("models.rs", "EMPTY_SEARCH"));
+    assert.equal(GMAIL_BUSY, constant("gmail.rs", "RATE_LIMITED"));
+    const gmail = rust("gmail.rs");
+    assert.ok(gmail.includes('write!(f, "Gmail didn\'t accept the search: {message}")'));
+    assert.ok(gmail.includes('format!("https://console.cloud.google.com/apis/library/gmail.googleapis.com?project={project}")'));
+    assert.ok(gmailApiOffFor("p").startsWith(`${constant("gmail.rs", "API_DISABLED")}: `));
+    assert.ok(rust("job_emails.rs").includes(`format!("Couldn't read Gmail: {other}")`));
   });
 });

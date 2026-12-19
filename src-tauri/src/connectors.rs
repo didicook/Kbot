@@ -299,14 +299,18 @@ pub async fn import_file(store: &Mutex<Store>, google: &Google, path: &Path, on_
 pub const HELP_SETUP_URL: &str = "https://github.com/didicook/Kbot#connect-gmail";
 /// "See the README.": publishing the app so the sign-in stops expiring.
 pub const HELP_PUBLISH_URL: &str = "https://github.com/didicook/Kbot#publish-your-app";
+/// Google's Gmail search operators page (TASK-021 "Gmail search help").
+pub const HELP_SEARCH_URL: &str = "https://support.google.com/mail/answer/7190";
 pub const UNKNOWN_HELP_TOPIC: &str = "Unknown help topic";
 
-/// The README address of a help topic. Only these two exist, so the webview
-/// can't make Kbot open any other URL (R5, decision U2).
+/// The address of a help topic. Only these three exist, so the webview
+/// can't make Kbot open any other URL (R5, decision U2; `search` is
+/// TASK-021's "Gmail search help", decision J8).
 pub fn help_url(topic: &str) -> std::result::Result<&'static str, String> {
     match topic {
         "setup" => Ok(HELP_SETUP_URL),
         "publish" => Ok(HELP_PUBLISH_URL),
+        "search" => Ok(HELP_SEARCH_URL),
         _ => Err(UNKNOWN_HELP_TOPIC.to_string()),
     }
 }
@@ -611,8 +615,9 @@ pub async fn remove(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn()
 /// `reconnect` (AC-3b). A rotated refresh token is saved before the access
 /// token is handed out; if the keychain refuses it, the call fails and the
 /// rotated token is kept in memory and used (and saved) on the next call.
-/// Called by the Gmail reader (TASK-020, `gmail.rs`), whose first release
-/// caller is the bots' Gmail tools (TASK-022, `mcp_server.rs`).
+/// Called by the Gmail reader (TASK-020, `gmail.rs`), whose callers are
+/// scheduled jobs' emails (TASK-021, `job_emails.rs`) and the bots' Gmail
+/// tools (TASK-022, `mcp_server.rs`).
 pub async fn access_token(store: &Mutex<Store>, google: &Google, on_change: &(dyn Fn() + Send + Sync)) -> Result<String> {
     if let Some(token) = google.cached_token() {
         return Ok(token);
@@ -2385,11 +2390,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// TASK-021 U17: `search` is Google's help page; the others unchanged.
     #[test]
-    fn help_url_knows_only_two_topics() {
+    fn help_url_knows_only_three_topics() {
         assert_eq!(help_url("setup"), Ok("https://github.com/didicook/Kbot#connect-gmail"));
         assert_eq!(help_url("publish"), Ok("https://github.com/didicook/Kbot#publish-your-app"));
-        for topic in ["", "https://evil.example", "SETUP", " setup", "publish "] {
+        assert_eq!(help_url("search"), Ok("https://support.google.com/mail/answer/7190"));
+        for topic in ["", "https://evil.example", "SETUP", " setup", "publish ", "Search", "search "] {
             assert_eq!(help_url(topic), Err("Unknown help topic".to_string()), "{topic:?}");
         }
     }
@@ -2405,8 +2412,9 @@ mod tests {
         let google = Google::new(Endpoints::google(), Arc::new(MemoryStore::default()), opener);
         assert_eq!(open_help(&google, "setup"), Ok(()));
         assert_eq!(open_help(&google, "publish"), Ok(()));
+        assert_eq!(open_help(&google, "search"), Ok(()));
         assert_eq!(open_help(&google, "https://evil.example"), Err("Unknown help topic".to_string()));
-        assert_eq!(*opened.lock().unwrap(), [HELP_SETUP_URL, HELP_PUBLISH_URL]);
+        assert_eq!(*opened.lock().unwrap(), [HELP_SETUP_URL, HELP_PUBLISH_URL, HELP_SEARCH_URL]);
 
         let failing: google::Opener = Arc::new(|_: &str| Err("no browser".to_string()));
         let google = Google::new(Endpoints::google(), Arc::new(MemoryStore::default()), failing);

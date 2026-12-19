@@ -126,7 +126,7 @@ pub fn apply(step: &Step, input: Input, config: &mut AgentConfig) -> Result<Next
             let time = if every_minutes.is_some() && !valid_time(&time) { previous.time } else { time };
             let days = Weekday::ALL.into_iter().filter(|d| days.contains(d)).collect();
             let monthly = monthly && date.is_some();
-            let schedule = Schedule { time, days, every_minutes, date, monthly, task: previous.task, notify };
+            let schedule = Schedule { time, days, every_minutes, date, monthly, task: previous.task, notify, gmail: previous.gmail };
             schedule.validate()?;
             crate::scheduler::check_date(&schedule, None, chrono::Local::now())?;
             config.schedule = Some(schedule);
@@ -886,6 +886,46 @@ mod tests {
         assert!(config.web_access);
         assert!(config.extended_tools);
         assert_eq!(config.workspace_folders, ["/a"]);
+    }
+
+    /// TASK-021 U15: answering the schedule card (or a /setup edit) keeps a
+    /// job's emails; setting them in /setup is out of scope.
+    #[test]
+    fn setup_schedule_card_keeps_feed() {
+        let feed = crate::models::GmailFeed { query: "from:boss".into(), since_last_run: false, max: 50 };
+        let mut config = AgentConfig {
+            schedule: Some(Schedule { task: "Sort my inbox".into(), gmail: Some(feed.clone()), ..Schedule::default() }),
+            ..AgentConfig::for_new_bot()
+        };
+        let card = SetupAnswer::Schedule {
+            time: "07:30".into(),
+            days: vec![Weekday::Mon],
+            every_minutes: None,
+            date: None,
+            monthly: false,
+            notify: false,
+        };
+        assert_eq!(apply(&Step::Schedule, Input::Card(card), &mut config), Ok(Next::Ask(Step::Workspace)));
+        let schedule = config.schedule.clone().unwrap();
+        assert_eq!((schedule.time.as_str(), schedule.task.as_str()), ("07:30", "Sort my inbox"));
+        assert_eq!(schedule.gmail, Some(feed.clone()));
+        // A job without emails stays without.
+        let mut plain = AgentConfig { schedule: Some(Schedule::default()), ..AgentConfig::for_new_bot() };
+        let card = SetupAnswer::Schedule {
+            time: "09:00".into(),
+            days: Weekday::ALL.to_vec(),
+            every_minutes: None,
+            date: None,
+            monthly: false,
+            notify: true,
+        };
+        apply(&Step::Schedule, Input::Card(card), &mut plain).unwrap();
+        assert_eq!(plain.schedule.unwrap().gmail, None);
+        // A /setup edit of the schedule keeps them too.
+        let v = serde_json::json!({"scheduledJob": true, "time": "06:45"});
+        let (edited, _) = apply_edit(&config, &v, |_| true);
+        let edited = edited.schedule.unwrap();
+        assert_eq!((edited.time.as_str(), edited.gmail), ("06:45", Some(feed)));
     }
 
     #[test]

@@ -9,13 +9,16 @@
 //! day (the last day of shorter months) if it repeats monthly.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, Months, NaiveTime, TimeZone};
 use tauri::{AppHandle, Manager};
 
 use crate::agent::{self, Trigger};
-use crate::models::{Schedule, Weekday};
+use crate::events;
+use crate::models::{Bot, Schedule, Weekday};
+use crate::store::Store;
 use crate::AppState;
 
 const TICK: Duration = Duration::from_secs(30);
@@ -58,16 +61,39 @@ fn run_due(app: &AppHandle, started_at: i64, armed: &mut Armed) {
         if !due {
             continue;
         }
-        // Busy (e.g. the user is chatting): try again on the next tick.
-        let Some(ticket) = state.runs.start_job(app, &bot.id) else { continue };
-        // Marked before the run starts, so a slow run isn't started twice.
-        if let Err(e) = state.store.lock().unwrap().set_last_run_at(&bot.id, now.timestamp_millis()) {
-            eprintln!("saving last run of {} failed: {e}", bot.id);
-            continue;
-        }
-        let late = late_run(schedule, now).map(|due| describe_late(due, now));
-        agent::spawn(app.clone(), ticket, Trigger::Job { manual: false, late });
+        start_job(app, &bot, now);
     }
+}
+
+/// Starts `bot`'s scheduled job now, as a scheduled run (not "Run now").
+/// `false` when the bot is busy (e.g. the user is chatting: the scheduler
+/// tries again on the next tick), has no job, or its last run couldn't be saved.
+pub fn start_job(app: &AppHandle, bot: &Bot, now: DateTime<Local>) -> bool {
+    let state = app.state::<AppState>();
+    let Some(schedule) = &bot.config.schedule else { return false };
+    let Some(ticket) = state.runs.start_job(app, &bot.id) else { return false };
+    // Marked before the run starts, so a slow run isn't started twice.
+    if !record_run(&state.store, &bot.id, now.timestamp_millis(), || events::bots_changed(app)) {
+        return false;
+    }
+    let late = late_run(schedule, now).map(|due| describe_late(due, now));
+    agent::spawn(app.clone(), ticket, Trigger::Job { manual: false, late });
+    true
+}
+
+/// Saves `bot_id`'s "Last run" (`ms`), then calls `changed` (the app sends
+/// the bot list) once the store is unlocked, so Settings shows it even when
+/// the run posts nothing: a scheduled job whose emails matched nothing
+/// (TASK-021 A3 rule 3, review r1 finding 2). `false` if it couldn't be saved
+/// (logged; `changed` isn't called).
+pub fn record_run(store: &Mutex<Store>, bot_id: &str, ms: i64, changed: impl FnOnce()) -> bool {
+    let saved = store.lock().unwrap().set_last_run_at(bot_id, ms);
+    if let Err(e) = saved {
+        eprintln!("saving last run of {bot_id} failed: {e}");
+        return false;
+    }
+    changed();
+    true
 }
 
 /// When a daily job runs on `now`'s date, if it runs that day.
@@ -222,6 +248,44 @@ mod tests {
 
     // 2026-10-26 is a Monday.
     const STARTED: &str = "2026-10-26T07:00:00+07:00";
+
+    /// Review r1 finding 2: a scheduled run saves "Last run" and then sends
+    /// the bot list, with the store unlocked, so Settings shows the new time
+    /// even when the run posts nothing (no emails matched). Nothing is sent
+    /// when it couldn't be saved.
+    #[test]
+    fn recorded_run_refreshes_the_bot_list() {
+        use crate::models::{AgentConfig, Avatar, BotIcon, SetupState};
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let bot = Bot {
+            id: "j".into(),
+            name: "Job".into(),
+            avatar: Avatar::Icon { icon: BotIcon::Happy, color: "#ff8800".into() },
+            pinned: false,
+            updated_at: 1,
+            preview: String::new(),
+            setup_state: SetupState::Done,
+            config: AgentConfig { schedule: Some(eight_am()), ..AgentConfig::default() },
+            last_run_at: Some(5),
+            editing: false,
+            unread: false,
+            tags: Vec::new(),
+            team_id: None,
+            team_role: String::new(),
+        };
+        store.lock().unwrap().insert_bot(bot).unwrap();
+        let mut sent = Vec::new();
+        let now = ms("2026-12-21T08:00:00+07:00");
+        assert!(record_run(&store, "j", now, || {
+            // What `events::bots_changed` sends: it must see the new time and lock the store itself.
+            let list = store.try_lock().expect("the store is unlocked").bots();
+            sent.push(list.iter().find(|b| b.id == "j").and_then(|b| b.last_run_at));
+        }));
+        assert_eq!(sent, [Some(now)], "sent once, with the new Last run");
+        assert_eq!(store.lock().unwrap().bot("j").unwrap().last_run_at, Some(now));
+        assert!(!record_run(&store, "nobody", now, || sent.push(None)));
+        assert_eq!(sent.len(), 1, "nothing sent when it couldn't be saved");
+    }
 
     #[test]
     fn due_once_after_its_time() {

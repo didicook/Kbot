@@ -30,11 +30,23 @@ const TABS = [
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 
-/** Kbot > Settings… (⌘,): app-wide preferences, saved as soon as they change. */
-export function AppSettingsDialog({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = useState<Tab>("general");
+/**
+ * Kbot > Settings… (⌘,): app-wide preferences, saved as soon as they change.
+ * `initialTab` / `initialConnector` open it elsewhere than General (TASK-021:
+ * "Set up Gmail" opens Connectors › Gmail).
+ */
+export function AppSettingsDialog({
+  onClose,
+  initialTab = "general",
+  initialConnector = null,
+}: {
+  onClose: () => void;
+  initialTab?: Tab;
+  initialConnector?: string | null;
+}) {
+  const [tab, setTab] = useState<Tab>(initialTab);
   // Settings › Connectors: the connector whose detail view is open.
-  const [connector, setConnector] = useState<string | null>(null);
+  const [connector, setConnector] = useState<string | null>(initialTab === "connectors" ? initialConnector : null);
   const [settings, setSettings] = useState<AppSettings>();
   const [error, setError] = useState<string>();
 

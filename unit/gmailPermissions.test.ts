@@ -110,4 +110,36 @@ describe("Gmail permissions tab (TASK-024 A2)", () => {
     const missing = texts.filter((t) => !readme.includes(t));
     assert.deepEqual(missing, []);
   });
+
+  // Base sync with TASK-021: the texts are also read from their sources, so
+  // changing one there without the README fails here.
+  test("the README has the texts as the sources write them", () => {
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8").replace(/\s+/g, " ");
+    const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+    const mcp = source("src-tauri/src/mcp_server.rs");
+    const rustConst = (name: string) => mcp.match(new RegExp(`pub const ${name}: &str = "([^"]+)";`))?.[1];
+    const consts = ["BLOCKED", "DENIED", "NO_ANSWER", "RUN_ENDED", "NO_CARD", "ALL_MAIL"].map((name) => {
+      const text = rustConst(name);
+      assert.ok(text, `mcp_server.rs has no ${name}`);
+      return text;
+    });
+    assert.ok(consts.includes("Couldn't ask the user for approval."));
+    const cardNames = [...mcp.matchAll(/"gmail_\w+" => "([^"]+)",/g)].map((m) => m[1]);
+    assert.deepEqual(cardNames, ["Search Gmail", "Read Gmail thread", "Read an email", "List Gmail labels"]);
+    assert.ok(mcp.includes('format!("{} wants to use {card_name}.", bot.name)'), "the job's notification text");
+    const card = source("src/components/messages/PermissionCard.tsx");
+    const status = (key: string) => card.match(new RegExp(`${key}: "([^"]+)"`))?.[1];
+    const statuses = [status("expired"), status("timedOut")];
+    assert.deepEqual(statuses, ["Not answered in time: the run ended.", "Not answered in time."]);
+    assert.ok(card.includes("May I use <span"), "the card's question");
+    const texts = [
+      ...consts,
+      ...cardNames,
+      ...(statuses as string[]),
+      "{bot name} wants to use {card name}.",
+      "May I use **Read Gmail thread**?",
+    ];
+    const missing = texts.filter((t) => !readme.includes(t));
+    assert.deepEqual(missing, []);
+  });
 });

@@ -26,8 +26,9 @@ import { type TestContext, test } from "node:test";
 import { type Browser, contextMenu, createBot, launch, send, sidebarRow, waitForRunEnd, waitForText } from "./app.ts";
 import { FX, appliedMigrations, columns, dataSnapshot, seed0011, withDb } from "./migration-fixtures.ts";
 
-// Every migration on this branch; 0013 (connectors, TASK-018) runs after 0012 on the same launch.
-const ALL_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+// Every migration on this branch; 0013 (connectors, TASK-018) and 0014
+// (bots.gmail_after, TASK-021) run after 0012 on the same launch.
+const ALL_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 const NEW = 'button[aria-label="New"]';
 const dialog = '//*[@role="dialog"][starts-with(@aria-label, "Edit ")]';
@@ -180,7 +181,17 @@ test("TC-3: upgrading a 0011 database keeps every other bot and message value", 
   await session.close();
 
   const after = withDb(dataDir, dataSnapshot);
-  assert.deepEqual(after.bots, before.bots, "bots rows (every column but memory_from)");
+  // 0014 (TASK-021) adds bots.gmail_after: NULL (never searched) for every existing bot.
+  assert.deepEqual(
+    after.bots.map((b: { gmail_after?: unknown }) => b.gmail_after),
+    before.bots.map(() => null),
+    "gmail_after added, NULL",
+  );
+  assert.deepEqual(
+    after.bots.map(({ gmail_after: _, ...rest }: Record<string, unknown>) => rest),
+    before.bots,
+    "bots rows (every column but memory_from and the new gmail_after)",
+  );
   assert.equal(after.bots.length, 2);
   assert.deepEqual(after.tags, before.tags, "tag rows");
   const tagsOf = (id: string) => after.tags.filter((r: { bot_id: string }) => r.bot_id === id).map((r: { name: string }) => r.name);

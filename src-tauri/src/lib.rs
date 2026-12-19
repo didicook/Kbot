@@ -11,6 +11,7 @@ mod gmail;
 #[cfg(test)]
 mod gmail_fake;
 mod google;
+mod job_emails;
 mod mcp_server;
 mod memory;
 mod migrate;
@@ -220,6 +221,9 @@ pub fn run() {
             commands::e2e_gmail_thread,
             #[cfg(feature = "e2e")]
             commands::e2e_gmail_message,
+            // TASK-021: runs a job as the scheduler would; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_run_scheduled,
             // TASK-022: act as a running bot's CLI against the MCP server; absent from release builds.
             #[cfg(feature = "e2e")]
             commands::e2e_mcp_url,
