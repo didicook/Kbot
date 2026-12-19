@@ -12,12 +12,17 @@
 //!   rmcp's own `Host` check (DNS rebinding). Stateless: each request stands
 //!   alone, answers are `application/json`.
 //! - Every tool call checks, in order: Gmail on for the bot, Gmail connected,
-//!   the run's email budget (reading tools only), then calls the reader.
+//!   the tool not Blocked, the run's email budget (reading tools only), and
+//!   for a tool that Needs approval the user's answer to a card in the bot's
+//!   chat (then Gmail on and connected again); then calls the reader
+//!   (TASK-024 A3). The setting is read from the store on every call.
 //! - Nothing here logs a secret, a query, an id or email text.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
@@ -30,14 +35,16 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
+use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::connectors::{self, GMAIL};
 use crate::gmail::{self, Access, Gmail, GmailError, Label};
 use crate::google::Google;
-use crate::models::ConnectorStatus;
-use crate::runs::{RunGrant, Runs};
+use crate::models::{ConnectorStatus, Message, MessageBody, PermissionOrigin, PermissionStatus, ToolPermission};
+use crate::runs::{RunGrant, RunKind, Runs};
 use crate::store::Store;
 
 /// The only path served.
@@ -70,6 +77,23 @@ pub const UNAVAILABLE: &str = "Gmail tools are unavailable: the server didn't st
 /// e2e builds only (decision G14): set, the server doesn't start.
 #[cfg(feature = "e2e")]
 pub const FAIL_VAR: &str = "KBOT_E2E_MCP_FAIL";
+
+/// TASK-024: a Blocked tool's answer (no card, no Gmail request).
+pub const BLOCKED: &str = "The user blocked this Gmail tool.";
+/// TASK-024: Deny on a card; also `answer_permission`'s text for the CLI.
+pub const DENIED: &str = "The user denied this.";
+/// TASK-024: nobody answered the card within `APPROVAL_WAIT`.
+pub const NO_ANSWER: &str = "The user didn't answer in time.";
+/// TASK-024: the run ended before the card was answered.
+pub const RUN_ENDED: &str = "The run ended before the user answered.";
+/// TASK-024: the card couldn't be saved (the bot is gone, or the database failed).
+pub const NO_CARD: &str = "Couldn't ask the user for approval.";
+/// TASK-024: a Search Gmail card's box when the search text is empty.
+pub const ALL_MAIL: &str = "All mail";
+/// TASK-024 A5: how long a tool call waits for an answer to its card.
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(240);
+/// TASK-024 B7: Codex's per-call timeout for this server, in seconds.
+pub const TOOL_TIMEOUT_SECS: u32 = 300;
 
 /// Threads a search returns when the bot doesn't say.
 pub const SEARCH_DEFAULT: u32 = 20;
@@ -106,6 +130,26 @@ pub const MESSAGE_DESCRIPTION: &str = concat!(
 pub const LABELS_DESCRIPTION: &str = "List the user's Gmail labels. Use a label's name in gmail_search_threads as label:<name>.";
 
 const LABELS_HEADER: &str = "Gmail labels. Search one with label:<name> (put quotes around a name with spaces).";
+
+/// The tool's name on an approval card (TASK-024 A4).
+pub fn card_name(tool: &str) -> &'static str {
+    match tool {
+        "gmail_search_threads" => "Search Gmail",
+        "gmail_get_thread" => "Read Gmail thread",
+        "gmail_get_message" => "Read an email",
+        "gmail_list_labels" => "List Gmail labels",
+        _ => "a Gmail tool",
+    }
+}
+
+/// A tool's permission when none is saved (TASK-024 P5): Always allow for
+/// the read tools (all of them today); write tools will Need approval.
+pub fn default_permission(tool: &str) -> ToolPermission {
+    match TOOLS.contains(&tool) {
+        true => ToolPermission::Allow,
+        false => ToolPermission::Ask,
+    }
+}
 
 /// The answer when a run has read its `n` emails.
 pub fn limit_reached(n: usize) -> String {
@@ -164,6 +208,16 @@ pub trait Deps: Clone + Send + Sync + 'static {
     fn runs(&self) -> &Runs;
     /// Fires `kbot://connectors` (a status changed during a call).
     fn connectors_changed(&self);
+    /// Saves a chat message for `bot_id` and emits it (`agent::post`).
+    /// `None` if the bot is gone or saving failed.
+    fn post(&self, bot_id: &str, body: MessageBody) -> Option<Message>;
+    /// Sets a Permission card's status if it is still Pending, and emits
+    /// the change (`events::message_only`).
+    fn set_card_status(&self, bot_id: &str, message_id: &str, status: PermissionStatus);
+    /// A job run waits for the user: marks the bot unread, and notifies
+    /// "{bot name} wants to use {card name}." when the job's schedule has
+    /// notify on (as for Claude Code's cards).
+    fn needs_user(&self, bot_id: &str, card_name: &str);
 }
 
 /// The app's `Deps`, through `AppState`.
@@ -191,6 +245,46 @@ impl Deps for AppDeps {
     }
     fn connectors_changed(&self) {
         crate::events::connectors_changed(&self.0);
+    }
+    fn post(&self, bot_id: &str, body: MessageBody) -> Option<Message> {
+        crate::agent::post(&self.0, bot_id, body)
+    }
+    fn set_card_status(&self, bot_id: &str, message_id: &str, status: PermissionStatus) {
+        let changed = set_pending_status(&mut self.store().lock().unwrap_or_else(|e| e.into_inner()), bot_id, message_id, status);
+        if let Some(message) = changed {
+            crate::events::message_only(&self.0, bot_id, message);
+        }
+    }
+    fn needs_user(&self, bot_id: &str, card_name: &str) {
+        crate::agent::mark_unread(&self.0, bot_id);
+        let bot = self.store().lock().unwrap_or_else(|e| e.into_inner()).bot(bot_id);
+        if let Ok(bot) = bot
+            && bot.config.schedule.as_ref().is_some_and(|s| s.notify)
+        {
+            crate::agent::notify(&self.0, &bot.name, format!("{} wants to use {card_name}.", bot.name));
+        }
+    }
+}
+
+/// Sets the card `message_id` to `status` if it is still Pending; the
+/// changed message, or `None` (already answered, gone, or not a card).
+pub(crate) fn set_pending_status(store: &mut Store, bot_id: &str, message_id: &str, status: PermissionStatus) -> Option<Message> {
+    let mut changed = false;
+    let result = store.update_message(bot_id, message_id, |m| {
+        if let MessageBody::Permission { status: s, .. } = &mut m.body
+            && *s == PermissionStatus::Pending
+        {
+            *s = status;
+            changed = true;
+        }
+    });
+    match result {
+        Ok(message) if changed => Some(message),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("updating a Gmail approval failed: {e}");
+            None
+        }
     }
 }
 
@@ -316,8 +410,13 @@ impl<D: Deps> GmailTools<D> {
         description = SEARCH_DESCRIPTION,
         annotations(read_only_hint = true, destructive_hint = false, open_world_hint = true)
     )]
-    async fn gmail_search_threads(&self, ext: Extensions, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, ErrorData> {
-        Ok(self.answer(&ext, ToolCall::Search { query: a.query, max: a.max, page_token: a.page_token }).await)
+    async fn gmail_search_threads(
+        &self,
+        ext: Extensions,
+        gone: CancellationToken,
+        Parameters(a): Parameters<SearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.answer(&ext, &gone, ToolCall::Search { query: a.query, max: a.max, page_token: a.page_token }).await)
     }
 
     #[tool(
@@ -325,8 +424,13 @@ impl<D: Deps> GmailTools<D> {
         description = THREAD_DESCRIPTION,
         annotations(read_only_hint = true, destructive_hint = false, open_world_hint = true)
     )]
-    async fn gmail_get_thread(&self, ext: Extensions, Parameters(a): Parameters<ThreadArgs>) -> Result<CallToolResult, ErrorData> {
-        Ok(self.answer(&ext, ToolCall::Thread { thread_id: a.thread_id, offset: a.offset.unwrap_or(0) }).await)
+    async fn gmail_get_thread(
+        &self,
+        ext: Extensions,
+        gone: CancellationToken,
+        Parameters(a): Parameters<ThreadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.answer(&ext, &gone, ToolCall::Thread { thread_id: a.thread_id, offset: a.offset.unwrap_or(0) }).await)
     }
 
     #[tool(
@@ -334,8 +438,13 @@ impl<D: Deps> GmailTools<D> {
         description = MESSAGE_DESCRIPTION,
         annotations(read_only_hint = true, destructive_hint = false, open_world_hint = true)
     )]
-    async fn gmail_get_message(&self, ext: Extensions, Parameters(a): Parameters<MessageArgs>) -> Result<CallToolResult, ErrorData> {
-        Ok(self.answer(&ext, ToolCall::Message { message_id: a.message_id }).await)
+    async fn gmail_get_message(
+        &self,
+        ext: Extensions,
+        gone: CancellationToken,
+        Parameters(a): Parameters<MessageArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.answer(&ext, &gone, ToolCall::Message { message_id: a.message_id }).await)
     }
 
     #[tool(
@@ -343,17 +452,19 @@ impl<D: Deps> GmailTools<D> {
         description = LABELS_DESCRIPTION,
         annotations(read_only_hint = true, destructive_hint = false, open_world_hint = true)
     )]
-    async fn gmail_list_labels(&self, ext: Extensions) -> Result<CallToolResult, ErrorData> {
-        Ok(self.answer(&ext, ToolCall::Labels).await)
+    async fn gmail_list_labels(&self, ext: Extensions, gone: CancellationToken) -> Result<CallToolResult, ErrorData> {
+        Ok(self.answer(&ext, &gone, ToolCall::Labels).await)
     }
 }
 
 impl<D: Deps> GmailTools<D> {
-    /// The grant `guard` put on the HTTP request, then `call`.
-    async fn answer(&self, ext: &Extensions, tool: ToolCall) -> CallToolResult {
+    /// The grant `guard` put on the HTTP request, then `call`. `gone` is
+    /// rmcp's token for this call: cancelled when the CLI hangs up (it gave
+    /// up waiting) or cancels the call.
+    async fn answer(&self, ext: &Extensions, gone: &CancellationToken, tool: ToolCall) -> CallToolResult {
         let grant = ext.get::<http::request::Parts>().and_then(|parts| parts.extensions.get::<Arc<RunGrant>>()).cloned();
         let result = match grant {
-            Some(grant) => call(&self.deps, &grant, tool).await,
+            Some(grant) => call(&self.deps, &grant, tool, gone).await,
             // Can't happen through `guard`; defence in depth.
             None => Err(UNAUTHORIZED.to_string()),
         };
@@ -373,16 +484,25 @@ impl<D: Deps> ServerHandler for GmailTools<D> {
     }
 }
 
-/// One tool call: the checks in order (Gmail on → connected → budget →
-/// `allowed`), then the reader. `Ok` is the answer, `Err` the tool error.
-pub(crate) async fn call<D: Deps>(deps: &D, grant: &RunGrant, tool: ToolCall) -> Result<String, String> {
+/// One tool call: the checks in order (Gmail on → connected → not Blocked
+/// → budget → Needs approval: card and answer, then Gmail on and connected
+/// again), then the reader (TASK-024 A3). `Ok` is the answer, `Err` the
+/// tool error. Once `gone` is cancelled nobody gets the answer, so an
+/// approval no longer leads to a Gmail read.
+pub(crate) async fn call<D: Deps>(deps: &D, grant: &RunGrant, tool: ToolCall, gone: &CancellationToken) -> Result<String, String> {
     gmail_on(deps, grant)?;
     connected(deps)?;
+    let permission = permission(deps, tool.name())?;
     let limit = grant.kind.email_limit();
     if tool.reads_email() && grant.used() >= limit {
         return Err(limit_reached(limit));
     }
-    allowed(deps, tool.name())?;
+    if permission == ToolPermission::Ask {
+        approve(deps, grant, &tool, gone).await?;
+        // The wait may have taken minutes (decision P2).
+        gmail_on(deps, grant)?;
+        connected(deps)?;
+    }
     let on_change = || deps.connectors_changed();
     let access = Access { store: deps.store(), google: deps.google(), on_change: &on_change };
     let gmail = deps.gmail();
@@ -430,10 +550,131 @@ fn connected<D: Deps>(deps: &D) -> Result<(), String> {
     }
 }
 
-/// Per-tool permission hook for TASK-024 (Allow / Ask / Block). Every tool
-/// is allowed in this task; keep this the single call site.
-fn allowed<D: Deps>(_deps: &D, _tool: &str) -> Result<(), String> {
-    Ok(())
+/// The tool's saved permission, read now (a change applies to the next
+/// call). Blocked is the error `BLOCKED`; a database error is an error too,
+/// so a call never skips Needs approval by accident.
+fn permission<D: Deps>(deps: &D, tool: &str) -> Result<ToolPermission, String> {
+    let saved = connectors::permissions(deps.store()).map_err(|e| e.to_string())?;
+    match saved.get(tool).copied().unwrap_or_else(|| default_permission(tool)) {
+        ToolPermission::Block => Err(BLOCKED.to_string()),
+        other => Ok(other),
+    }
+}
+
+/// What an approval card shows (TASK-024 A4), and the call's arguments.
+#[derive(Debug, Clone, PartialEq)]
+struct Card {
+    name: &'static str,
+    summary: String,
+    detail: String,
+    input: Value,
+}
+
+/// The card for `tool`. A thread or an email shows its subject, from a
+/// headers-only lookup (decision P7); that lookup's error is the reader's
+/// text, and then no card is posted.
+async fn card_for<D: Deps>(deps: &D, tool: &ToolCall) -> Result<Card, String> {
+    let on_change = || deps.connectors_changed();
+    let access = Access { store: deps.store(), google: deps.google(), on_change: &on_change };
+    let name = card_name(tool.name());
+    let card = |summary: String, detail: String, input: Value| Card { name, summary, detail, input };
+    Ok(match tool {
+        ToolCall::Search { query, max, page_token } => {
+            let detail = match query.trim() {
+                "" => ALL_MAIL.to_string(),
+                text => text.to_string(),
+            };
+            card(String::new(), detail, json!({"query": query, "max": max, "page_token": page_token}))
+        }
+        ToolCall::Thread { thread_id, offset } => {
+            let subject = deps.gmail().thread_subject(&access, thread_id).await.map_err(error_text)?;
+            card(subject, String::new(), json!({"thread_id": thread_id, "offset": offset}))
+        }
+        ToolCall::Message { message_id } => {
+            let subject = deps.gmail().message_subject(&access, message_id).await.map_err(error_text)?;
+            card(subject, String::new(), json!({"message_id": message_id}))
+        }
+        ToolCall::Labels => card(String::new(), String::new(), json!({})),
+    })
+}
+
+/// Stops waiting on a card however `approve` ends, including when its
+/// future is dropped (the CLI hung up): a later click then finds no waiter.
+struct Forget<'a> {
+    grant: &'a RunGrant,
+    request_id: &'a str,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.grant.forget(self.request_id);
+    }
+}
+
+/// Needs approval (TASK-024 B4.3): posts the card in the bot's chat and
+/// waits for the answer, at most `APPROVAL_WAIT`. `Ok` on Approve. No lock
+/// is held across an `.await`. If the CLI gives up on the call first
+/// (`gone`), the card ends as Not answered in time and its waiter is
+/// forgotten, so a later Approve or Deny shows it expired and reads nothing
+/// (Step 5 fix r1). When Kbot is stopping the run (Stop kills the CLI, which
+/// hangs up), the card is left for the run's end to expire (Step 5 fix r2).
+async fn approve<D: Deps>(deps: &D, grant: &RunGrant, tool: &ToolCall, gone: &CancellationToken) -> Result<(), String> {
+    let card = card_for(deps, tool).await?;
+    // The CLI gave up during the subject lookup: no card.
+    if gone.is_cancelled() {
+        return Err(NO_ANSWER.to_string());
+    }
+    let request_id = format!("kbot-{}", uuid::Uuid::new_v4());
+    // The run already ended: no card.
+    let answer = grant.wait_for(&request_id).ok_or_else(|| RUN_ENDED.to_string())?;
+    let _forget = Forget { grant, request_id: &request_id };
+    let body = MessageBody::Permission {
+        request_id: request_id.clone(),
+        tool: card.name.to_string(),
+        summary: card.summary,
+        detail: card.detail,
+        input: card.input,
+        questions: Vec::new(),
+        status: PermissionStatus::Pending,
+        answers: BTreeMap::new(),
+        origin: PermissionOrigin::Kbot,
+    };
+    let message = deps.post(&grant.bot_id, body).ok_or_else(|| NO_CARD.to_string())?;
+    // The run ended while the card was being posted (Step 7 fix r1): its
+    // end has already expired the cards it knew of, so this one is expired
+    // here. No approvals lock is held while the store is locked.
+    if !grant.card_posted(&message.id) {
+        deps.set_card_status(&grant.bot_id, &message.id, PermissionStatus::Expired);
+        return Err(RUN_ENDED.to_string());
+    }
+    if grant.kind == RunKind::Job {
+        deps.needs_user(&grant.bot_id, card.name);
+    }
+    let answer = tokio::select! {
+        biased;
+        _ = gone.cancelled() => None,
+        answer = tokio::time::timeout(APPROVAL_WAIT, answer) => Some(answer),
+    };
+    // Also when an Approve raced the hang-up: nobody would get the answer.
+    if answer.is_none() || gone.is_cancelled() {
+        grant.forget(&request_id);
+        if grant.is_ending() {
+            return Err(RUN_ENDED.to_string());
+        }
+        deps.set_card_status(&grant.bot_id, &message.id, PermissionStatus::TimedOut);
+        return Err(NO_ANSWER.to_string());
+    }
+    match answer.expect("checked above") {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(DENIED.to_string()),
+        // The waiter was dropped: the run ended.
+        Ok(Err(_)) => Err(RUN_ENDED.to_string()),
+        Err(_) => {
+            grant.forget(&request_id);
+            deps.set_card_status(&grant.bot_id, &message.id, PermissionStatus::TimedOut);
+            Err(NO_ANSWER.to_string())
+        }
+    }
 }
 
 /// A thread page within the budget: if its new emails don't all fit, only
@@ -487,9 +728,7 @@ mod tests {
     use crate::runs::RunKind;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const BOT: &str = "bot-mail";
 
@@ -501,6 +740,17 @@ mod tests {
         runs: Runs,
         changes: AtomicUsize,
         _secrets: Arc<MemoryStore>,
+        /// Cards posted (TASK-024), in order.
+        posted: Mutex<Vec<Message>>,
+        /// `set_card_status` calls: (message id, status).
+        statuses: Mutex<Vec<(String, PermissionStatus)>>,
+        /// `needs_user` calls: (bot id, card name).
+        needs: Mutex<Vec<(String, String)>>,
+        /// `post` fails (the bot is gone, or saving failed).
+        fail_post: AtomicBool,
+        /// Runs inside `post`, before the card is saved (Step 7 fix r1:
+        /// the run ends while a card is being posted).
+        on_post: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     /// A connected Gmail on the fake, one bot (Gmail on), pauses of 1 ms.
@@ -522,6 +772,24 @@ mod tests {
         }
         fn connectors_changed(&self) {
             self.0.changes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn post(&self, bot_id: &str, body: MessageBody) -> Option<Message> {
+            if self.0.fail_post.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Some(hook) = self.0.on_post.lock().unwrap().take() {
+                hook();
+            }
+            let message = self.0.store.lock().unwrap().push_message(bot_id, Message::new(body)).ok()?;
+            self.0.posted.lock().unwrap().push(message.clone());
+            Some(message)
+        }
+        fn set_card_status(&self, bot_id: &str, message_id: &str, status: PermissionStatus) {
+            self.0.statuses.lock().unwrap().push((message_id.to_string(), status));
+            set_pending_status(&mut self.0.store.lock().unwrap(), bot_id, message_id, status);
+        }
+        fn needs_user(&self, bot_id: &str, card_name: &str) {
+            self.0.needs.lock().unwrap().push((bot_id.to_string(), card_name.to_string()));
         }
     }
 
@@ -564,6 +832,11 @@ mod tests {
                 runs: Runs::default(),
                 changes: AtomicUsize::new(0),
                 _secrets: secrets,
+                posted: Mutex::default(),
+                statuses: Mutex::default(),
+                needs: Mutex::default(),
+                fail_post: AtomicBool::new(false),
+                on_post: Mutex::default(),
             }))
         }
 
@@ -590,7 +863,7 @@ mod tests {
         }
 
         async fn call(&self, grant: &RunGrant, tool: ToolCall) -> Result<String, String> {
-            call(self, grant, tool).await
+            call(self, grant, tool, &CancellationToken::new()).await
         }
 
         fn route_search(&self) {
@@ -608,6 +881,47 @@ mod tests {
             m["id"] = id.into();
             m["payload"]["body"]["data"] = URL_SAFE_NO_PAD.encode(text).into();
             self.fake().route(&format!("/messages/{id}"), 200, &m.to_string());
+        }
+
+        /// Saves a tool's permission (TASK-024).
+        fn set_permission(&self, tool: &str, permission: ToolPermission) {
+            connectors::set_permission(&self.0.store, tool, permission).unwrap();
+        }
+
+        fn posted(&self) -> Vec<Message> {
+            self.0.posted.lock().unwrap().clone()
+        }
+
+        /// The card's status as saved in the store.
+        fn card_status(&self, message_id: &str) -> PermissionStatus {
+            let message = self.0.store.lock().unwrap().messages(BOT).into_iter().find(|m| m.id == message_id).unwrap();
+            match message.body {
+                MessageBody::Permission { status, .. } => status,
+                other => panic!("not a card: {other:?}"),
+            }
+        }
+
+        /// Starts `tool` in its own task, waits for the card it posts, and
+        /// returns the task, the card and its request id.
+        async fn ask(&self, grant: &Arc<RunGrant>, tool: ToolCall) -> (tokio::task::JoinHandle<Result<String, String>>, Message, String) {
+            self.ask_until_gone(grant, tool, CancellationToken::new()).await
+        }
+
+        /// `ask` for a call the CLI gives up on when `gone` is cancelled.
+        async fn ask_until_gone(
+            &self,
+            grant: &Arc<RunGrant>,
+            tool: ToolCall,
+            gone: CancellationToken,
+        ) -> (tokio::task::JoinHandle<Result<String, String>>, Message, String) {
+            let n = self.posted().len();
+            let (d, g) = (self.clone(), grant.clone());
+            let task = tokio::spawn(async move { call(&d, &g, tool, &gone).await });
+            until("the card", || self.posted().len() > n).await;
+            let card = self.posted()[n].clone();
+            let MessageBody::Permission { request_id, .. } = &card.body else { panic!("{card:?}") };
+            let request_id = request_id.clone();
+            (task, card, request_id)
         }
 
         /// What the reader itself gives for this search (the expected answer).
@@ -656,6 +970,31 @@ mod tests {
         assert_eq!(bearer("BEARER abc"), Some("abc"));
         for bad in ["Basic abc", "Bearer", "Bearer ", "Bearer  abc", "Bearer a b", "Bearerabc", ""] {
             assert_eq!(bearer(bad), None, "{bad}");
+        }
+    }
+
+    // U11 (TASK-024): the permission texts, card names and limits.
+    #[test]
+    fn permission_texts_are_exact() {
+        assert_eq!(BLOCKED, "The user blocked this Gmail tool.");
+        assert_eq!(DENIED, "The user denied this.");
+        assert_eq!(NO_ANSWER, "The user didn't answer in time.");
+        assert_eq!(RUN_ENDED, "The run ended before the user answered.");
+        assert_eq!(NO_CARD, "Couldn't ask the user for approval.");
+        assert_eq!(ALL_MAIL, "All mail");
+        assert_eq!(APPROVAL_WAIT, Duration::from_secs(240));
+        assert_eq!(TOOL_TIMEOUT_SECS, 300);
+        let names: Vec<&str> = TOOLS.iter().map(|t| card_name(t)).collect();
+        assert_eq!(names, ["Search Gmail", "Read Gmail thread", "Read an email", "List Gmail labels"]);
+        assert_eq!(card_name("gmail_send_message"), "a Gmail tool");
+        for tool in TOOLS {
+            assert_eq!(default_permission(tool), ToolPermission::Allow, "{tool}");
+        }
+        assert_eq!(default_permission("gmail_send_message"), ToolPermission::Ask, "a future write tool asks");
+        // The README documents every one of them.
+        let readme = include_str!("../../README.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [BLOCKED, DENIED, NO_ANSWER, RUN_ENDED, NO_CARD, ALL_MAIL].into_iter().chain(names) {
+            assert!(readme.contains(text), "README.md lacks {text:?}");
         }
     }
 
@@ -1015,6 +1354,11 @@ mod tests {
             UNAUTHORIZED.to_string(),
             FORBIDDEN.to_string(),
             INSTRUCTIONS.to_string(),
+            BLOCKED.to_string(),
+            DENIED.to_string(),
+            NO_ANSWER.to_string(),
+            RUN_ENDED.to_string(),
+            NO_CARD.to_string(),
         ];
         texts.push(d.call(&off, search("", None, None)).await.unwrap_err());
         d.fake().fail("/threads", 403, &fixture("error-api-disabled.json"), Some(1));
@@ -1028,10 +1372,476 @@ mod tests {
         *d.fake().token.lock().unwrap() = (400, r#"{"error":"invalid_grant"}"#.into());
         texts.push(d.call(&grant, message("m-x")).await.unwrap_err());
         read(&grant, 50);
-        assert_eq!(texts.len(), 12);
+        assert_eq!(texts.len(), 17);
         for text in texts {
             assert!(!text.contains(&secret) && !text.contains(ACCESS) && !text.contains(REFRESH), "{text}");
         }
+    }
+
+    // --- TASK-024: per-tool permissions ----------------------------------
+
+    fn all_tools() -> [ToolCall; 4] {
+        [search("", None, None), thread("t-chain", 0), message("m-one"), ToolCall::Labels]
+    }
+
+    /// The card's fields: (tool, summary, detail, input, status, origin).
+    fn card_fields(card: &Message) -> (String, String, String, Value, PermissionStatus, PermissionOrigin) {
+        match &card.body {
+            MessageBody::Permission { tool, summary, detail, input, questions, status, answers, origin, request_id } => {
+                assert!(request_id.starts_with("kbot-"), "{request_id}");
+                assert!(questions.is_empty() && answers.is_empty());
+                (tool.clone(), summary.clone(), detail.clone(), input.clone(), *status, *origin)
+            }
+            other => panic!("not a card: {other:?}"),
+        }
+    }
+
+    /// Gmail requests for `path` that read the full email (not the subject lookup).
+    fn full_reads(d: &TestDeps, path: &str) -> usize {
+        d.fake().requests(&format!("{ME}{path}")).iter().filter(|r| r.param("format").as_deref() == Some("full")).count()
+    }
+
+    // U2 (AC-2, AC-9)
+    #[tokio::test]
+    async fn blocked_tool_never_runs() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.route_plain("m-one", "Hello from one.");
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        for (i, tool) in all_tools().into_iter().enumerate() {
+            d.set_permission(TOOLS[i], ToolPermission::Block);
+            assert_eq!(d.call(&grant, tool.clone()).await, Err(BLOCKED.to_string()), "{tool:?}");
+            assert_eq!(d.gmail_requests(), 0, "no Gmail request for a blocked tool");
+            assert!(d.posted().is_empty(), "no card for a blocked tool");
+            // The other tools still run.
+            let other = all_tools().into_iter().nth((i + 3) % 4).unwrap();
+            let before = d.gmail_requests();
+            assert!(d.call(&grant, other).await.is_ok());
+            assert!(d.gmail_requests() > before);
+            d.set_permission(TOOLS[i], ToolPermission::Allow);
+            assert!(d.call(&grant, tool).await.is_ok());
+            let reset = d.gmail_requests();
+            d.fake().log.lock().unwrap().clear();
+            assert!(reset > 0);
+        }
+        for tool in TOOLS {
+            d.set_permission(tool, ToolPermission::Block);
+        }
+        // Gmail off and disconnected answer before Blocked.
+        let (_, off) = d.run("bot-off", RunKind::Chat);
+        assert_eq!(d.call(&off, thread("t-chain", 0)).await, Err(OFF.to_string()));
+        // Blocked answers before the Limit.
+        let (_, full) = d.run(BOT, RunKind::Chat);
+        read(&full, 50);
+        assert_eq!(d.call(&full, thread("t-chain", 0)).await, Err(BLOCKED.to_string()));
+        assert_eq!(d.call(&full, message("m-one")).await, Err(BLOCKED.to_string()));
+        d.0.store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+        for tool in all_tools() {
+            assert_eq!(d.call(&grant, tool).await, Err(DISCONNECTED.to_string()));
+        }
+        assert_eq!(d.gmail_requests(), 0);
+        assert!(d.posted().is_empty());
+    }
+
+    // U3 (AC-1)
+    #[tokio::test]
+    async fn ask_approve_runs_tool() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.route_plain("m-one", "Hello from one.");
+        // The answers with Always allow, from a run of their own.
+        let (_, plain) = d.run(BOT, RunKind::Chat);
+        let thread_answer = d.call(&plain, thread("t-chain", 0)).await.unwrap();
+        let message_answer = d.call(&plain, message("m-one")).await.unwrap();
+        let labels_answer = d.call(&plain, ToolCall::Labels).await.unwrap();
+        for tool in TOOLS {
+            d.set_permission(tool, ToolPermission::Ask);
+        }
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+
+        // Get thread: the card shows the subject; only the subject lookup is made.
+        let full_before = full_reads(&d, "/threads/t-chain");
+        let lookups_before = d.fake().requests(&format!("{ME}/threads/t-chain")).len();
+        let (task, card, request_id) = d.ask(&grant, thread("t-chain", 0)).await;
+        assert_eq!(
+            card_fields(&card),
+            (
+                "Read Gmail thread".into(),
+                "Q4 numbers".into(),
+                String::new(),
+                json!({"thread_id": "t-chain", "offset": 0}),
+                PermissionStatus::Pending,
+                PermissionOrigin::Kbot
+            )
+        );
+        let lookups = d.fake().requests(&format!("{ME}/threads/t-chain"));
+        assert_eq!(lookups.len(), lookups_before + 1);
+        let lookup = lookups.last().unwrap();
+        assert_eq!(lookup.param("format").as_deref(), Some("metadata"));
+        assert_eq!(lookup.param("metadataHeaders").as_deref(), Some("Subject"));
+        assert_eq!(lookup.param("fields").as_deref(), Some("messages(internalDate,payload/headers)"));
+        assert_eq!(full_reads(&d, "/threads/t-chain"), full_before);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished(), "waits for the answer");
+        assert_eq!(grant.used(), 0);
+        assert!(d.0.runs.answer(BOT, &request_id, true));
+        assert_eq!(task.await.unwrap(), Ok(thread_answer));
+        assert_eq!(grant.used(), 4);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), full_before + 1);
+
+        // Get message: the email's subject.
+        let (task, card, request_id) = d.ask(&grant, message("m-one")).await;
+        let (tool, summary, detail, input, ..) = card_fields(&card);
+        assert_eq!((tool.as_str(), summary.as_str(), detail.as_str()), ("Read an email", "Q4 report", ""));
+        assert_eq!(input, json!({"message_id": "m-one"}));
+        let lookup = d.fake().requests(&format!("{ME}/messages/m-one")).pop().unwrap();
+        assert_eq!(lookup.param("format").as_deref(), Some("metadata"));
+        assert_eq!(lookup.param("fields").as_deref(), Some("payload/headers"));
+        assert!(grant.resolve(&request_id, true));
+        assert_eq!(task.await.unwrap(), Ok(message_answer));
+        assert_eq!(grant.used(), 5);
+
+        // Search: no Gmail request before the answer; the box shows the search text.
+        let before = d.gmail_requests();
+        let (task, card, request_id) = d.ask(&grant, search(" from:alice is:unread ", Some(2), None)).await;
+        let (tool, summary, detail, input, ..) = card_fields(&card);
+        assert_eq!((tool.as_str(), summary.as_str(), detail.as_str()), ("Search Gmail", "", "from:alice is:unread"));
+        assert_eq!(input, json!({"query": " from:alice is:unread ", "max": 2, "page_token": null}));
+        assert_eq!(d.gmail_requests(), before);
+        assert!(grant.resolve(&request_id, true));
+        let answer = task.await.unwrap().unwrap();
+        assert_eq!(answer, d.reader_search(" from:alice is:unread ", 2, None).await);
+        // Empty search text: "All mail".
+        for query in ["", "   "] {
+            let (task, card, request_id) = d.ask(&grant, search(query, None, Some("page-2"))).await;
+            let (_, _, detail, input, ..) = card_fields(&card);
+            assert_eq!(detail, ALL_MAIL);
+            assert_eq!(input, json!({"query": query, "max": null, "page_token": "page-2"}));
+            assert!(grant.resolve(&request_id, true));
+            assert!(task.await.unwrap().is_ok());
+        }
+
+        // List labels: nothing but the name, no request before the answer.
+        let before = d.gmail_requests();
+        let (task, card, request_id) = d.ask(&grant, ToolCall::Labels).await;
+        let (tool, summary, detail, input, ..) = card_fields(&card);
+        assert_eq!((tool.as_str(), summary.as_str(), detail.as_str(), input), ("List Gmail labels", "", "", json!({})));
+        assert_eq!(d.gmail_requests(), before);
+        assert!(grant.resolve(&request_id, true));
+        assert_eq!(task.await.unwrap(), Ok(labels_answer));
+
+        // Every card of the run was remembered for its end; none needed the user elsewhere.
+        assert_eq!(grant.close().len(), 6);
+        assert!(d.0.needs.lock().unwrap().is_empty(), "a chat run doesn't mark unread or notify");
+        assert!(d.0.statuses.lock().unwrap().is_empty());
+    }
+
+    // U4 (AC-3, AC-4)
+    #[tokio::test]
+    async fn ask_deny_and_run_end() {
+        let d = TestDeps::new().await;
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        // Deny: the tool never runs.
+        let (task, first, request_id) = d.ask(&grant, thread("t-chain", 0)).await;
+        assert!(d.0.runs.answer(BOT, &request_id, false));
+        assert_eq!(task.await.unwrap(), Err(DENIED.to_string()));
+        assert_eq!(grant.used(), 0);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        // Answered once: a second answer finds no waiter.
+        assert!(!d.0.runs.answer(BOT, &request_id, true));
+        // The run ends while a card waits.
+        let (task, second, _) = d.ask(&grant, thread("t-chain", 0)).await;
+        assert_eq!(grant.close(), vec![first.id.clone(), second.id.clone()]);
+        assert_eq!(task.await.unwrap(), Err(RUN_ENDED.to_string()));
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        // A call after the end: no card.
+        assert_eq!(d.call(&grant, thread("t-chain", 0)).await, Err(RUN_ENDED.to_string()));
+        assert_eq!(d.posted().len(), 2);
+        assert!(grant.close().is_empty(), "close is idempotent");
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+    }
+
+    // U5 (AC-5)
+    #[tokio::test]
+    async fn ask_times_out() {
+        let d = TestDeps::new().await;
+        d.set_permission("gmail_list_labels", ToolPermission::Ask);
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        let (task, card, request_id) = d.ask(&grant, ToolCall::Labels).await;
+        // The wait started a few real milliseconds before the clock stops.
+        tokio::time::pause();
+        tokio::time::advance(APPROVAL_WAIT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "still waiting a second before the limit");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(task.await.unwrap(), Err(NO_ANSWER.to_string()));
+        tokio::time::resume();
+        assert_eq!(*d.0.statuses.lock().unwrap(), vec![(card.id.clone(), PermissionStatus::TimedOut)]);
+        assert_eq!(d.card_status(&card.id), PermissionStatus::TimedOut);
+        // A click after that finds no waiter.
+        assert!(!grant.resolve(&request_id, true));
+        assert!(!d.0.runs.answer(BOT, &request_id, true));
+        assert_eq!(d.gmail_requests(), 0);
+
+        // The call's future is dropped (the CLI hung up): the waiter is forgotten.
+        let (task, card, request_id) = d.ask(&grant, ToolCall::Labels).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!grant.resolve(&request_id, true));
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Pending, "expired at the run's end or on a click");
+        assert!(grant.close().contains(&card.id));
+    }
+
+    /// Approve or Deny clicked on a Kbot card, through the command's logic.
+    fn click(d: &TestDeps, message_id: &str, allow: bool) -> Result<bool, String> {
+        let answer = if allow { crate::models::PermissionAnswer::Allow } else { crate::models::PermissionAnswer::Deny };
+        let mut store = d.0.store.lock().unwrap();
+        crate::commands::answer_card(&mut store, &d.0.runs, BOT, message_id, answer).map(|(_, sent)| sent)
+    }
+
+    // Step 5 fix r1 (E2E r1, Minor): the CLI gives up on a call while its
+    // card waits. The card ends Not answered in time; Approve or Deny then
+    // makes no Gmail request.
+    #[tokio::test]
+    async fn ask_cli_gone() {
+        let d = TestDeps::new().await;
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        let gone = CancellationToken::new();
+        let (task, card, request_id) = d.ask_until_gone(&grant, thread("t-chain", 0), gone.clone()).await;
+        let requests = d.gmail_requests();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished(), "waits for the answer");
+        gone.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends at once, not after APPROVAL_WAIT");
+        assert_eq!(ended.unwrap(), Err(NO_ANSWER.to_string()));
+        assert_eq!(*d.0.statuses.lock().unwrap(), vec![(card.id.clone(), PermissionStatus::TimedOut)]);
+        assert_eq!(d.card_status(&card.id), PermissionStatus::TimedOut);
+        for allow in [true, false] {
+            assert!(!d.0.runs.answer(BOT, &request_id, allow), "nobody waits");
+            assert_eq!(click(&d, &card.id, allow), Err(crate::commands::ALREADY_ANSWERED.to_string()));
+        }
+        assert_eq!(d.card_status(&card.id), PermissionStatus::TimedOut);
+        assert_eq!(d.gmail_requests(), requests, "no Gmail request after the CLI gave up");
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        assert_eq!(grant.used(), 0);
+
+        // A click racing the hang-up (the waiter already forgotten, the card
+        // still pending) shows it expired and reads nothing.
+        let (task, card, request_id) = d.ask(&grant, thread("t-chain", 0)).await;
+        grant.forget(&request_id);
+        assert_eq!(click(&d, &card.id, true), Ok(false));
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Expired);
+        task.abort();
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+
+        // Gone before the card would be posted: no card, no read.
+        let n = d.posted().len();
+        let gone = CancellationToken::new();
+        gone.cancel();
+        assert_eq!(call(&d, &grant, thread("t-chain", 0), &gone).await, Err(NO_ANSWER.to_string()));
+        assert_eq!(d.posted().len(), n);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        assert_eq!(grant.used(), 0);
+    }
+
+    // Step 5 fix r2 (E2E r2, BUG-2): Stop marks the run as stopping, then
+    // kills the CLI, which hangs up on the call. The card stays Pending for
+    // the run's end, which expires it ("the run ended"), not Not answered
+    // in time.
+    #[tokio::test]
+    async fn ask_stop_then_cli_gone() {
+        let d = TestDeps::new().await;
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let (secret, hash) = d.0.runs.register(BOT, RunKind::Chat);
+        let grant = d.0.runs.grant(&secret).unwrap();
+        d.0.runs.mark_running(BOT, 0);
+        let gone = CancellationToken::new();
+        let (task, card, request_id) = d.ask_until_gone(&grant, thread("t-chain", 0), gone.clone()).await;
+        assert!(!grant.is_ending());
+        // Stop: the grant is marked first, then the kill drops the request.
+        assert!(d.0.runs.cancel(BOT));
+        assert!(grant.is_ending());
+        gone.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends at once");
+        assert_eq!(ended.unwrap(), Err(RUN_ENDED.to_string()));
+        assert!(d.0.statuses.lock().unwrap().is_empty(), "not Not answered in time");
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Pending);
+        assert!(!d.0.runs.answer(BOT, &request_id, true), "nobody waits");
+        // The ticket is dropped: the run's end expires the card.
+        let cards = d.0.runs.release(&hash).unwrap().close();
+        assert_eq!(cards, vec![card.id.clone()]);
+        let expired = crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Expired);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        assert_eq!(grant.used(), 0);
+    }
+
+    // Step 5 fix r2: the run ends (its grant closed) and the CLI hangs up
+    // before the waiting call wakes; the card still ends Expired.
+    #[tokio::test]
+    async fn ask_run_ended_then_cli_gone() {
+        let d = TestDeps::new().await;
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let (secret, hash) = d.0.runs.register(BOT, RunKind::Chat);
+        let grant = d.0.runs.grant(&secret).unwrap();
+        let gone = CancellationToken::new();
+        let (task, card, _) = d.ask_until_gone(&grant, thread("t-chain", 0), gone.clone()).await;
+        let cards = d.0.runs.release(&hash).unwrap().close();
+        gone.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends at once");
+        assert_eq!(ended.unwrap(), Err(RUN_ENDED.to_string()));
+        assert!(d.0.statuses.lock().unwrap().is_empty());
+        crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Expired);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+    }
+
+    // Step 7 fix r1 (code review r1, Critical): the run ends (the ticket
+    // releases and closes the grant, then expires the cards it knew of)
+    // after the call started waiting but before its card was registered.
+    // The card still ends Expired, and nothing is read.
+    #[tokio::test]
+    async fn ask_run_ended_while_posting_card() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.set_permission("gmail_list_labels", ToolPermission::Ask);
+        let (secret, hash) = d.0.runs.register(BOT, RunKind::Chat);
+        let grant = d.0.runs.grant(&secret).unwrap();
+        let teardown = {
+            let d = d.clone();
+            move || {
+                let cards = d.0.runs.release(&hash).unwrap().close();
+                assert!(cards.is_empty(), "the new card is not registered yet");
+                crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
+            }
+        };
+        *d.0.on_post.lock().unwrap() = Some(Box::new(teardown));
+        let ended = tokio::time::timeout(Duration::from_secs(5), d.call(&grant, ToolCall::Labels)).await.expect("ends at once");
+        assert_eq!(ended, Err(RUN_ENDED.to_string()));
+        let posted = d.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(d.card_status(&posted[0].id), PermissionStatus::Expired);
+        assert_eq!(*d.0.statuses.lock().unwrap(), vec![(posted[0].id.clone(), PermissionStatus::Expired)]);
+        assert!(grant.close().is_empty(), "never handed out late");
+        assert!(d.0.needs.lock().unwrap().is_empty());
+        assert_eq!(d.gmail_requests(), 0);
+    }
+
+    // U6
+    #[tokio::test]
+    async fn ask_edges() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        for tool in TOOLS {
+            d.set_permission(tool, ToolPermission::Ask);
+        }
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        // At the Limit: the Limit text, no card, no request.
+        let (_, full) = d.run(BOT, RunKind::Chat);
+        read(&full, 50);
+        assert_eq!(d.call(&full, thread("t-chain", 0)).await, Err(limit_reached(50)));
+        assert_eq!(d.call(&full, message("m-one")).await, Err(limit_reached(50)));
+        assert_eq!(d.gmail_requests(), 0);
+        // The subject lookup fails: the reader's text, no card.
+        d.fake().fail("/threads/t-gone", 404, crate::gmail_fake::NOT_FOUND_BODY, None);
+        assert_eq!(d.call(&grant, thread("t-gone", 0)).await, Err("Gmail has no email or thread with id t-gone.".to_string()));
+        assert_eq!(d.call(&grant, message("../profile")).await, Err("Gmail has no email or thread with id ../profile.".to_string()));
+        assert!(d.posted().is_empty());
+        // Gmail turned off during the wait, then Approve: Gmail off wins.
+        let (task, _, request_id) = d.ask(&grant, thread("t-chain", 0)).await;
+        d.set_gmail(BOT, false);
+        assert!(grant.resolve(&request_id, true));
+        assert_eq!(task.await.unwrap(), Err(OFF.to_string()));
+        d.set_gmail(BOT, true);
+        // Disconnected during the wait.
+        let (task, _, request_id) = d.ask(&grant, thread("t-chain", 0)).await;
+        d.0.store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+        assert!(grant.resolve(&request_id, true));
+        assert_eq!(task.await.unwrap(), Err(DISCONNECTED.to_string()));
+        d.0.store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Connected).unwrap();
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        assert_eq!(grant.used(), 0);
+        // Two asks at once: two cards, each answered on its own.
+        let (a, card_a, id_a) = d.ask(&grant, search("first", None, None)).await;
+        let (b, card_b, id_b) = d.ask(&grant, ToolCall::Labels).await;
+        assert_ne!(id_a, id_b);
+        assert_ne!(card_a.id, card_b.id);
+        assert!(grant.resolve(&id_b, true));
+        assert!(b.await.unwrap().is_ok());
+        assert!(!a.is_finished());
+        assert!(grant.resolve(&id_a, false));
+        assert_eq!(a.await.unwrap(), Err(DENIED.to_string()));
+        // A change applies to the next call.
+        let posted = d.posted().len();
+        d.set_permission("gmail_list_labels", ToolPermission::Allow);
+        assert!(d.call(&grant, ToolCall::Labels).await.is_ok());
+        d.set_permission("gmail_list_labels", ToolPermission::Block);
+        assert_eq!(d.call(&grant, ToolCall::Labels).await, Err(BLOCKED.to_string()));
+        assert_eq!(d.posted().len(), posted);
+        // A job run waits for the user: unread + notification, once per card.
+        assert!(d.0.needs.lock().unwrap().is_empty());
+        let (_, job) = d.run(BOT, RunKind::Job);
+        let (task, _, request_id) = d.ask(&job, thread("t-chain", 0)).await;
+        assert_eq!(*d.0.needs.lock().unwrap(), vec![(BOT.to_string(), "Read Gmail thread".to_string())]);
+        assert!(job.resolve(&request_id, true));
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(job.used(), 4);
+        // The card can't be saved: no wait, the bot is told.
+        d.0.fail_post.store(true, Ordering::SeqCst);
+        assert_eq!(d.call(&grant, search("", None, None)).await, Err(NO_CARD.to_string()));
+        d.0.fail_post.store(false, Ordering::SeqCst);
+        // A database error reading the permissions fails the call (never skips Ask).
+        d.0.store.lock().unwrap().execute_batch_for_test("ALTER TABLE connectors RENAME COLUMN permissions TO perms").unwrap();
+        let err = d.call(&grant, ToolCall::Labels).await.unwrap_err();
+        assert!(err.contains("permissions"), "{err}");
+    }
+
+    // U6: the run's end expires only the cards still pending.
+    #[tokio::test]
+    async fn run_end_expires_pending_cards() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.set_permission("gmail_list_labels", ToolPermission::Ask);
+        let (_, grant) = d.run(BOT, RunKind::Chat);
+        let (approved, card_a, id_a) = d.ask(&grant, ToolCall::Labels).await;
+        let (_waiting, card_b, _) = d.ask(&grant, ToolCall::Labels).await;
+        // Card A was answered through `answer_card`, as the UI does.
+        {
+            let mut store = d.0.store.lock().unwrap();
+            let (message, sent) =
+                crate::commands::answer_card(&mut store, &d.0.runs, BOT, &card_a.id, crate::models::PermissionAnswer::Allow).unwrap();
+            assert!(sent);
+            assert_eq!(card_fields(&message).4, PermissionStatus::Approved);
+        }
+        assert!(approved.await.unwrap().is_ok());
+        assert!(!grant.resolve(&id_a, true));
+        let cards = grant.close();
+        assert_eq!(cards, vec![card_a.id.clone(), card_b.id.clone()]);
+        let mut ids = cards.clone();
+        ids.push("no-such-message".into());
+        let expired = crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &ids);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, card_b.id);
+        assert_eq!(d.card_status(&card_a.id), PermissionStatus::Approved);
+        assert_eq!(d.card_status(&card_b.id), PermissionStatus::Expired);
+        // A second pass changes nothing.
+        assert!(crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &ids).is_empty());
+        // A late click: Expired stays, the UI gets today's expiry error.
+        let mut store = d.0.store.lock().unwrap();
+        assert_eq!(
+            crate::commands::answer_card(&mut store, &d.0.runs, BOT, &card_b.id, crate::models::PermissionAnswer::Allow).unwrap_err(),
+            "This was already answered."
+        );
     }
 
     // --- Over HTTP ------------------------------------------------------
@@ -1232,5 +2042,71 @@ mod tests {
         assert!(answer["error"]["code"].is_i64(), "{answer}");
         assert!(answer.get("result").is_none(), "{answer}");
         assert_eq!(h.d.gmail_requests(), before);
+    }
+
+    // TASK-024 over HTTP: Blocked is a tool error; Needs approval holds the
+    // `tools/call` request open until the answer.
+    #[tokio::test]
+    async fn http_permissions() {
+        let h = Http::start().await;
+        h.d.route_search();
+        let (secret, _) = h.d.run(BOT, RunKind::Chat);
+        let (_, _, version) = h.initialize(&secret).await;
+        h.d.set_permission("gmail_search_threads", ToolPermission::Block);
+        let answer = h.tool(&secret, &version, "gmail_search_threads", json!({"query": ""})).await;
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert_eq!(answer["result"]["content"][0]["text"], BLOCKED);
+        assert_eq!(h.d.gmail_requests(), 0);
+        h.d.set_permission("gmail_list_labels", ToolPermission::Ask);
+        for allow in [true, false] {
+            let n = h.d.posted().len();
+            let (answer, ()) = tokio::join!(h.tool(&secret, &version, "gmail_list_labels", json!({})), async {
+                until("the card", || h.d.posted().len() > n).await;
+                let MessageBody::Permission { request_id, .. } = h.d.posted()[n].body.clone() else { panic!() };
+                assert!(h.d.0.runs.answer(BOT, &request_id, allow));
+            });
+            assert_eq!(answer["result"]["isError"], !allow, "{answer}");
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            match allow {
+                true => assert!(text.starts_with(LABELS_HEADER), "{text}"),
+                false => assert_eq!(text, DENIED),
+            }
+        }
+    }
+
+    // Step 5 fix r1 (E2E r1, Minor): the CLI hangs up on a call held by a
+    // card (its own tool timeout, as Claude Code did at ~60 s). The card ends
+    // Not answered in time, and an Approve then reads nothing.
+    #[tokio::test]
+    async fn http_cli_hangs_up() {
+        let h = Http::start().await;
+        h.d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        let (secret, _) = h.d.run(BOT, RunKind::Chat);
+        let (_, _, version) = h.initialize(&secret).await;
+        h.d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let body = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "gmail_get_thread", "arguments": {"thread_id": "t-chain"}}});
+        let send = h.post(&h.url, Some(&format!("Bearer {secret}"))).header("MCP-Protocol-Version", &version).body(body.to_string()).send();
+        let pending = tokio::spawn(send);
+        until("the card", || !h.d.posted().is_empty()).await;
+        let card = h.d.posted()[0].clone();
+        let MessageBody::Permission { request_id, .. } = card.body.clone() else { panic!("{card:?}") };
+        assert_eq!(h.d.card_status(&card.id), PermissionStatus::Pending);
+        // The CLI gives up: its HTTP request is dropped.
+        pending.abort();
+        until("the card to time out", || h.d.card_status(&card.id) == PermissionStatus::TimedOut).await;
+        assert!(!h.d.0.runs.answer(BOT, &request_id, true), "nobody waits");
+        assert_eq!(click(&h.d, &card.id, true), Err(crate::commands::ALREADY_ANSWERED.to_string()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(full_reads(&h.d, "/threads/t-chain"), 0, "no Gmail read for a call nobody waits on");
+
+        // A call the CLI keeps waiting on still works.
+        let (answer, ()) = tokio::join!(h.tool(&secret, &version, "gmail_get_thread", json!({"thread_id": "t-chain"})), async {
+            until("the second card", || h.d.posted().len() > 1).await;
+            let MessageBody::Permission { request_id, .. } = h.d.posted()[1].body.clone() else { panic!() };
+            assert!(h.d.0.runs.answer(BOT, &request_id, true));
+        });
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        assert_eq!(full_reads(&h.d, "/threads/t-chain"), 1);
     }
 }

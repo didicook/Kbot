@@ -1,6 +1,8 @@
 // `permission` messages: Claude Code asks before using a tool, or asks the user
-// something with AskUserQuestion. Answered once with `answer_permission`; the
-// run waits until then. Rust locks the card by setting `status`.
+// something with AskUserQuestion; or Kbot's Gmail tools ask before a tool set
+// to Needs approval (TASK-024, `origin: "kbot"`). Answered once with
+// `answer_permission`; the run waits until then. Rust locks the card by
+// setting `status`.
 
 import { useState } from "react";
 import { backend, errorText } from "../../lib/api";
@@ -30,7 +32,7 @@ export function PermissionCard({ botId, message }: { botId: string; message: Per
     <div
       data-testid="permission-card"
       className={`flex w-[420px] max-w-full flex-col gap-2.5 rounded-2xl bg-bubble p-3 ${
-        message.status === "expired" ? "opacity-60" : ""
+        message.status === "expired" || message.status === "timedOut" ? "opacity-60" : ""
       }`}
     >
       {asking ? (
@@ -78,6 +80,8 @@ const STATUS = {
   denied: "Denied",
   answered: "Answered",
   expired: "Not answered in time: the run ended.",
+  /** Kbot's Gmail tools stopped waiting (TASK-024 A5). */
+  timedOut: "Not answered in time.",
 } as const;
 
 /** AskUserQuestion: one block of options per question. A single

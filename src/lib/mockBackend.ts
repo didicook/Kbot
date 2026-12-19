@@ -67,6 +67,13 @@
 // none, client or reconnect) its next message or Run now first posts
 // "Gmail is off: connect it again in Kbot Settings › Connectors." once, like
 // `agent::GmailNotices` (again after Gmail worked or the switch changed).
+// Gmail permissions (TASK-024): the Permissions tab reads and saves an
+// in-memory map like `connectors.permissions` (every tool Always allow
+// until changed). `setGmailPermission` rejects "Import your Google client
+// first." with no client and "Unknown Gmail tool: {tool}" for a tool that
+// isn't a row. The map survives import, disconnect and reconnect; Remove
+// resets it, like deleting the row. The mock has no Gmail tools server, so
+// it never shows a Gmail approval card.
 
 import type { Backend } from "./api";
 import {
@@ -103,6 +110,7 @@ import {
   TIMED_OUT,
 } from "./connectors";
 import { HELP_URLS, isHelpTopic, UNKNOWN_HELP_TOPIC } from "./connectorsView";
+import { isGmailTool, unknownTool, withDefaults } from "./gmailPermissions";
 import {
   type AgentConfig,
   type AgentFile,
@@ -117,6 +125,7 @@ import {
   type CodexStatus,
   type Connector,
   type ConnectResult,
+  type ToolPermission,
   dateSchedule,
   exportFileName,
   type Imported,
@@ -1433,6 +1442,8 @@ function startGmail(mode: string | null): Connector | null {
 }
 
 let gmail: Connector | null = startGmail(query.get("gmail"));
+/** `connectors.permissions` (TASK-024): only what was changed is saved. */
+let gmailPermissionsSaved: Record<string, ToolPermission> = {};
 
 /** Rust `agent::GMAIL_DISCONNECTED_LINE` (TASK-023 A4). */
 const GMAIL_DISCONNECTED_LINE = "Gmail is off: connect it again in Kbot Settings › Connectors.";
@@ -2274,11 +2285,19 @@ export const mockBackend: Backend = {
   removeGoogleClient: async () => {
     stopWaitingConnect();
     gmail = null;
+    gmailPermissionsSaved = {};
     emitConnectors();
   },
   onConnectors: (cb) => {
     connectorListeners.add(cb);
     return () => connectorListeners.delete(cb);
+  },
+  gmailPermissions: async () => withDefaults(gmailPermissionsSaved),
+  setGmailPermission: async (tool, permission) => {
+    if (!isGmailTool(tool)) throw new Error(unknownTool(tool));
+    if (!gmail) throw new Error(NO_CLIENT);
+    gmailPermissionsSaved = withDefaults({ ...gmailPermissionsSaved, [tool]: permission });
+    return { ...gmailPermissionsSaved };
   },
 };
 

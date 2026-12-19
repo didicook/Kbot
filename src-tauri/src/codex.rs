@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 
 use crate::claude::{Event, Exit, RunSpec, Session, Tools};
 use crate::events;
-use crate::mcp_server::{SERVER_NAME, TOKEN_ENV};
+use crate::mcp_server::{SERVER_NAME, TOKEN_ENV, TOOL_TIMEOUT_SECS};
 use crate::AppState;
 
 const STATUS_TTL: Duration = Duration::from_secs(10 * 60);
@@ -330,14 +330,20 @@ pub fn args(spec: &RunSpec, schema_file: Option<&Path>) -> Vec<String> {
     // whole Codex setup instead. Kbot's Gmail server (TASK-023) replaces the
     // empty table when isolated, or is added to the user's own with dotted
     // keys; its secret is only in the `KBOT_MCP_TOKEN` variable (`command`).
+    // Its per-call timeout is raised so a Gmail tool waiting for the user's
+    // approval isn't cut off by Codex's 60 s default (TASK-024 B7).
     let url = spec.mcp.as_ref().map(|s| Value::String(s.url.clone()).to_string());
     let env = Value::String(TOKEN_ENV.into()).to_string();
     match (spec.extended_tools, &url) {
         (false, None) => config("mcp_servers", "{}".into()),
-        (false, Some(url)) => config("mcp_servers", format!("{{{SERVER_NAME}={{url={url},bearer_token_env_var={env}}}}}")),
+        (false, Some(url)) => {
+            let server = format!("url={url},bearer_token_env_var={env},tool_timeout_sec={TOOL_TIMEOUT_SECS}");
+            config("mcp_servers", format!("{{{SERVER_NAME}={{{server}}}}}"))
+        }
         (true, Some(url)) => {
             config(&format!("mcp_servers.{SERVER_NAME}.url"), url.clone());
             config(&format!("mcp_servers.{SERVER_NAME}.bearer_token_env_var"), env);
+            config(&format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec"), TOOL_TIMEOUT_SECS.to_string());
         }
         (true, None) => {}
     }
@@ -673,7 +679,7 @@ model = "not-top-level"
 
     /// TASK-023 U4: Kbot's Gmail server replaces `mcp_servers={}` when
     /// isolated and is added with dotted keys on the user's own setup; the
-    /// secret is in no argument.
+    /// secret is in no argument. TASK-024 U9: both carry `tool_timeout_sec=300`.
     #[test]
     fn args_pass_kbot_gmail_server() {
         use crate::claude::McpServer;
@@ -686,7 +692,7 @@ model = "not-top-level"
         let joined = with.join("|");
         assert!(
             joined.contains(
-                r#"|-c|mcp_servers={kbot_gmail={url="http://127.0.0.1:5/mcp",bearer_token_env_var="KBOT_MCP_TOKEN"}}|-c|plugins={}|-c|notify=[]|"#
+                r#"|-c|mcp_servers={kbot_gmail={url="http://127.0.0.1:5/mcp",bearer_token_env_var="KBOT_MCP_TOKEN",tool_timeout_sec=300}}|-c|plugins={}|-c|notify=[]|"#
             ),
             "{joined}"
         );
@@ -710,7 +716,7 @@ model = "not-top-level"
         let joined = with.join("|");
         assert!(
             joined.contains(
-                r#"|-c|mcp_servers.kbot_gmail.url="http://127.0.0.1:5/mcp"|-c|mcp_servers.kbot_gmail.bearer_token_env_var="KBOT_MCP_TOKEN"|"#
+                r#"|-c|mcp_servers.kbot_gmail.url="http://127.0.0.1:5/mcp"|-c|mcp_servers.kbot_gmail.bearer_token_env_var="KBOT_MCP_TOKEN"|-c|mcp_servers.kbot_gmail.tool_timeout_sec=300|"#
             ),
             "{joined}"
         );
@@ -718,10 +724,10 @@ model = "not-top-level"
         assert!(!joined.contains("plugins={}") && !joined.contains("notify=[]"));
         assert!(joined.ends_with("|resume|t1|-"));
         assert!(!joined.contains("s3cr3t"), "the secret is only in the environment");
-        // Without the two pairs it is the Gmail-off arguments.
+        // Without the three pairs it is the Gmail-off arguments.
         let mut rest = with.clone();
         let at = rest.iter().position(|a| a.starts_with("mcp_servers.kbot_gmail.url=")).unwrap() - 1;
-        rest.drain(at..at + 4);
+        rest.drain(at..at + 6);
         assert_eq!(rest, without(&spec));
         assert!(!without(&spec).join("|").contains("mcp_servers"));
     }
@@ -743,6 +749,11 @@ model = "not-top-level"
         assert_eq!(env_of(&command(bin, &user, Some("s3cr3t"))), Some(Some("s3cr3t".into())), "the spec's value wins");
         assert_eq!(env_of(&command(bin, &[], None)), Some(None), "removed without a server");
         assert_eq!(env_of(&command(bin, &user, None)), Some(None), "removed without a server");
+        // TASK-024 Step 5 fix r1: Claude Code's `MCP_TOOL_TIMEOUT` is never set
+        // on Codex (it has `tool_timeout_sec`).
+        for token in [Some("s3cr3t"), None] {
+            assert!(!command(bin, &[], token).as_std().get_envs().any(|(k, _)| k == OsStr::new("MCP_TOOL_TIMEOUT")));
+        }
     }
 
     /// Output of a real `codex exec --json` run on a local model that reads a file.

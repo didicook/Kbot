@@ -881,6 +881,11 @@ pub enum MessageBody {
         /// Picked option labels by question (comma-separated if several).
         #[serde(default)]
         answers: BTreeMap<String, String>,
+        /// Who asked: the CLI (answered through its stdin) or Kbot's own
+        /// Gmail tools server (answered to the waiting tool call, TASK-024).
+        /// Cards saved before TASK-024 have none and are the CLI's.
+        #[serde(default)]
+        origin: PermissionOrigin,
     },
     /// In a member's chat: a brief or review from its team's orchestrator.
     Brief {
@@ -929,6 +934,33 @@ pub enum PermissionStatus {
     Answered,
     /// The run ended (finished, stopped or the app quit) before an answer.
     Expired,
+    /// Kbot's Gmail tools stopped waiting for an answer (TASK-024 A5).
+    #[serde(rename = "timedOut")]
+    TimedOut,
+}
+
+/// Who made a `Permission` card (TASK-024 P6).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionOrigin {
+    /// Claude Code asked; the answer goes to its stdin.
+    #[default]
+    Cli,
+    /// Kbot's Gmail tools server asked; the answer goes to the waiting call.
+    Kbot,
+}
+
+/// What bots may do with one Gmail tool (TASK-024), saved app-wide in
+/// `connectors.permissions`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolPermission {
+    /// Always allow: runs without asking.
+    Allow,
+    /// Needs approval: a card in the bot's chat first.
+    Ask,
+    /// Blocked: never runs.
+    Block,
 }
 
 /// Answer to a `Permission` card, sent with `answer_permission`.
@@ -1231,6 +1263,39 @@ pub struct ConnectResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TASK-024 U10: the new card status and origin, and tool permissions.
+    #[test]
+    fn permission_serde() {
+        assert_eq!(serde_json::to_string(&PermissionStatus::TimedOut).unwrap(), r#""timedOut""#);
+        assert_eq!(serde_json::from_str::<PermissionStatus>(r#""timedOut""#).unwrap(), PermissionStatus::TimedOut);
+        assert_eq!(serde_json::to_string(&PermissionStatus::Expired).unwrap(), r#""expired""#);
+        for (p, text) in [(ToolPermission::Allow, "allow"), (ToolPermission::Ask, "ask"), (ToolPermission::Block, "block")] {
+            assert_eq!(serde_json::to_string(&p).unwrap(), format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<ToolPermission>(&format!("\"{text}\"")).unwrap(), p);
+        }
+        assert!(serde_json::from_str::<ToolPermission>(r#""Allow""#).is_err());
+        // A card saved before TASK-024 has no origin: Claude Code's.
+        let old = r#"{"type":"permission","request_id":"r1","tool":"Bash","summary":"","detail":"ls","input":{},"status":"pending"}"#;
+        let MessageBody::Permission { origin, status, .. } = serde_json::from_str::<MessageBody>(old).unwrap() else { panic!() };
+        assert_eq!((origin, status), (PermissionOrigin::Cli, PermissionStatus::Pending));
+        let card = MessageBody::Permission {
+            request_id: "kbot-1".into(),
+            tool: "Read Gmail thread".into(),
+            summary: "Q4 numbers".into(),
+            detail: String::new(),
+            input: serde_json::json!({"thread_id": "t1", "offset": 0}),
+            questions: Vec::new(),
+            status: PermissionStatus::TimedOut,
+            answers: BTreeMap::new(),
+            origin: PermissionOrigin::Kbot,
+        };
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["origin"], "kbot");
+        assert_eq!(json["status"], "timedOut");
+        assert_eq!(serde_json::to_value(serde_json::from_value::<MessageBody>(json.clone()).unwrap()).unwrap(), json);
+        assert_eq!(serde_json::to_value(PermissionOrigin::Cli).unwrap(), "cli");
+    }
 
     /// TASK-021 U1: the feed's JSON shape, and configs saved before it.
     #[test]

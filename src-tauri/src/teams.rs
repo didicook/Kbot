@@ -453,14 +453,13 @@ async fn run_task(
     if let Some(brief) = brief {
         agent::post(&app, &member_id, brief);
     }
-    let cancel = ticket.cancel.clone();
     let turn = agent::run_turn(&app, &ticket, Trigger::Task(prompt));
     tokio::pin!(turn);
     tokio::select! {
         outcome = &mut turn => return outcome,
         _ = stopped(&mut stop) => {}
     }
-    cancel.notify_one();
+    ticket.stop();
     turn.await
 }
 

@@ -5,6 +5,10 @@
 //! Every run also gets a secret for Kbot's MCP server (TASK-022): the bot's
 //! CLI sends it as `Authorization: Bearer <secret>` to use the Gmail tools.
 //! Only its SHA-256 is kept, and it stops working when the run ends.
+//!
+//! A Gmail tool set to Needs approval (TASK-024) waits on its run's grant
+//! for the user's answer to its card; the run's end drops every waiter and
+//! expires the cards still pending.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -15,9 +19,11 @@ use rand::RngCore as _;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::events;
+use crate::models::{Message, MessageBody, PermissionStatus};
+use crate::store::Store;
 use crate::AppState;
 
 #[derive(Default)]
@@ -53,6 +59,22 @@ pub struct RunGrant {
     pub kind: RunKind,
     /// Distinct email ids read in this run (A5).
     read: Mutex<HashSet<String>>,
+    /// Gmail tool calls waiting for the user's answer (TASK-024 B5).
+    approvals: Mutex<Approvals>,
+}
+
+/// A run's approval cards and the tool calls waiting on them.
+#[derive(Debug, Default)]
+struct Approvals {
+    /// The run ended: no new waiter, no answer delivered.
+    closed: bool,
+    /// The run is being stopped (Step 5 fix r2): set before the CLI is
+    /// killed, so a call it hangs up on leaves its card for the run's end.
+    stopping: bool,
+    /// Card `request_id` → the waiting tool call (`true` = Approve).
+    waiting: HashMap<String, oneshot::Sender<bool>>,
+    /// Ids of the card messages posted in this run.
+    cards: Vec<String>,
 }
 
 /// What `RunGrant::take` allowed.
@@ -68,7 +90,78 @@ pub struct Taken {
 
 impl RunGrant {
     pub fn new(bot_id: &str, kind: RunKind) -> Self {
-        Self { bot_id: bot_id.to_string(), kind, read: Mutex::default() }
+        Self { bot_id: bot_id.to_string(), kind, read: Mutex::default(), approvals: Mutex::default() }
+    }
+
+    fn approvals(&self) -> std::sync::MutexGuard<'_, Approvals> {
+        self.approvals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts waiting for the answer to the card `request_id`; `None` once
+    /// the run has ended.
+    pub fn wait_for(&self, request_id: &str) -> Option<oneshot::Receiver<bool>> {
+        let mut approvals = self.approvals();
+        if approvals.closed {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        approvals.waiting.insert(request_id.to_string(), tx);
+        Some(rx)
+    }
+
+    /// Remembers a card posted in this run, so the run's end expires it.
+    /// `false` if the run already ended (its cards were handed out by
+    /// `close`): the caller must expire this card itself (Step 7 fix r1).
+    /// Decided under the approvals lock, so a card is either in `close`'s
+    /// list or refused here, never neither.
+    #[must_use]
+    pub fn card_posted(&self, message_id: &str) -> bool {
+        let mut approvals = self.approvals();
+        if approvals.closed {
+            return false;
+        }
+        approvals.cards.push(message_id.to_string());
+        true
+    }
+
+    /// Kbot is stopping the run (Stop, a team halt): marked before the CLI
+    /// is killed, so the card of a call it hangs up on ends as "the run
+    /// ended", not "Not answered in time" (Step 5 fix r2).
+    pub fn stopping(&self) {
+        self.approvals().stopping = true;
+    }
+
+    /// The run is being stopped or has ended.
+    pub fn is_ending(&self) -> bool {
+        let approvals = self.approvals();
+        approvals.closed || approvals.stopping
+    }
+
+    /// Stops waiting for `request_id` (timed out, or the call was dropped).
+    pub fn forget(&self, request_id: &str) {
+        self.approvals().waiting.remove(request_id);
+    }
+
+    /// Gives the answer to the call waiting on `request_id`; `true` if one
+    /// was waiting and took it.
+    pub fn resolve(&self, request_id: &str, allow: bool) -> bool {
+        let waiter = {
+            let mut approvals = self.approvals();
+            if approvals.closed {
+                return false;
+            }
+            approvals.waiting.remove(request_id)
+        };
+        waiter.is_some_and(|tx| tx.send(allow).is_ok())
+    }
+
+    /// The run ended: drops every waiter (they answer "the run ended") and
+    /// returns the cards posted, once. Calling it again returns nothing.
+    pub fn close(&self) -> Vec<String> {
+        let mut approvals = self.approvals();
+        approvals.closed = true;
+        approvals.waiting.clear();
+        std::mem::take(&mut approvals.cards)
     }
 
     /// Distinct emails read so far.
@@ -182,9 +275,26 @@ impl Runs {
         (secret, hash)
     }
 
-    /// The secret stops working.
-    pub(crate) fn release(&self, hash: &[u8; 32]) {
-        self.grants.lock().unwrap_or_else(|e| e.into_inner()).remove(hash);
+    /// The secret stops working; the grant it named, if it was live.
+    pub(crate) fn release(&self, hash: &[u8; 32]) -> Option<Arc<RunGrant>> {
+        self.grants.lock().unwrap_or_else(|e| e.into_inner()).remove(hash)
+    }
+
+    /// Answers a Kbot approval card (TASK-024): finds `bot_id`'s live grant
+    /// whose call waits on `request_id` and gives it the answer. `false` if
+    /// none is waiting (the run ended, the wait timed out or was dropped).
+    /// Takes only the grants and approvals locks, never the store.
+    pub fn answer(&self, bot_id: &str, request_id: &str, allow: bool) -> bool {
+        let grants: Vec<Arc<RunGrant>> =
+            self.grants.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|g| g.bot_id == bot_id).cloned().collect();
+        grants.iter().any(|g| g.resolve(request_id, allow))
+    }
+
+    /// Marks `bot_id`'s live grants as stopping (Step 5 fix r2).
+    fn stopping(&self, bot_id: &str) {
+        for grant in self.grants.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|g| g.bot_id == bot_id) {
+            grant.stopping();
+        }
     }
 
     /// The live grant for a presented secret, or `None`. Looked up by hash,
@@ -196,6 +306,8 @@ impl Runs {
     pub fn cancel(&self, bot_id: &str) -> bool {
         match self.active.lock().unwrap().get(bot_id) {
             Some(active) => {
+                // Before the CLI is killed (Step 5 fix r2).
+                self.stopping(bot_id);
                 // Stores a permit, so a run that isn't waiting yet still sees it.
                 active.cancel.notify_one();
                 true
@@ -231,14 +343,60 @@ fn hash_secret(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
+impl Ticket {
+    /// Stops this run (a team halt): marks its grant as stopping, then
+    /// tells the CLI to quit (Step 5 fix r2).
+    pub fn stop(&self) {
+        let grant = self.app.state::<AppState>().runs.grants.lock().unwrap_or_else(|e| e.into_inner()).get(&self.secret_hash).cloned();
+        if let Some(grant) = grant {
+            grant.stopping();
+        }
+        self.cancel.notify_one();
+    }
+}
+
 impl Drop for Ticket {
     fn drop(&mut self) {
         let runs = &self.app.state::<AppState>().runs;
-        // The secret dies before the UI hears the run ended.
-        runs.release(&self.secret_hash);
+        // The secret dies before the UI hears the run ended. Closing the
+        // grant first makes a click racing the run's end find no waiter.
+        let cards = runs.release(&self.secret_hash).map(|g| g.close()).unwrap_or_default();
         runs.active.lock().unwrap().remove(&self.bot_id);
         events::run(&self.app, &self.bot_id, false);
+        if !cards.is_empty() {
+            // Spawned: the store lock is never taken inside `drop`.
+            let (app, bot_id) = (self.app.clone(), self.bot_id.clone());
+            tauri::async_runtime::spawn(async move {
+                let expired = expire_pending(&mut app.state::<AppState>().store.lock().unwrap(), &bot_id, &cards);
+                for message in expired {
+                    events::message_only(&app, &bot_id, message);
+                }
+            });
+        }
     }
+}
+
+/// Sets the cards `ids` of `bot_id` that are still `Pending` to `Expired`
+/// (TASK-024 B5); the messages changed. A missing message is skipped.
+pub(crate) fn expire_pending(store: &mut Store, bot_id: &str, ids: &[String]) -> Vec<Message> {
+    let mut changed = Vec::new();
+    for id in ids {
+        let mut expired = false;
+        let result = store.update_message(bot_id, id, |m| {
+            if let MessageBody::Permission { status, .. } = &mut m.body
+                && *status == PermissionStatus::Pending
+            {
+                *status = PermissionStatus::Expired;
+                expired = true;
+            }
+        });
+        match result {
+            Ok(message) if expired => changed.push(message),
+            Ok(_) => {}
+            Err(e) => eprintln!("expiring a Gmail approval failed: {e}"),
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -361,5 +519,63 @@ mod tests {
         let shown: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert_eq!(shown, 50);
         assert_eq!(grant.used(), 50);
+    }
+
+    // TASK-024 U8: waiting for, answering, forgetting and closing approvals.
+    #[tokio::test]
+    async fn approvals_lifecycle() {
+        let grant = RunGrant::new("bot-a", RunKind::Chat);
+        // Approve and Deny reach their own waiter.
+        let yes = grant.wait_for("kbot-1").unwrap();
+        let no = grant.wait_for("kbot-2").unwrap();
+        assert!(grant.resolve("kbot-1", true));
+        assert!(grant.resolve("kbot-2", false));
+        assert_eq!(yes.await, Ok(true));
+        assert_eq!(no.await, Ok(false));
+        // Answered once: nothing waits any more; unknown ids find nothing.
+        assert!(!grant.resolve("kbot-1", true));
+        assert!(!grant.resolve("kbot-9", true));
+        // Forgotten (timed out, or the call was dropped).
+        let forgotten = grant.wait_for("kbot-3").unwrap();
+        grant.forget("kbot-3");
+        assert!(!grant.resolve("kbot-3", true));
+        assert!(forgotten.await.is_err());
+        grant.forget("kbot-3");
+        // A waiter that went away: the answer isn't taken.
+        drop(grant.wait_for("kbot-4").unwrap());
+        assert!(!grant.resolve("kbot-4", true));
+        // Close: every waiter ends, the cards come back once, nothing new waits.
+        assert!(grant.card_posted("m-1"));
+        assert!(grant.card_posted("m-2"));
+        let open = grant.wait_for("kbot-5").unwrap();
+        assert_eq!(grant.close(), vec!["m-1".to_string(), "m-2".to_string()]);
+        assert!(open.await.is_err(), "the waiter sees the run end");
+        assert!(grant.wait_for("kbot-6").is_none());
+        assert!(!grant.resolve("kbot-5", true));
+        assert!(grant.close().is_empty(), "idempotent");
+        // Step 7 fix r1: a card posted after the close is refused, so its
+        // caller expires it; the close never hands it out.
+        assert!(!grant.card_posted("m-3"));
+        assert!(grant.close().is_empty());
+
+        // `Runs::answer` only matches the right bot's live grant.
+        let runs = Runs::default();
+        let (secret_a, hash_a) = runs.register("bot-a", RunKind::Chat);
+        let (secret_b, _) = runs.register("bot-b", RunKind::Job);
+        let a = runs.grant(&secret_a).unwrap();
+        let b = runs.grant(&secret_b).unwrap();
+        let wait_a = a.wait_for("kbot-x").unwrap();
+        let wait_b = b.wait_for("kbot-x").unwrap();
+        assert!(!runs.answer("bot-c", "kbot-x", true));
+        assert!(runs.answer("bot-b", "kbot-x", false));
+        assert_eq!(wait_b.await, Ok(false));
+        assert!(!runs.answer("bot-b", "kbot-x", true));
+        // `release` returns the grant; it no longer answers.
+        let released = runs.release(&hash_a).unwrap();
+        assert!(Arc::ptr_eq(&released, &a));
+        assert!(runs.release(&hash_a).is_none());
+        assert!(!runs.answer("bot-a", "kbot-x", true));
+        assert_eq!(released.close(), Vec::<String>::new());
+        assert!(wait_a.await.is_err());
     }
 }

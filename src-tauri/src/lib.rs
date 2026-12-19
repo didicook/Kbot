@@ -209,6 +209,8 @@ pub fn run() {
             commands::cancel_connect,
             commands::disconnect_gmail,
             commands::remove_google_client,
+            commands::gmail_permissions,
+            commands::set_gmail_permission,
             // E2E-003: drives a token refresh in e2e tests; absent from release builds.
             #[cfg(feature = "e2e")]
             commands::e2e_gmail_access_token,

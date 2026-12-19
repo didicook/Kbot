@@ -470,6 +470,26 @@ impl Gmail {
         Ok(clean_all(vec![raw]).await?.remove(0))
     }
 
+    /// A thread's subject (its oldest email's) for an approval card
+    /// (TASK-024 B4.2): headers only, no email text. `(no subject)` when it
+    /// has none or no emails.
+    pub async fn thread_subject(&self, a: &Access<'_>, thread_id: &str) -> Result<String, GmailError> {
+        check_id(thread_id)?;
+        let path = format!("/threads/{thread_id}");
+        let body = self.get(a, &path, &subject_params("messages(internalDate,payload/headers)"), Kind::Item, Some(thread_id)).await?;
+        let messages = parse::<RawThread>(&body)?.messages;
+        Ok(messages.iter().min_by_key(|m| m.internal_ms()).map(subject_of).unwrap_or_else(|| NO_SUBJECT.to_string()))
+    }
+
+    /// One email's subject for an approval card (TASK-024 B4.2): headers
+    /// only, no email text. `(no subject)` when it has none.
+    pub async fn message_subject(&self, a: &Access<'_>, message_id: &str) -> Result<String, GmailError> {
+        check_id(message_id)?;
+        let path = format!("/messages/{message_id}");
+        let body = self.get(a, &path, &subject_params("payload/headers"), Kind::Item, Some(message_id)).await?;
+        Ok(subject_of(&parse::<RawMessage>(&body)?))
+    }
+
     /// The newest `max` emails matching `query`, cleaned, newest first
     /// (decision R3, for TASK-021).
     pub async fn recent(&self, a: &Access<'_>, query: &str, max: u32) -> Result<EmailBatch, GmailError> {
@@ -553,6 +573,11 @@ impl Gmail {
             });
         }
     }
+}
+
+/// Query of a headers-only lookup: the `Subject` header, these `fields`.
+fn subject_params(fields: &str) -> [(&'static str, String); 3] {
+    [("format", "metadata".to_string()), ("metadataHeaders", "Subject".to_string()), ("fields", fields.to_string())]
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, GmailError> {

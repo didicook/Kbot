@@ -1672,6 +1672,21 @@ impl Store {
         self.conn.execute_batch(sql).map_err(err)
     }
 
+    /// The raw `permissions` JSON of connector `id` (TASK-024); `None`
+    /// when there is no row.
+    pub fn connector_permissions(&self, id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row("SELECT permissions FROM connectors WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(err)
+    }
+
+    /// Replaces connector `id`'s `permissions` JSON; `unknown connector {id}`
+    /// when there is no row.
+    pub fn set_connector_permissions(&self, id: &str, json: &str) -> Result<(), String> {
+        self.update_connector(id, "UPDATE connectors SET permissions = ?2 WHERE id = ?1", params![id, json])
+    }
+
     /// Removes the row; a missing one is fine.
     pub fn delete_connector(&self, id: &str) -> Result<(), String> {
         self.conn.execute("DELETE FROM connectors WHERE id = ?1", [id]).map_err(err)?;
