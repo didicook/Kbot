@@ -123,6 +123,9 @@ fn command(bin: &Path) -> Command {
             cmd.env("PATH", path);
         }
     }
+    // Antigravity can't get Kbot's Gmail server: an inherited secret never
+    // reaches the bot (TASK-023 D3).
+    cmd.env_remove(crate::mcp_server::TOKEN_ENV);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd
 }
@@ -577,6 +580,7 @@ mod tests {
             json_schema: None,
             cwd: PathBuf::from("/tmp"),
             extended_tools: false,
+            mcp: None,
         }
     }
 
@@ -636,6 +640,25 @@ mod tests {
 
         spec.model = None;
         assert!(args(&spec, true).join("|").contains("|--effort|high|"));
+    }
+
+    /// TASK-023 U6: Antigravity has no way to add an MCP server; `mcp` changes
+    /// nothing and the token never reaches it.
+    #[test]
+    fn mcp_is_ignored() {
+        use crate::claude::McpServer;
+        let server = McpServer { url: "http://127.0.0.1:5/mcp".into(), secret: "s3cr3t-run-secret".into() };
+        for extended_tools in [false, true] {
+            let off = RunSpec { extended_tools, ..spec() };
+            let on = RunSpec { mcp: Some(server.clone()), ..off.clone() };
+            assert_eq!(args(&on, true), args(&off, true));
+            let joined = args(&on, true).join("|");
+            assert!(!joined.contains("s3cr3t") && !joined.contains("kbot_gmail") && !joined.contains("127.0.0.1"));
+            assert_eq!(prompt_text(&on), prompt_text(&off));
+        }
+        let cmd = command(Path::new("/bin/echo"));
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(envs.contains(&(std::ffi::OsStr::new("KBOT_MCP_TOKEN"), None)), "{envs:?}");
     }
 
     #[test]

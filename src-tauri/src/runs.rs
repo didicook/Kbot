@@ -119,7 +119,6 @@ pub struct Ticket {
     pub input: tokio::sync::Mutex<UnboundedReceiver<String>>,
     /// `Authorization: Bearer` value for Kbot's MCP server (TASK-022);
     /// TASK-023 passes it to the CLI. Never logged.
-    #[cfg_attr(not(feature = "e2e"), allow(dead_code))]
     pub mcp_secret: String,
     secret_hash: [u8; 32],
 }

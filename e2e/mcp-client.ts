@@ -148,3 +148,40 @@ export class McpClient {
     };
   }
 }
+
+const unescapeAttr = (s: string) =>
+  s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+/**
+ * What the fake CLIs (`fake-claude.ts`, `fake-codex.ts`) do with a
+ * `gmail: <query>` prompt when they were given Kbot's Gmail server
+ * (TASK-023): `initialize`, `notifications/initialized`, `tools/list`,
+ * `gmail_search_threads {query}`, then `gmail_get_thread` on the first
+ * `<thread id="…">`, and answer `Gmail answer: <subject of that thread>`.
+ * A tool error (or an HTTP / protocol failure) answers `Gmail error: <text>`;
+ * no thread answers `Gmail answer: no threads`. `tools` gets one entry per
+ * call made (for the fakes' logs).
+ */
+export async function answerFromGmail(url: string, secret: string, query: string, tools: string[] = []): Promise<string> {
+  try {
+    const mcp = await McpClient.connect(url, secret);
+    tools.push("tools/list");
+    const names = (await mcp.listTools()).map((t) => t.name);
+    if (!names.includes("gmail_search_threads")) return `Gmail error: no gmail_search_threads in ${names.join(", ")}`;
+    tools.push("gmail_search_threads");
+    const found = await mcp.callTool("gmail_search_threads", { query });
+    if (found.isError) return `Gmail error: ${found.text}`;
+    const id = found.text.match(/<thread id="([^"]+)"/)?.[1];
+    if (!id) return "Gmail answer: no threads";
+    tools.push("gmail_get_thread");
+    const thread = await mcp.callTool("gmail_get_thread", { thread_id: id });
+    if (thread.isError) return `Gmail error: ${thread.text}`;
+    const subject = thread.text.match(/<email [^>]*\bsubject="([^"]*)"/)?.[1];
+    return `Gmail answer: ${subject === undefined ? "(no subject)" : unescapeAttr(subject)}`;
+  } catch (e) {
+    return `Gmail error: ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+/** The query of a `gmail: <query>` prompt line, or `null` for any other line. */
+export const gmailQuery = (line: string): string | null => line.match(/^gmail:\s*(.*)$/i)?.[1].trim() ?? null;

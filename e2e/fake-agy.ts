@@ -19,7 +19,8 @@
 //   - `--model` and `--effort` are checked like the real CLI: an id with its
 //     effort built in ("…-high") or "gemini-pro-orchestrator" refuses `--effort`.
 //
-// Every call is appended to FAKE_AGY_LOG (JSON lines of {args, prompt}) if set.
+// Every call is appended to FAKE_AGY_LOG (JSON lines of {args, prompt, env})
+// if set; `env` holds `KBOT_MCP_TOKEN` (the value or null, TASK-023).
 
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -32,7 +33,10 @@ const flag = (name: string) => {
   return i === -1 ? undefined : args[i + 1];
 };
 const log = (prompt?: string) => {
-  if (process.env.FAKE_AGY_LOG) appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, prompt }) + "\n");
+  if (process.env.FAKE_AGY_LOG) {
+    const env = { KBOT_MCP_TOKEN: process.env.KBOT_MCP_TOKEN ?? null };
+    appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, prompt, env }) + "\n");
+  }
 };
 const state = () => {
   const file = process.env.FAKE_AGY_STATE_FILE;

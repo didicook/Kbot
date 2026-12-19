@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 
 use crate::claude::{Event, Exit, RunSpec, Session, Tools};
 use crate::events;
+use crate::mcp_server::{SERVER_NAME, TOKEN_ENV};
 use crate::AppState;
 
 const STATUS_TTL: Duration = Duration::from_secs(10 * 60);
@@ -187,7 +188,11 @@ fn missing_env(config: &Config) -> Vec<(String, String)> {
     login_shell(&format!("printf %s \"${key}\"")).map(|v| vec![(key.clone(), v)]).unwrap_or_default()
 }
 
-fn command(bin: &Path, env: &[(String, String)]) -> Command {
+/// A `codex` command. `token` is the run's secret for Kbot's Gmail server
+/// (TASK-023): set as `KBOT_MCP_TOKEN` for this process only, after `env` so
+/// nothing overrides it; without one the variable is removed, so an
+/// inherited value never reaches the bot.
+fn command(bin: &Path, env: &[(String, String)], token: Option<&str>) -> Command {
     let mut cmd = Command::new(bin);
     // An npm install runs on the Node next to it, which a Finder launch has no PATH entry for.
     if let Some(dir) = bin.parent() {
@@ -198,6 +203,14 @@ fn command(bin: &Path, env: &[(String, String)]) -> Command {
         }
     }
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    match token {
+        Some(secret) => {
+            cmd.env(TOKEN_ENV, secret);
+        }
+        None => {
+            cmd.env_remove(TOKEN_ENV);
+        }
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd
 }
@@ -235,7 +248,7 @@ pub async fn status(app: &AppHandle, refresh: bool) -> CodexStatus {
     let status = match &bin {
         None => CodexStatus::NotInstalled,
         Some(bin) => {
-            let mut cmd = command(bin, &env);
+            let mut cmd = command(bin, &env, None);
             cmd.args(["login", "status"]);
             match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
                 Ok(Ok(out)) => {
@@ -314,9 +327,21 @@ pub fn args(spec: &RunSpec, schema_file: Option<&Path>) -> Vec<String> {
     // Only the model and provider come from the user's config: no MCP
     // servers, plugins, hooks or notifications, so bots behave the same on
     // either provider. A bot with MCP servers & tools on gets the user's
-    // whole Codex setup instead.
+    // whole Codex setup instead. Kbot's Gmail server (TASK-023) replaces the
+    // empty table when isolated, or is added to the user's own with dotted
+    // keys; its secret is only in the `KBOT_MCP_TOKEN` variable (`command`).
+    let url = spec.mcp.as_ref().map(|s| Value::String(s.url.clone()).to_string());
+    let env = Value::String(TOKEN_ENV.into()).to_string();
+    match (spec.extended_tools, &url) {
+        (false, None) => config("mcp_servers", "{}".into()),
+        (false, Some(url)) => config("mcp_servers", format!("{{{SERVER_NAME}={{url={url},bearer_token_env_var={env}}}}}")),
+        (true, Some(url)) => {
+            config(&format!("mcp_servers.{SERVER_NAME}.url"), url.clone());
+            config(&format!("mcp_servers.{SERVER_NAME}.bearer_token_env_var"), env);
+        }
+        (true, None) => {}
+    }
     if !spec.extended_tools {
-        config("mcp_servers", "{}".into());
         config("plugins", "{}".into());
         config("notify", "[]".into());
     }
@@ -455,7 +480,7 @@ async fn run_process(
     cancel: Arc<Notify>,
     on_event: &mut impl FnMut(Event) -> bool,
 ) -> Result<Exit, String> {
-    let mut cmd = command(bin, env);
+    let mut cmd = command(bin, env, spec.mcp.as_ref().map(|s| s.secret.as_str()));
     cmd.args(args(spec, schema_file)).current_dir(&spec.cwd).stdin(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("can't start Codex: {e}"))?;
 
@@ -553,6 +578,7 @@ mod tests {
             json_schema: None,
             cwd: PathBuf::from("/tmp"),
             extended_tools: false,
+            mcp: None,
         }
     }
 
@@ -643,6 +669,80 @@ model = "not-top-level"
         let joined = args(&spec, Some(Path::new("/tmp/s.json"))).join("|");
         assert!(joined.contains("|-s|read-only|"));
         assert!(joined.ends_with("|--output-schema|/tmp/s.json|--ephemeral|-"));
+    }
+
+    /// TASK-023 U4: Kbot's Gmail server replaces `mcp_servers={}` when
+    /// isolated and is added with dotted keys on the user's own setup; the
+    /// secret is in no argument.
+    #[test]
+    fn args_pass_kbot_gmail_server() {
+        use crate::claude::McpServer;
+        let server = McpServer { url: "http://127.0.0.1:5/mcp".into(), secret: "s3cr3t-run-secret".into() };
+        let mut spec = RunSpec { mcp: Some(server), session: Session::Resume("t1".into()), ..spec() };
+        let without = |spec: &RunSpec| args(&RunSpec { mcp: None, ..spec.clone() }, None);
+
+        // Isolated.
+        let with = args(&spec, None);
+        let joined = with.join("|");
+        assert!(
+            joined.contains(
+                r#"|-c|mcp_servers={kbot_gmail={url="http://127.0.0.1:5/mcp",bearer_token_env_var="KBOT_MCP_TOKEN"}}|-c|plugins={}|-c|notify=[]|"#
+            ),
+            "{joined}"
+        );
+        assert!(!joined.contains("mcp_servers={}"));
+        assert!(!joined.contains("mcp_servers.kbot_gmail"));
+        let disabled = |a: &[String]| a.windows(2).filter(|w| w[0] == "--disable").map(|w| w[1].clone()).collect::<Vec<_>>();
+        assert_eq!(disabled(&with), disabled(&without(&spec)));
+        assert!(joined.contains("|--disable|apps|"));
+        assert!(joined.ends_with("|resume|t1|-"));
+        assert!(!joined.contains("s3cr3t"), "the secret is only in the environment");
+        // Only the `mcp_servers` value differs from Gmail off.
+        let off = without(&spec);
+        assert_eq!(with.len(), off.len());
+        let diff: Vec<_> = with.iter().zip(&off).filter(|(a, b)| a != b).collect();
+        assert_eq!(diff.len(), 1, "{diff:?}");
+        assert_eq!(diff[0].1, "mcp_servers={}");
+
+        // Own setup.
+        spec.extended_tools = true;
+        let with = args(&spec, None);
+        let joined = with.join("|");
+        assert!(
+            joined.contains(
+                r#"|-c|mcp_servers.kbot_gmail.url="http://127.0.0.1:5/mcp"|-c|mcp_servers.kbot_gmail.bearer_token_env_var="KBOT_MCP_TOKEN"|"#
+            ),
+            "{joined}"
+        );
+        assert!(!joined.contains("mcp_servers={") && !joined.contains("--disable|"));
+        assert!(!joined.contains("plugins={}") && !joined.contains("notify=[]"));
+        assert!(joined.ends_with("|resume|t1|-"));
+        assert!(!joined.contains("s3cr3t"), "the secret is only in the environment");
+        // Without the two pairs it is the Gmail-off arguments.
+        let mut rest = with.clone();
+        let at = rest.iter().position(|a| a.starts_with("mcp_servers.kbot_gmail.url=")).unwrap() - 1;
+        rest.drain(at..at + 4);
+        assert_eq!(rest, without(&spec));
+        assert!(!without(&spec).join("|").contains("mcp_servers"));
+    }
+
+    /// TASK-023 U5: `KBOT_MCP_TOKEN` is set only on a Codex process with a
+    /// server, and nothing in the user's env list overrides it.
+    #[test]
+    fn token_only_in_child_env() {
+        use std::ffi::OsStr;
+        let bin = Path::new("/bin/echo");
+        let env_of = |cmd: &Command| -> Option<Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new("KBOT_MCP_TOKEN"))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env_of(&command(bin, &[], Some("s3cr3t"))), Some(Some("s3cr3t".into())));
+        let user = [("KBOT_MCP_TOKEN".to_string(), "x".to_string()), ("OMLX_API_KEY".to_string(), "k".to_string())];
+        assert_eq!(env_of(&command(bin, &user, Some("s3cr3t"))), Some(Some("s3cr3t".into())), "the spec's value wins");
+        assert_eq!(env_of(&command(bin, &[], None)), Some(None), "removed without a server");
+        assert_eq!(env_of(&command(bin, &user, None)), Some(None), "removed without a server");
     }
 
     /// Output of a real `codex exec --json` run on a local model that reads a file.

@@ -239,8 +239,16 @@ you import into Kbot.
 
    <!-- screenshot: ![Connected in Kbot](specs/docs/screenshots/gmail/kbot-5-connected.png) -->
 
-Gmail is off for every bot and job until you turn it on: in the bot's settings
-for chat, in the job's settings for scheduled jobs.
+Gmail is off for every bot until you turn it on for that bot: **Edit ›
+Agent Info › Gmail**, or **Gmail** under **Access** in the chat's settings
+panel (click the chat header), then **Save**. That bot can then search and
+read your email in chat, in its scheduled jobs and in team tasks; other bots
+can't. Claude Code and Codex bots only: on Antigravity the switch says
+"Not available on Antigravity yet". Until Gmail is connected it says "Set up
+Gmail in Kbot Settings first". A switch that is on can always be turned off.
+Changing it starts a new conversation with the CLI (the chat stays). Kbot
+never changes your own Claude Code or Codex setup for this: the Gmail tools
+are given to each run of that bot only.
 
 ### Publish your app
 
@@ -360,6 +368,14 @@ After connecting:
 - **"Gmail isn't connected. Connect it in Kbot Settings › Connectors."** or
   **"Gmail was disconnected"** Gmail was disconnected or never connected.
   Connect it again ([Connect Gmail in Kbot](#connect-gmail-in-kbot)).
+- **"Gmail is off: connect it again in Kbot Settings › Connectors."** (in a
+  bot's chat) The bot has Gmail on, but Gmail isn't connected (or its sign-in
+  expired), so the bot runs without it. Connect it again
+  ([Connect Gmail in Kbot](#connect-gmail-in-kbot)); the next message uses
+  Gmail. Shown once, not on every message.
+- **"Gmail tools aren't available: restart Kbot to use Gmail."** (in a bot's
+  chat) Kbot's Gmail tools server didn't start when Kbot opened, so the bot
+  runs without Gmail. Quit and open Kbot again.
 
 ## Project layout
 

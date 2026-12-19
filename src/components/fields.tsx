@@ -287,10 +287,13 @@ export function Toggle({
 export function Switch({
   checked,
   onChange,
+  disabled = false,
   children,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
+  /** Dimmed, and ignores clicks and the keyboard. */
+  disabled?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -300,8 +303,12 @@ export function Switch({
         type="button"
         role="switch"
         aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={`relative h-[22px] w-[36px] shrink-0 rounded-full transition-colors ${
+        aria-disabled={disabled}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) onChange(!checked);
+        }}
+        className={`relative h-[22px] w-[36px] shrink-0 rounded-full transition-colors disabled:cursor-default disabled:opacity-50 ${
           checked ? "bg-switch-on" : "bg-switch-off"
         }`}
       >

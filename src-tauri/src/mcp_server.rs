@@ -42,8 +42,10 @@ use crate::store::Store;
 
 /// The only path served.
 pub const PATH: &str = "/mcp";
-/// `initialize`'s server name.
+/// `initialize`'s server name, and the name the CLIs know it by (TASK-023).
 pub const SERVER_NAME: &str = "kbot_gmail";
+/// The environment variable that carries a Codex run's secret (TASK-023).
+pub const TOKEN_ENV: &str = "KBOT_MCP_TOKEN";
 
 /// The untrusted-email notice (A.7), as a literal so tool texts can be
 /// built with `concat!`. Equal to `gmail::UNTRUSTED_NOTICE` (tested).
@@ -120,7 +122,6 @@ pub struct McpInfo {
 
 impl McpInfo {
     /// `http://127.0.0.1:{port}/mcp`; TASK-023 passes it to the CLIs.
-    #[cfg_attr(not(any(test, feature = "e2e")), allow(dead_code))]
     pub fn url(&self) -> Option<String> {
         self.port.map(|port| format!("http://127.0.0.1:{port}{PATH}"))
     }

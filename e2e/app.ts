@@ -17,6 +17,9 @@ const PORT = 4455;
 /** Stands in for Claude Code; see the file for the env vars it reads. */
 export const FAKE_CLAUDE = join(import.meta.dirname, "fake-claude.ts");
 
+/** Stands in for the Codex CLI (`codex`, via KBOT_CODEX_BIN); see the file for the env vars it reads. */
+export const FAKE_CODEX = join(import.meta.dirname, "fake-codex.ts");
+
 /** Stands in for the Antigravity CLI (`agy`); see the file for the env vars it reads. */
 export const FAKE_AGY = join(import.meta.dirname, "fake-agy.ts");
 
