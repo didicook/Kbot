@@ -425,6 +425,22 @@ The job doesn't run; the line is posted once, not again while it repeats:
 - **"No emails matched, so the job didn't run."** **Run now** found no emails
   for the job's choice. Scheduled runs skip silently in that case.
 
+When the bot's CLI ends its turn early (in a job's run or a chat):
+
+- **"Claude Code stopped without an answer."**, **"Codex stopped without an answer."**
+  or **"Antigravity stopped without an answer."** The CLI exited without
+  finishing its turn: it printed nothing, its output was cut off, or it never
+  sent its final answer. Any text it wrote before stopping stays in the chat,
+  but the run counts as failed. For a job with **Unread since the last run**,
+  the emails' window is kept: the next run (or **Run now**) reads the same
+  emails again, plus any that came in meanwhile. Click **Run now** (or send the
+  message again) to retry. If it keeps happening, check the CLI on its own:
+  open a terminal, run it, sign in if it asks, and send it a message.
+  When the line goes on **"This bot uses your own Claude Code setup. Turn off MCP servers & tools in Edit › Agent Info to run it isolated."**
+  (Codex or Antigravity for those bots), something in your own CLI setup, such
+  as an MCP server, a hook or a plugin, may be stopping it: turn off **MCP
+  servers & tools** in Edit › Agent Info and try again.
+
 ## Project layout
 
 ```
