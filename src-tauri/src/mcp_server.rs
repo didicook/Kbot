@@ -616,7 +616,8 @@ impl Drop for Forget<'_> {
 /// is held across an `.await`. If the CLI gives up on the call first
 /// (`gone`), the card ends as Not answered in time and its waiter is
 /// forgotten, so a later Approve or Deny shows it expired and reads nothing
-/// (Step 5 fix r1).
+/// (Step 5 fix r1). When Kbot is stopping the run (Stop kills the CLI, which
+/// hangs up), the card is left for the run's end to expire (Step 5 fix r2).
 async fn approve<D: Deps>(deps: &D, grant: &RunGrant, tool: &ToolCall, gone: &CancellationToken) -> Result<(), String> {
     let card = card_for(deps, tool).await?;
     // The CLI gave up during the subject lookup: no card.
@@ -651,6 +652,9 @@ async fn approve<D: Deps>(deps: &D, grant: &RunGrant, tool: &ToolCall, gone: &Ca
     // Also when an Approve raced the hang-up: nobody would get the answer.
     if answer.is_none() || gone.is_cancelled() {
         grant.forget(&request_id);
+        if grant.is_ending() {
+            return Err(RUN_ENDED.to_string());
+        }
         deps.set_card_status(&grant.bot_id, &message.id, PermissionStatus::TimedOut);
         return Err(NO_ANSWER.to_string());
     }
@@ -1631,6 +1635,61 @@ mod tests {
         assert_eq!(d.posted().len(), n);
         assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
         assert_eq!(grant.used(), 0);
+    }
+
+    // Step 5 fix r2 (E2E r2, BUG-2): Stop marks the run as stopping, then
+    // kills the CLI, which hangs up on the call. The card stays Pending for
+    // the run's end, which expires it ("the run ended"), not Not answered
+    // in time.
+    #[tokio::test]
+    async fn ask_stop_then_cli_gone() {
+        let d = TestDeps::new().await;
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let (secret, hash) = d.0.runs.register(BOT, RunKind::Chat);
+        let grant = d.0.runs.grant(&secret).unwrap();
+        d.0.runs.mark_running(BOT, 0);
+        let gone = CancellationToken::new();
+        let (task, card, request_id) = d.ask_until_gone(&grant, thread("t-chain", 0), gone.clone()).await;
+        assert!(!grant.is_ending());
+        // Stop: the grant is marked first, then the kill drops the request.
+        assert!(d.0.runs.cancel(BOT));
+        assert!(grant.is_ending());
+        gone.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends at once");
+        assert_eq!(ended.unwrap(), Err(RUN_ENDED.to_string()));
+        assert!(d.0.statuses.lock().unwrap().is_empty(), "not Not answered in time");
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Pending);
+        assert!(!d.0.runs.answer(BOT, &request_id, true), "nobody waits");
+        // The ticket is dropped: the run's end expires the card.
+        let cards = d.0.runs.release(&hash).unwrap().close();
+        assert_eq!(cards, vec![card.id.clone()]);
+        let expired = crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Expired);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+        assert_eq!(grant.used(), 0);
+    }
+
+    // Step 5 fix r2: the run ends (its grant closed) and the CLI hangs up
+    // before the waiting call wakes; the card still ends Expired.
+    #[tokio::test]
+    async fn ask_run_ended_then_cli_gone() {
+        let d = TestDeps::new().await;
+        d.fake().route("/threads/t-chain", 200, &fixture("reply-chain-thread.json"));
+        d.set_permission("gmail_get_thread", ToolPermission::Ask);
+        let (secret, hash) = d.0.runs.register(BOT, RunKind::Chat);
+        let grant = d.0.runs.grant(&secret).unwrap();
+        let gone = CancellationToken::new();
+        let (task, card, _) = d.ask_until_gone(&grant, thread("t-chain", 0), gone.clone()).await;
+        let cards = d.0.runs.release(&hash).unwrap().close();
+        gone.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await.expect("ends at once");
+        assert_eq!(ended.unwrap(), Err(RUN_ENDED.to_string()));
+        assert!(d.0.statuses.lock().unwrap().is_empty());
+        crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
+        assert_eq!(d.card_status(&card.id), PermissionStatus::Expired);
+        assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
     }
 
     // U6

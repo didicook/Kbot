@@ -68,6 +68,9 @@ pub struct RunGrant {
 struct Approvals {
     /// The run ended: no new waiter, no answer delivered.
     closed: bool,
+    /// The run is being stopped (Step 5 fix r2): set before the CLI is
+    /// killed, so a call it hangs up on leaves its card for the run's end.
+    stopping: bool,
     /// Card `request_id` → the waiting tool call (`true` = Approve).
     waiting: HashMap<String, oneshot::Sender<bool>>,
     /// Ids of the card messages posted in this run.
@@ -109,6 +112,19 @@ impl RunGrant {
     /// Remembers a card posted in this run, so the run's end expires it.
     pub fn card_posted(&self, message_id: &str) {
         self.approvals().cards.push(message_id.to_string());
+    }
+
+    /// Kbot is stopping the run (Stop, a team halt): marked before the CLI
+    /// is killed, so the card of a call it hangs up on ends as "the run
+    /// ended", not "Not answered in time" (Step 5 fix r2).
+    pub fn stopping(&self) {
+        self.approvals().stopping = true;
+    }
+
+    /// The run is being stopped or has ended.
+    pub fn is_ending(&self) -> bool {
+        let approvals = self.approvals();
+        approvals.closed || approvals.stopping
     }
 
     /// Stops waiting for `request_id` (timed out, or the call was dropped).
@@ -264,6 +280,13 @@ impl Runs {
         grants.iter().any(|g| g.resolve(request_id, allow))
     }
 
+    /// Marks `bot_id`'s live grants as stopping (Step 5 fix r2).
+    fn stopping(&self, bot_id: &str) {
+        for grant in self.grants.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|g| g.bot_id == bot_id) {
+            grant.stopping();
+        }
+    }
+
     /// The live grant for a presented secret, or `None`. Looked up by hash,
     /// so the secret's bytes are never compared one by one.
     pub fn grant(&self, secret: &str) -> Option<Arc<RunGrant>> {
@@ -273,6 +296,8 @@ impl Runs {
     pub fn cancel(&self, bot_id: &str) -> bool {
         match self.active.lock().unwrap().get(bot_id) {
             Some(active) => {
+                // Before the CLI is killed (Step 5 fix r2).
+                self.stopping(bot_id);
                 // Stores a permit, so a run that isn't waiting yet still sees it.
                 active.cancel.notify_one();
                 true
@@ -306,6 +331,18 @@ impl Runs {
 
 fn hash_secret(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
+}
+
+impl Ticket {
+    /// Stops this run (a team halt): marks its grant as stopping, then
+    /// tells the CLI to quit (Step 5 fix r2).
+    pub fn stop(&self) {
+        let grant = self.app.state::<AppState>().runs.grants.lock().unwrap_or_else(|e| e.into_inner()).get(&self.secret_hash).cloned();
+        if let Some(grant) = grant {
+            grant.stopping();
+        }
+        self.cancel.notify_one();
+    }
 }
 
 impl Drop for Ticket {
