@@ -468,6 +468,8 @@ describe("Gmail per bot, connected (shared app)", () => {
     t.eq(`the chat shows "${ANSWER}"`, reply(ms), ANSWER);
     await waitForText(b, ANSWER);
     t.eq("no Gmail system line", gmailLines(ms).length, 0);
+    // TASK-024 E-11: every tool at its default (Always allow) runs as before, with no approval card.
+    t.eq("no approval card (TASK-024: Always allow by default)", ms.filter((m) => m.type === "permission").length, 0);
     const g = app.gmailRuns().at(-1);
     t.eq("the fake CLI made tools/list, gmail_search_threads, gmail_get_thread", g?.tools, ["tools/list", "gmail_search_threads", "gmail_get_thread"]);
     const req = gmailRequests(fake);
@@ -590,8 +592,9 @@ describe("Gmail per bot, connected (shared app)", () => {
     t.eq("one codex exec", runs.length, 1);
     const c = runs[0];
     t.keep("args", c?.args.map((x) => (x.length > 200 ? `${x.slice(0, 200)}…` : x)));
-    t.eq("-c mcp_servers={kbot_gmail={url=…,bearer_token_env_var=\"KBOT_MCP_TOKEN\"}} and no other mcp_servers argument", codexMcpArgs(c?.args ?? []), [
-      `mcp_servers={kbot_gmail={url="${url}",bearer_token_env_var="KBOT_MCP_TOKEN"}}`,
+    // TASK-024 B7: Kbot's server gets a 5-minute tool timeout, so Codex waits while the user answers a card.
+    t.eq("-c mcp_servers={kbot_gmail={url=…,bearer_token_env_var=\"KBOT_MCP_TOKEN\",tool_timeout_sec=300}} and no other mcp_servers argument", codexMcpArgs(c?.args ?? []), [
+      `mcp_servers={kbot_gmail={url="${url}",bearer_token_env_var="KBOT_MCP_TOKEN",tool_timeout_sec=300}}`,
     ]);
     t.check("no -c mcp_servers={}", !(c?.args ?? []).includes("mcp_servers={}"));
     const token = c?.env.KBOT_MCP_TOKEN ?? "";
@@ -614,9 +617,10 @@ describe("Gmail per bot, connected (shared app)", () => {
     let ms = await chat(b, own, ASK);
     let c = app.codexCalls().slice(from).find((x) => x.args[0] === "exec");
     t.keep("5a args", c?.args.map((x) => (x.length > 200 ? `${x.slice(0, 200)}…` : x)));
-    t.eq("5a: exactly the two dotted -c keys and no other mcp_servers argument", codexMcpArgs(c?.args ?? []), [
+    t.eq("5a: exactly the dotted -c keys (url, token variable, TASK-024's tool_timeout_sec=300) and no other mcp_servers argument", codexMcpArgs(c?.args ?? []), [
       `mcp_servers.kbot_gmail.url="${url}"`,
       'mcp_servers.kbot_gmail.bearer_token_env_var="KBOT_MCP_TOKEN"',
+      "mcp_servers.kbot_gmail.tool_timeout_sec=300",
     ]);
     const token = c?.env.KBOT_MCP_TOKEN ?? "";
     secrets.push(token);

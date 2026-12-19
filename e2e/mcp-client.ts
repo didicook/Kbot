@@ -64,18 +64,27 @@ function parseBody(contentType: string, body: string): JsonRpc | null {
  * One raw POST to `url`. `secret: null` sends no `Authorization` header;
  * `headers` adds or overrides headers (e.g. `Origin`).
  */
-export async function post(url: string, secret: string | null, message: unknown, headers: Record<string, string> = {}): Promise<RawAnswer> {
+export async function post(
+  url: string,
+  secret: string | null,
+  message: unknown,
+  headers: Record<string, string> = {},
+  timeoutMs = 30_000,
+): Promise<RawAnswer> {
   const h: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
     ...(secret === null ? {} : { Authorization: `Bearer ${secret}` }),
     ...headers,
   };
-  const res = await fetch(url, { method: "POST", headers: h, body: JSON.stringify(message), signal: AbortSignal.timeout(30_000) });
+  const res = await fetch(url, { method: "POST", headers: h, body: JSON.stringify(message), signal: AbortSignal.timeout(timeoutMs) });
   const body = await res.text();
   const contentType = res.headers.get("content-type") ?? "";
   return { status: res.status, contentType, body, json: parseBody(contentType, body) };
 }
+
+/** How long `callTool` waits for an answer (Node's own fetch default). */
+export const CALL_TIMEOUT_MS = 300_000;
 
 let nextId = 1;
 /** A `tools/call` JSON-RPC request. */
@@ -121,8 +130,8 @@ export class McpClient {
   }
 
   /** Sends a JSON-RPC message with this client's secret and protocol version. */
-  raw(message: unknown, headers: Record<string, string> = {}): Promise<RawAnswer> {
-    return post(this.url, this.secret, message, { "MCP-Protocol-Version": this.protocolVersion, ...headers });
+  raw(message: unknown, headers: Record<string, string> = {}, timeoutMs?: number): Promise<RawAnswer> {
+    return post(this.url, this.secret, message, { "MCP-Protocol-Version": this.protocolVersion, ...headers }, timeoutMs);
   }
 
   async listTools(): Promise<Tool[]> {
@@ -131,9 +140,13 @@ export class McpClient {
     return a.json.result.tools as Tool[];
   }
 
-  /** `tools/call`; throws on an HTTP or JSON-RPC error (a tool error comes back as `isError: true`). */
+  /**
+   * `tools/call`; throws on an HTTP or JSON-RPC error (a tool error comes back as `isError: true`).
+   * Waits up to 5 minutes, like a CLI's HTTP client: a tool set to Needs approval (TASK-024) holds
+   * the call until the user answers the card or Kbot stops waiting (4 minutes).
+   */
   async callTool(name: string, args: Record<string, unknown> = {}): Promise<ToolResult> {
-    const a = await this.raw(toolCall(name, args));
+    const a = await this.raw(toolCall(name, args), {}, CALL_TIMEOUT_MS);
     if (a.status !== 200 || !a.json) throw new Error(`tools/call ${name} failed: HTTP ${a.status} ${a.body.slice(0, 300)}`);
     if (a.json.error) throw new Error(`tools/call ${name}: JSON-RPC error ${a.json.error.code} ${a.json.error.message}`);
     const r = a.json.result as { isError?: boolean; content?: { type: string; text?: string }[] };

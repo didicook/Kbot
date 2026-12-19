@@ -15,7 +15,8 @@
 //   server comes from `-c mcp_servers={kbot_gmail={url="…",bearer_token_env_var="…"}}`
 //   (isolated) or the two dotted `-c mcp_servers.kbot_gmail.url="…"` /
 //   `-c mcp_servers.kbot_gmail.bearer_token_env_var="…"` keys (own setup);
-//   the bearer token is read from the environment variable it names. With a
+//   the bearer token is read from the environment variable it names. Other
+//   keys of the server (TASK-024's `tool_timeout_sec=300`) are ignored. With a
 //   server and a token it replies `Gmail answer: <subject>` (see
 //   `answerFromGmail` in mcp-client.ts); otherwise `No Gmail tools.` Each
 //   such run appends `{cli: "codex", query, tools, reply}` to FAKE_GMAIL_LOG
