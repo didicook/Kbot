@@ -640,7 +640,13 @@ async fn approve<D: Deps>(deps: &D, grant: &RunGrant, tool: &ToolCall, gone: &Ca
         origin: PermissionOrigin::Kbot,
     };
     let message = deps.post(&grant.bot_id, body).ok_or_else(|| NO_CARD.to_string())?;
-    grant.card_posted(&message.id);
+    // The run ended while the card was being posted (Step 7 fix r1): its
+    // end has already expired the cards it knew of, so this one is expired
+    // here. No approvals lock is held while the store is locked.
+    if !grant.card_posted(&message.id) {
+        deps.set_card_status(&grant.bot_id, &message.id, PermissionStatus::Expired);
+        return Err(RUN_ENDED.to_string());
+    }
     if grant.kind == RunKind::Job {
         deps.needs_user(&grant.bot_id, card.name);
     }
@@ -742,6 +748,9 @@ mod tests {
         needs: Mutex<Vec<(String, String)>>,
         /// `post` fails (the bot is gone, or saving failed).
         fail_post: AtomicBool,
+        /// Runs inside `post`, before the card is saved (Step 7 fix r1:
+        /// the run ends while a card is being posted).
+        on_post: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     /// A connected Gmail on the fake, one bot (Gmail on), pauses of 1 ms.
@@ -767,6 +776,9 @@ mod tests {
         fn post(&self, bot_id: &str, body: MessageBody) -> Option<Message> {
             if self.0.fail_post.load(Ordering::SeqCst) {
                 return None;
+            }
+            if let Some(hook) = self.0.on_post.lock().unwrap().take() {
+                hook();
             }
             let message = self.0.store.lock().unwrap().push_message(bot_id, Message::new(body)).ok()?;
             self.0.posted.lock().unwrap().push(message.clone());
@@ -824,6 +836,7 @@ mod tests {
                 statuses: Mutex::default(),
                 needs: Mutex::default(),
                 fail_post: AtomicBool::new(false),
+                on_post: Mutex::default(),
             }))
         }
 
@@ -1690,6 +1703,37 @@ mod tests {
         crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
         assert_eq!(d.card_status(&card.id), PermissionStatus::Expired);
         assert_eq!(full_reads(&d, "/threads/t-chain"), 0);
+    }
+
+    // Step 7 fix r1 (code review r1, Critical): the run ends (the ticket
+    // releases and closes the grant, then expires the cards it knew of)
+    // after the call started waiting but before its card was registered.
+    // The card still ends Expired, and nothing is read.
+    #[tokio::test]
+    async fn ask_run_ended_while_posting_card() {
+        let d = TestDeps::new().await;
+        d.route_search();
+        d.set_permission("gmail_list_labels", ToolPermission::Ask);
+        let (secret, hash) = d.0.runs.register(BOT, RunKind::Chat);
+        let grant = d.0.runs.grant(&secret).unwrap();
+        let teardown = {
+            let d = d.clone();
+            move || {
+                let cards = d.0.runs.release(&hash).unwrap().close();
+                assert!(cards.is_empty(), "the new card is not registered yet");
+                crate::runs::expire_pending(&mut d.0.store.lock().unwrap(), BOT, &cards);
+            }
+        };
+        *d.0.on_post.lock().unwrap() = Some(Box::new(teardown));
+        let ended = tokio::time::timeout(Duration::from_secs(5), d.call(&grant, ToolCall::Labels)).await.expect("ends at once");
+        assert_eq!(ended, Err(RUN_ENDED.to_string()));
+        let posted = d.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(d.card_status(&posted[0].id), PermissionStatus::Expired);
+        assert_eq!(*d.0.statuses.lock().unwrap(), vec![(posted[0].id.clone(), PermissionStatus::Expired)]);
+        assert!(grant.close().is_empty(), "never handed out late");
+        assert!(d.0.needs.lock().unwrap().is_empty());
+        assert_eq!(d.gmail_requests(), 0);
     }
 
     // U6

@@ -110,8 +110,18 @@ impl RunGrant {
     }
 
     /// Remembers a card posted in this run, so the run's end expires it.
-    pub fn card_posted(&self, message_id: &str) {
-        self.approvals().cards.push(message_id.to_string());
+    /// `false` if the run already ended (its cards were handed out by
+    /// `close`): the caller must expire this card itself (Step 7 fix r1).
+    /// Decided under the approvals lock, so a card is either in `close`'s
+    /// list or refused here, never neither.
+    #[must_use]
+    pub fn card_posted(&self, message_id: &str) -> bool {
+        let mut approvals = self.approvals();
+        if approvals.closed {
+            return false;
+        }
+        approvals.cards.push(message_id.to_string());
+        true
     }
 
     /// Kbot is stopping the run (Stop, a team halt): marked before the CLI
@@ -535,16 +545,18 @@ mod tests {
         drop(grant.wait_for("kbot-4").unwrap());
         assert!(!grant.resolve("kbot-4", true));
         // Close: every waiter ends, the cards come back once, nothing new waits.
-        grant.card_posted("m-1");
-        grant.card_posted("m-2");
+        assert!(grant.card_posted("m-1"));
+        assert!(grant.card_posted("m-2"));
         let open = grant.wait_for("kbot-5").unwrap();
         assert_eq!(grant.close(), vec!["m-1".to_string(), "m-2".to_string()]);
         assert!(open.await.is_err(), "the waiter sees the run end");
         assert!(grant.wait_for("kbot-6").is_none());
         assert!(!grant.resolve("kbot-5", true));
         assert!(grant.close().is_empty(), "idempotent");
-        grant.card_posted("m-3");
-        assert_eq!(grant.close(), vec!["m-3".to_string()]);
+        // Step 7 fix r1: a card posted after the close is refused, so its
+        // caller expires it; the close never hands it out.
+        assert!(!grant.card_posted("m-3"));
+        assert!(grant.close().is_empty());
 
         // `Runs::answer` only matches the right bot's live grant.
         let runs = Runs::default();

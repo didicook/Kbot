@@ -9,15 +9,21 @@ import {
   DEFAULT_PERMISSION,
   GMAIL_TOOL_ROWS,
   isGmailTool,
+  isSaving,
+  loadedPermissions,
   loadError,
   PERMISSION_OPTIONS,
   PERMISSIONS_FOOTER,
   PERMISSIONS_INTRO,
   permissionLabel,
   saveError,
+  savePermission,
+  shownPermissions,
+  type PermissionsState,
   unknownTool,
   withDefaults,
 } from "../src/lib/gmailPermissions.ts";
+import type { ToolPermission } from "../src/lib/types.ts";
 
 // The Rust tool names, in `mcp_server::TOOLS` order.
 const RUST_TOOLS = ["gmail_search_threads", "gmail_get_thread", "gmail_get_message", "gmail_list_labels"];
@@ -141,5 +147,128 @@ describe("Gmail permissions tab (TASK-024 A2)", () => {
     ];
     const missing = texts.filter((t) => !readme.includes(t));
     assert.deepEqual(missing, []);
+  });
+});
+
+// Step 7 fix r1 (code review r1, Major): overlapping saves of different rows.
+// The backend is a map; each save is a promise the test settles by hand, in
+// any order, the way the component's functional setState applies them.
+describe("Gmail permission saves overlap (Step 7 fix r1)", () => {
+  type Pending = {
+    tool: string;
+    permission: ToolPermission;
+    resolve: () => void;
+    reject: (e: Error) => void;
+  };
+
+  const panel = () => {
+    const backend: Record<string, ToolPermission> = withDefaults({});
+    let state: PermissionsState = loadedPermissions(backend);
+    const calls: Pending[] = [];
+    const update = (fn: (s: PermissionsState) => PermissionsState) => {
+      state = fn(state);
+    };
+    const save = (tool: string, permission: ToolPermission) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        calls.push({
+          tool,
+          permission,
+          // Like Rust: the write happens, then the whole map comes back.
+          resolve: () => {
+            backend[tool] = permission;
+            resolve({ ...backend });
+          },
+          reject,
+        });
+      });
+    const change = (tool: string, permission: ToolPermission) =>
+      savePermission(update, save, (e) => (e as Error).message, tool, permission);
+    return { backend, calls, change, state: () => state, shown: () => shownPermissions(state) };
+  };
+
+  test("both fail, in request order: every row shows the backend's value (Kenny's repro)", async () => {
+    const p = panel();
+    const first = p.change("gmail_get_thread", "block");
+    const second = p.change("gmail_list_labels", "block");
+    assert.equal(p.shown().gmail_get_thread, "block");
+    assert.equal(p.shown().gmail_list_labels, "block");
+    assert.ok(isSaving(p.state(), "gmail_get_thread"));
+    assert.ok(isSaving(p.state(), "gmail_list_labels"));
+    assert.ok(!isSaving(p.state(), "gmail_search_threads"));
+    p.calls[0].reject(new Error("disk is full"));
+    await first;
+    assert.equal(p.shown().gmail_get_thread, "allow", "its own change is undone");
+    assert.equal(p.shown().gmail_list_labels, "block", "the other change is still in flight");
+    assert.ok(!isSaving(p.state(), "gmail_get_thread"));
+    assert.ok(isSaving(p.state(), "gmail_list_labels"));
+    p.calls[1].reject(new Error("disk is full"));
+    await second;
+    assert.deepEqual(p.shown(), p.backend);
+    assert.deepEqual(p.state().pending, {});
+    assert.equal(p.state().error, saveError("disk is full"));
+  });
+
+  test("both fail, in reverse order", async () => {
+    const p = panel();
+    const first = p.change("gmail_get_thread", "block");
+    const second = p.change("gmail_list_labels", "ask");
+    p.calls[1].reject(new Error("b"));
+    await second;
+    assert.equal(p.shown().gmail_get_thread, "block");
+    assert.equal(p.shown().gmail_list_labels, "allow");
+    p.calls[0].reject(new Error("a"));
+    await first;
+    assert.deepEqual(p.shown(), p.backend);
+    assert.equal(p.state().error, saveError("a"));
+  });
+
+  test("one fails, the other is saved: only the failed row goes back", async () => {
+    const p = panel();
+    const first = p.change("gmail_get_thread", "block");
+    const second = p.change("gmail_list_labels", "ask");
+    p.calls[0].reject(new Error("disk is full"));
+    await first;
+    p.calls[1].resolve();
+    await second;
+    assert.equal(p.backend.gmail_get_thread, "allow");
+    assert.equal(p.backend.gmail_list_labels, "ask");
+    assert.deepEqual(p.shown(), p.backend);
+    assert.equal(p.state().error, undefined, "a later save clears the error, as before");
+  });
+
+  test("the first is saved after the second failed: its answer never brings back the other's change", async () => {
+    const p = panel();
+    const first = p.change("gmail_get_thread", "block");
+    const second = p.change("gmail_list_labels", "ask");
+    p.calls[1].reject(new Error("x"));
+    await second;
+    p.calls[0].resolve();
+    await first;
+    assert.deepEqual(p.shown(), { ...withDefaults({}), gmail_get_thread: "block" });
+    assert.deepEqual(p.shown(), p.backend);
+  });
+
+  test("both saved, answers out of order: an older answer doesn't undo a newer save", async () => {
+    const p = panel();
+    const first = p.change("gmail_get_thread", "block");
+    const second = p.change("gmail_list_labels", "ask");
+    // The first write lands, its answer is late; the second lands and answers.
+    p.calls[0].resolve();
+    const lateFirst = first;
+    p.calls[1].resolve();
+    await second;
+    await lateFirst;
+    assert.deepEqual(p.shown(), p.backend);
+    assert.deepEqual(p.shown(), { ...withDefaults({}), gmail_get_thread: "block", gmail_list_labels: "ask" });
+    assert.deepEqual(p.state().pending, {});
+  });
+
+  test("a saved change takes the backend's value for its tool", async () => {
+    const p = panel();
+    const done = p.change("gmail_search_threads", "ask");
+    p.calls[0].resolve();
+    await done;
+    assert.deepEqual(p.state().saved, p.backend);
+    assert.equal(p.state().error, undefined);
   });
 });

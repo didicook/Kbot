@@ -62,6 +62,67 @@ export function withDefaults(saved: Record<string, unknown>): Record<string, Too
   return out;
 }
 
+/**
+ * The tab's values (Step 7 fix r1). `saved` is what the backend confirmed,
+ * per tool; `pending` holds the change being saved for each tool whose save
+ * is in flight (its row is disabled meanwhile). A failed save drops only its
+ * own tool's pending change, so overlapping saves never put back another
+ * row's unsaved value.
+ */
+export interface PermissionsState {
+  saved: Record<string, ToolPermission>;
+  pending: Record<string, ToolPermission>;
+  error?: string;
+}
+
+/** The state once the permissions have loaded. */
+export const loadedPermissions = (map: Record<string, unknown>): PermissionsState => ({
+  saved: withDefaults(map),
+  pending: {},
+});
+
+/** What each row's dropdown shows: its change in flight, else its saved value. */
+export const shownPermissions = (state: PermissionsState): Record<string, ToolPermission> => ({
+  ...state.saved,
+  ...state.pending,
+});
+
+/** Whether `tool`'s save is in flight. */
+export const isSaving = (state: PermissionsState, tool: string) => tool in state.pending;
+
+const withoutTool = (pending: Record<string, ToolPermission>, tool: string) => {
+  const rest = { ...pending };
+  delete rest[tool];
+  return rest;
+};
+
+/**
+ * Saves `tool`'s new permission. `update` applies a change to the current
+ * state (React's functional `setState`), so each response is applied to the
+ * state as it is then, never to a snapshot taken when the save started. On
+ * success only `tool`'s saved value is taken from the backend's answer; on
+ * failure only `tool`'s change is undone, and the error is shown.
+ */
+export async function savePermission(
+  update: (change: (state: PermissionsState) => PermissionsState) => void,
+  save: (tool: string, permission: ToolPermission) => Promise<Record<string, unknown>>,
+  errorText: (e: unknown) => string,
+  tool: string,
+  permission: ToolPermission,
+): Promise<void> {
+  update((s) => ({ ...s, pending: { ...s.pending, [tool]: permission } }));
+  try {
+    const map = withDefaults(await save(tool, permission));
+    update((s) => ({
+      saved: { ...s.saved, [tool]: map[tool] },
+      pending: withoutTool(s.pending, tool),
+      error: undefined,
+    }));
+  } catch (e) {
+    update((s) => ({ ...s, pending: withoutTool(s.pending, tool), error: saveError(errorText(e)) }));
+  }
+}
+
 /** Whether `tool` is one of the rows (the mock's `Unknown Gmail tool` check). */
 export const isGmailTool = (tool: string) => GMAIL_TOOL_ROWS.some((row) => row.tool === tool);
 

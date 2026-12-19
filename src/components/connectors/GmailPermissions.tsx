@@ -6,13 +6,16 @@ import { useEffect, useState } from "react";
 import { backend, errorText } from "../../lib/api";
 import {
   GMAIL_TOOL_ROWS,
+  isSaving,
+  loadedPermissions,
   loadError,
   PERMISSION_OPTIONS,
   PERMISSIONS_FOOTER,
   PERMISSIONS_INTRO,
+  type PermissionsState,
   permissionLabel,
-  saveError,
-  withDefaults,
+  savePermission,
+  shownPermissions,
 } from "../../lib/gmailPermissions";
 import type { ToolPermission } from "../../lib/types";
 import { ChevronDownIcon } from "../Icons";
@@ -20,38 +23,29 @@ import { ChevronDownIcon } from "../Icons";
 const ErrorLine = ({ text }: { text: string }) => <p className="text-[12.5px] leading-[18px] text-danger">{text}</p>;
 
 export function GmailPermissions() {
-  const [saved, setSaved] = useState<Record<string, ToolPermission>>();
+  const [state, setState] = useState<PermissionsState>();
   const [failed, setFailed] = useState<string>();
-  const [saving, setSaving] = useState<string>();
-  const [error, setError] = useState<string>();
 
   useEffect(() => {
     let live = true;
     backend
       .gmailPermissions()
-      .then((map) => live && setSaved(withDefaults(map)))
+      .then((map) => live && setState(loadedPermissions(map)))
       .catch((e) => live && setFailed(loadError(errorText(e))));
     return () => {
       live = false;
     };
   }, []);
 
-  const change = async (tool: string, permission: ToolPermission) => {
-    if (!saved) return;
-    const before = saved;
-    setSaved({ ...before, [tool]: permission });
-    setSaving(tool);
-    try {
-      setSaved(withDefaults(await backend.setGmailPermission(tool, permission)));
-      setError(undefined);
-    } catch (e) {
-      // Back to the saved value.
-      setSaved(before);
-      setError(saveError(errorText(e)));
-    } finally {
-      setSaving(undefined);
-    }
+  // Each response updates the state as it is then (Step 7 fix r1), so
+  // overlapping saves of different rows never undo each other.
+  const change = (tool: string, permission: ToolPermission) => {
+    if (!state) return;
+    const update = (fn: (s: PermissionsState) => PermissionsState) => setState((s) => s && fn(s));
+    void savePermission(update, (t, p) => backend.setGmailPermission(t, p), errorText, tool, permission);
   };
+
+  const shown = state && shownPermissions(state);
 
   return (
     <div className="flex flex-col gap-3 pt-3 text-[13px] leading-[19px] text-ink">
@@ -59,7 +53,8 @@ export function GmailPermissions() {
       {failed ? (
         <ErrorLine text={failed} />
       ) : (
-        saved && (
+        state &&
+        shown && (
           <div className="flex flex-col gap-1">
             <ul className="flex flex-col divide-y divide-divider">
               {GMAIL_TOOL_ROWS.map((row) => (
@@ -75,9 +70,9 @@ export function GmailPermissions() {
                   <span className="relative flex shrink-0 items-center">
                     <select
                       aria-label={permissionLabel(row.name)}
-                      value={saved[row.tool]}
-                      disabled={saving === row.tool}
-                      onChange={(e) => void change(row.tool, e.target.value as ToolPermission)}
+                      value={shown[row.tool]}
+                      disabled={isSaving(state, row.tool)}
+                      onChange={(e) => change(row.tool, e.target.value as ToolPermission)}
                       className="appearance-none rounded-[8px] border border-field-line bg-surface py-1 pr-6 pl-2 text-[13px] text-ink disabled:opacity-60"
                     >
                       {PERMISSION_OPTIONS.map((option) => (
@@ -91,7 +86,7 @@ export function GmailPermissions() {
                 </li>
               ))}
             </ul>
-            {error && <ErrorLine text={error} />}
+            {state.error && <ErrorLine text={state.error} />}
           </div>
         )
       )}
