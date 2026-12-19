@@ -478,7 +478,8 @@ fn default_true() -> bool {
 }
 
 /// Connectors a bot may use (A.8), stored in its config. Every one is off by
-/// default; there is no switch yet (TASK-023).
+/// default; the Gmail switch is in Edit › Agent Info and the settings panel
+/// (TASK-023).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BotConnectors {

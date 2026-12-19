@@ -61,6 +61,12 @@
 // emails matched, so the job didn't run.". Gmail not connected (any other
 // `?gmail=`): only "Couldn't read Gmail: connect it again in Kbot Settings ›
 // Connectors.". The mock has no prompts, so the emails block is desktop-only.
+// Gmail per bot (TASK-023): the switch saves `connectors.gmail` like any
+// config field. The mock has no Gmail tools server, so a bot with Gmail on and
+// Gmail connected just replies as before; with Gmail not connected (`?gmail=`
+// none, client or reconnect) its next message or Run now first posts
+// "Gmail is off: connect it again in Kbot Settings › Connectors." once, like
+// `agent::GmailNotices` (again after Gmail worked or the switch changed).
 
 import type { Backend } from "./api";
 import {
@@ -703,8 +709,19 @@ function setupCommand(botId: string) {
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
     // Like `setup::restart`, which keeps the saved config: the switches stay as they are.
-    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory };
+    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory, connectors } = b.config;
+    b.config = {
+      ...structuredClone(EMPTY_CONFIG),
+      provider,
+      model,
+      codexModel,
+      antigravityModel,
+      effort,
+      webAccess,
+      extendedTools,
+      memory,
+      connectors: structuredClone(connectors ?? EMPTY_CONFIG.connectors),
+    };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -1416,6 +1433,28 @@ function startGmail(mode: string | null): Connector | null {
 }
 
 let gmail: Connector | null = startGmail(query.get("gmail"));
+
+/** Rust `agent::GMAIL_DISCONNECTED_LINE` (TASK-023 A4). */
+const GMAIL_DISCONNECTED_LINE = "Gmail is off: connect it again in Kbot Settings › Connectors.";
+/** Bots whose Gmail line is showing, like `agent::GmailNotices`. */
+const gmailShown = new Set<string>();
+
+/**
+ * Before a reply: a Claude or Codex bot with Gmail on while Gmail isn't
+ * connected gets the line once; Gmail working (or off) forgets it.
+ */
+function gmailNotice(botId: string) {
+  const b = bot(botId);
+  const provider = b.config.provider ?? appSettings.provider;
+  const on = (b.config.connectors?.gmail ?? false) && provider !== "antigravity";
+  if (!on || gmail?.status === "connected") {
+    gmailShown.delete(botId);
+    return;
+  }
+  if (gmailShown.has(botId)) return;
+  gmailShown.add(botId);
+  push(botId, { type: "system", text: GMAIL_DISCONNECTED_LINE });
+}
 const connectorListeners = new Set<(connectors: Connector[]) => void>();
 const connectorList = (): Connector[] => (gmail ? [structuredClone(gmail)] : []);
 const emitConnectors = () => connectorListeners.forEach((cb) => cb(connectorList()));
@@ -1527,7 +1566,10 @@ export const mockBackend: Backend = {
     else if (/ask me|approval/i.test(text)) askPermission(botId, /ask me/i.test(text));
     else {
       const answer = `On it: “${text.trim()}”. (Browser mock, run \`npm run tauri dev\` for Claude.)`;
-      maybeRotate(botId, () => reply(botId, answer, () => measure(botId, [...text.trim()].length + [...answer].length)));
+      maybeRotate(botId, () => {
+        gmailNotice(botId);
+        reply(botId, answer, () => measure(botId, [...text.trim()].length + [...answer].length));
+      });
     }
     return { ...message };
   },
@@ -1704,6 +1746,8 @@ export const mockBackend: Backend = {
       JSON.stringify(b.config) !== JSON.stringify(config);
     if (failAiSaves && onlyAi) throw new Error("The bot's settings couldn't be written (mock)");
     if (slowAiSaves && onlyAi) await new Promise((r) => setTimeout(r, 1500));
+    // Like `commands::update_bot_config`: a changed Gmail switch shows the line again.
+    if (JSON.stringify(b.config.connectors) !== JSON.stringify(config.connectors)) gmailShown.delete(botId);
     b.config = structuredClone(config);
     emitBots();
     return structuredClone(b);
@@ -1740,7 +1784,8 @@ export const mockBackend: Backend = {
       result = `Here's today's result for: ${task} (Browser mock, ${count})`;
     }
     push(botId, { type: "system", text: header });
-    maybeRotate(botId, () =>
+    maybeRotate(botId, () => {
+      gmailNotice(botId);
       reply(
         botId,
         result,
@@ -1751,8 +1796,8 @@ export const mockBackend: Backend = {
           emitBots();
         },
         true,
-      ),
-    );
+      );
+    });
   },
   listTags: async () => sortedTags(),
   createTag: async (name, botId) => {

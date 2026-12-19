@@ -2,7 +2,9 @@
 //! (see `claude.rs`, `codex.rs`, `antigravity.rs`, picked in Kbot > Settings…) driven from its own async task; its output is streamed into the chat through
 //! `kbot://message` upserts, so the window never blocks on the model.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone};
@@ -11,7 +13,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::antigravity::{self, AntigravityStatus};
-use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
+use crate::claude::{self, ClaudeStatus, Event, Exit, McpServer, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::e2e_window;
 use crate::events;
@@ -233,6 +235,8 @@ fn json_spec(
         json_schema: Some(schema),
         cwd,
         extended_tools: extended,
+        // Never Kbot's Gmail server (TASK-023 D7).
+        mcp: None,
     }
 }
 
@@ -342,6 +346,17 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         (false, Some(id)) => Session::Resume(id),
     };
     let resume = matches!(session, Session::Resume(_));
+    // Kbot's Gmail server for this run, decided once (TASK-023 B5.3). Not
+    // under the store lock: `gmail_connected` takes it.
+    let connected = crate::connectors::gmail_connected(&state.store);
+    let gmail = gmail_for_run(&bot.config, provider, connected, state.mcp.url(), &ticket.mcp_secret);
+    if let Some(text) = state.gmail_notices.line(bot_id, &gmail) {
+        post(app, bot_id, MessageBody::System { text: text.into() });
+    }
+    let mcp = match gmail {
+        GmailRun::Server(server) => Some(server),
+        _ => None,
+    };
     let memory = turn_memory(app, &bot, provider, resume);
     let part = emails.as_ref().map(|e| e.0.as_str());
     let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now(), part));
@@ -358,6 +373,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         json_schema: None,
         cwd: workdir(app, bot_id),
         extended_tools: bot.config.extended_tools,
+        mcp,
     };
     let mut input = ticket.input.lock().await;
     let job = matches!(trigger, Trigger::Job { .. });
@@ -500,6 +516,73 @@ fn post_gmail_error(app: &AppHandle, bot: &Bot, line: String) {
 fn set_gmail_after(app: &AppHandle, bot_id: &str, searched_at: i64) {
     if let Err(e) = app.state::<AppState>().store.lock().unwrap().set_gmail_after(bot_id, Some(searched_at)) {
         eprintln!("gmail {bot_id}: saving when the job searched failed: {e}");
+    }
+}
+
+/// The line when a bot has Gmail on but Gmail isn't connected (TASK-023 A4).
+pub const GMAIL_DISCONNECTED_LINE: &str = "Gmail is off: connect it again in Kbot Settings \u{203a} Connectors.";
+/// The line when Gmail is connected but Kbot's Gmail tools server didn't start (TASK-023 D6).
+pub const GMAIL_UNAVAILABLE_LINE: &str = "Gmail tools aren't available: restart Kbot to use Gmail.";
+
+/// What a run gets for Gmail (TASK-023 A3.1 / A4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GmailRun {
+    /// Switch off, or a provider without MCP (Antigravity): nothing, no line.
+    Off,
+    /// Kbot's Gmail server for this run.
+    Server(McpServer),
+    /// On, but Gmail isn't connected: no server, `GMAIL_DISCONNECTED_LINE`.
+    Disconnected,
+    /// On and connected, but the server didn't start: no server, `GMAIL_UNAVAILABLE_LINE`.
+    Unavailable,
+}
+
+/// Whether a run of a bot with `config` on `provider` gets Kbot's Gmail
+/// server: the switch is on, the CLI can take an MCP server (Claude Code,
+/// Codex), Gmail is `connected` and the server has a `url`. `secret` is the
+/// run's `Ticket.mcp_secret`.
+pub fn gmail_for_run(config: &AgentConfig, provider: Provider, connected: bool, url: Option<String>, secret: &str) -> GmailRun {
+    if !config.connectors.gmail || provider == Provider::Antigravity {
+        return GmailRun::Off;
+    }
+    if !connected {
+        return GmailRun::Disconnected;
+    }
+    match url {
+        Some(url) => GmailRun::Server(McpServer { url, secret: secret.to_string() }),
+        None => GmailRun::Unavailable,
+    }
+}
+
+/// The Gmail line last shown per bot since launch (TASK-023 A4, D4). In
+/// memory only, so a restart shows it again. Ids aren't reused, so a deleted
+/// bot's entry is harmless.
+#[derive(Default)]
+pub struct GmailNotices(Mutex<HashMap<String, &'static str>>);
+
+impl GmailNotices {
+    /// The line to post before this run's reply, if any. `Off` and `Server`
+    /// forget the bot, so the next problem is shown again; the same problem
+    /// twice in a row is shown once; a different one is shown.
+    pub fn line(&self, bot_id: &str, run: &GmailRun) -> Option<&'static str> {
+        let mut shown = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let text = match run {
+            GmailRun::Off | GmailRun::Server(_) => {
+                shown.remove(bot_id);
+                return None;
+            }
+            GmailRun::Disconnected => GMAIL_DISCONNECTED_LINE,
+            GmailRun::Unavailable => GMAIL_UNAVAILABLE_LINE,
+        };
+        match shown.insert(bot_id.to_string(), text) {
+            Some(previous) if previous == text => None,
+            _ => Some(text),
+        }
+    }
+
+    /// The bot's Gmail switch changed: its next problem is shown again.
+    pub fn forget(&self, bot_id: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(bot_id);
     }
 }
 
@@ -1357,6 +1440,8 @@ mod tests {
             instructions: "Be kind.".into(),
             extended_tools: true,
             workspace_folders: vec!["/Users/me/notes".into()],
+            // TASK-023 U9: Gmail on doesn't reach structured calls either.
+            connectors: crate::models::BotConnectors { gmail: true },
             ..AgentConfig::default()
         });
         assert!(with_memory.config.memory);
@@ -1386,10 +1471,79 @@ mod tests {
             // This flag also drives `as_bot_error`: `ask_json` (onboarding,
             // /setup) never gets the isolation hint, even with tools on.
             assert_eq!(spec.extended_tools, as_bot);
+            // Never Kbot's Gmail server (TASK-023 D7).
+            assert_eq!(spec.mcp, None, "as_bot={as_bot}");
             // Nor anywhere in the CLI's arguments.
             let args = spec.args().join("\n");
             assert!(!args.contains("# Memory") && !args.contains("What you remember from earlier conversations"), "{args}");
+            assert!(!args.contains("--mcp-config") && !args.contains("kbot_gmail"), "{args}");
         }
+    }
+
+    /// TASK-023 U7: who gets Kbot's Gmail server, in A3.1's order.
+    #[test]
+    fn gmail_for_run_rules() {
+        let on = AgentConfig { connectors: crate::models::BotConnectors { gmail: true }, ..AgentConfig::default() };
+        let off = AgentConfig::default();
+        let url = || Some("http://127.0.0.1:5/mcp".to_string());
+        let all = [Provider::Claude, Provider::Codex, Provider::Antigravity];
+        // Switch off: nothing, whatever the rest.
+        for provider in all {
+            for connected in [false, true] {
+                for u in [url(), None] {
+                    assert_eq!(gmail_for_run(&off, provider, connected, u, "s"), GmailRun::Off, "{provider:?}");
+                }
+            }
+            // Also for an older config without `connectors`.
+            let old: AgentConfig = serde_json::from_str(r#"{"description":"x"}"#).unwrap();
+            assert_eq!(gmail_for_run(&old, provider, true, url(), "s"), GmailRun::Off);
+        }
+        // Antigravity: never, even with the switch on.
+        for connected in [false, true] {
+            for u in [url(), None] {
+                assert_eq!(gmail_for_run(&on, Provider::Antigravity, connected, u, "s"), GmailRun::Off);
+            }
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(gmail_for_run(&on, provider, false, url(), "s"), GmailRun::Disconnected, "{provider:?}");
+            assert_eq!(gmail_for_run(&on, provider, false, None, "s"), GmailRun::Disconnected, "{provider:?}");
+            assert_eq!(gmail_for_run(&on, provider, true, None, "s"), GmailRun::Unavailable, "{provider:?}");
+            assert_eq!(
+                gmail_for_run(&on, provider, true, url(), "the-run-secret"),
+                GmailRun::Server(McpServer { url: "http://127.0.0.1:5/mcp".into(), secret: "the-run-secret".into() }),
+                "{provider:?}"
+            );
+        }
+    }
+
+    /// TASK-023 U8: the Gmail line once per situation, per bot (A4, D4).
+    #[test]
+    fn gmail_line_once_per_session() {
+        assert_eq!(GMAIL_DISCONNECTED_LINE, "Gmail is off: connect it again in Kbot Settings \u{203a} Connectors.");
+        assert_eq!(GMAIL_UNAVAILABLE_LINE, "Gmail tools aren't available: restart Kbot to use Gmail.");
+        let server = GmailRun::Server(McpServer { url: "u".into(), secret: "s".into() });
+        let notices = GmailNotices::default();
+        let line = |bot: &str, run: &GmailRun| notices.line(bot, run);
+
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
+        assert_eq!(line("a", &GmailRun::Disconnected), None, "not again while it stays the same");
+        assert_eq!(line("a", &server), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE), "worked in between");
+        assert_eq!(line("a", &GmailRun::Unavailable), Some(GMAIL_UNAVAILABLE_LINE), "the reason changed");
+        assert_eq!(line("a", &GmailRun::Unavailable), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE), "changed back");
+        assert_eq!(line("a", &GmailRun::Off), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE), "switch was off in between");
+        // Saving a changed switch forgets it too, even without a run in between.
+        notices.forget("a");
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
+        // Bot b is independent of bot a.
+        assert_eq!(line("b", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
+        assert_eq!(line("a", &GmailRun::Disconnected), None);
+        assert_eq!(line("b", &GmailRun::Off), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), None, "b's change leaves a alone");
+        // A restart (a new `GmailNotices`) shows it again.
+        assert_eq!(GmailNotices::default().line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
     }
 
     /// TASK-002 AC-2.2: `ask_json_as_bot` (team planning, reviews and the
@@ -1715,6 +1869,7 @@ mod tests {
                 json_schema: None,
                 cwd: dir.join("cwd"),
                 extended_tools: false,
+                mcp: None,
             };
             let mut events = Vec::new();
             let exit = claude::run(&bin, &spec, std::sync::Arc::new(tokio::sync::Notify::new()), None, |e| {

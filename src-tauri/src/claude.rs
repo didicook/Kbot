@@ -147,6 +147,9 @@ fn command(bin: &Path) -> Command {
             cmd.env("PATH", path);
         }
     }
+    // Claude Code gets Kbot's MCP secret in `--mcp-config` only; an inherited
+    // value never reaches the bot (TASK-023 D3).
+    cmd.env_remove(crate::mcp_server::TOKEN_ENV);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd
 }
@@ -240,6 +243,30 @@ pub enum Session {
     Ephemeral,
 }
 
+/// Kbot's Gmail tools server for one run (TASK-023). `secret` is the run's
+/// `Ticket.mcp_secret`: never logged, never in `Debug`.
+#[derive(Clone, PartialEq)]
+pub struct McpServer {
+    pub url: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for McpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServer").field("url", &self.url).field("secret", &"<hidden>").finish()
+    }
+}
+
+/// `--mcp-config` value naming Kbot's server (TASK-023 A3.2).
+pub fn mcp_config_json(server: &McpServer) -> String {
+    json!({"mcpServers": {crate::mcp_server::SERVER_NAME: {
+        "type": "http",
+        "url": server.url,
+        "headers": {"Authorization": format!("Bearer {}", server.secret)},
+    }}})
+    .to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct RunSpec {
     pub prompt: String,
@@ -255,6 +282,9 @@ pub struct RunSpec {
     /// Load the user's settings, CLAUDE.md, hooks, plugins and MCP servers,
     /// and connect Claude in Chrome (`AgentConfig::extended_tools`).
     pub extended_tools: bool,
+    /// Kbot's Gmail server for this run, or `None` (TASK-023). Set only by
+    /// `agent::run`; structured calls never get it.
+    pub mcp: Option<McpServer>,
 }
 
 impl RunSpec {
@@ -284,6 +314,12 @@ impl RunSpec {
             false => &["--setting-sources", "", "--strict-mcp-config"],
         };
         args.extend(sources.iter().map(|s| s.to_string()));
+        // Kbot's Gmail server for this process only: with `--strict-mcp-config`
+        // the only server, else added to the user's own. `--mcp-config` is
+        // variadic, so an option (`--system-prompt`) must follow it.
+        if let Some(server) = &self.mcp {
+            args.extend(["--mcp-config".into(), mcp_config_json(server)]);
+        }
         args.extend(["--system-prompt".into(), self.system_prompt.clone()]);
         match &self.session {
             Session::New(id) => args.extend(["--session-id".into(), id.clone()]),
@@ -736,6 +772,7 @@ mod tests {
             json_schema: None,
             cwd: PathBuf::from("/tmp"),
             extended_tools: false,
+            mcp: None,
         };
         let args = spec.args().join("|");
         assert!(args.contains("|--model|sonnet|--effort|low"));
@@ -766,6 +803,84 @@ mod tests {
         assert!(!args.contains("--strict-mcp-config"));
         assert!(args.contains("|--permission-mode|bypassPermissions|"));
     }
+    fn gmail_server() -> McpServer {
+        McpServer { url: "http://127.0.0.1:5/mcp".into(), secret: "s3cr3t-run-secret".into() }
+    }
+
+    fn chat_spec(extended_tools: bool, mcp: Option<McpServer>) -> RunSpec {
+        RunSpec {
+            prompt: "hi".into(),
+            system_prompt: "You are Bot.".into(),
+            session: Session::Resume("s1".into()),
+            tools: Tools::AllExcept(vec!["WebSearch", "WebFetch"]),
+            add_dirs: vec!["/a".into()],
+            model: Some("sonnet".into()),
+            effort: Some(Effort::Low),
+            json_schema: None,
+            cwd: PathBuf::from("/tmp"),
+            extended_tools,
+            mcp,
+        }
+    }
+
+    /// TASK-023 U1: `--mcp-config` names only `kbot_gmail`, right after the
+    /// setting sources and before `--system-prompt`; nothing else changes.
+    #[test]
+    fn args_pass_kbot_gmail_server() {
+        let expected = json!({"mcpServers": {"kbot_gmail": {
+            "type": "http",
+            "url": "http://127.0.0.1:5/mcp",
+            "headers": {"Authorization": "Bearer s3cr3t-run-secret"},
+        }}});
+        for extended in [false, true] {
+            let without = chat_spec(extended, None).args();
+            let with = chat_spec(extended, Some(gmail_server())).args();
+            // Gmail off: exactly today's arguments.
+            assert!(!without.contains(&"--mcp-config".to_string()));
+            assert!(!without.join("|").contains("kbot_gmail"));
+
+            let at = with.iter().position(|a| a == "--mcp-config").unwrap();
+            let config: Value = serde_json::from_str(&with[at + 1]).unwrap();
+            assert_eq!(config, expected, "extended={extended}");
+            assert_eq!(with[at + 2], "--system-prompt", "the variadic flag is closed by an option");
+            // Removing the flag and its value gives back the Gmail-off arguments.
+            let mut rest = with.clone();
+            rest.drain(at..at + 2);
+            assert_eq!(rest, without, "extended={extended}");
+
+            let joined = with.join("|");
+            assert!(joined.contains("|--tools|default|--disallowedTools|WebSearch WebFetch|"));
+            assert!(!with.iter().any(|a| a.starts_with("mcp__")), "no MCP tool is ever disallowed");
+            assert!(!with.contains(&"hi".to_string()), "prompt goes to stdin");
+            if extended {
+                assert!(joined.contains("|--setting-sources|user,project,local|--chrome|--mcp-config|"));
+                assert!(!joined.contains("--strict-mcp-config"));
+            } else {
+                assert!(joined.contains("|--setting-sources||--strict-mcp-config|--mcp-config|"));
+            }
+        }
+    }
+
+    /// TASK-023 U2: the run secret never shows in `{:?}`.
+    #[test]
+    fn mcp_secret_never_in_debug() {
+        let server = gmail_server();
+        let spec = chat_spec(false, Some(server.clone()));
+        for text in [format!("{server:?}"), format!("{spec:?}"), format!("{:?}", Some(&server))] {
+            assert!(!text.contains("s3cr3t-run-secret"), "{text}");
+            assert!(text.contains("http://127.0.0.1:5/mcp"), "{text}");
+            assert!(text.contains("<hidden>"), "{text}");
+        }
+    }
+
+    /// TASK-023 U3: an inherited `KBOT_MCP_TOKEN` never reaches Claude Code.
+    #[test]
+    fn child_env_drops_token() {
+        let cmd = command(Path::new("/bin/echo"));
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(envs.contains(&(std::ffi::OsStr::new("KBOT_MCP_TOKEN"), None)), "{envs:?}");
+    }
+
     #[test]
     fn memory_reaches_the_system_prompt_flag() {
         let system_prompt = "You are Bot.\n\n# Memory\nWhat you remember from earlier conversations with this user. It can be out of date: if the user says otherwise, the user is right.\n\n## Facts\n- (preference) Always answer in Vietnamese.\n\n# Access\n\nAll tools.".to_string();
@@ -780,6 +895,7 @@ mod tests {
             json_schema: None,
             cwd: PathBuf::from("/tmp"),
             extended_tools: false,
+            mcp: None,
         };
         for session in [Session::New("s1".into()), Session::Resume("s1".into())] {
             spec.session = session;

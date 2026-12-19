@@ -383,6 +383,18 @@ export interface AgentConfig {
    * said while it was off (background flush, TASK-005).
    */
   memory: boolean;
+  /**
+   * Connectors this bot may use (TASK-022). The Gmail switch is in Edit ›
+   * Agent Info and the settings panel's Access (TASK-023); changing it starts
+   * a new CLI session. Read it as `config.connectors?.gmail ?? false`: old
+   * drafts and the mock's imported bots may lack it.
+   */
+  connectors: BotConnectors;
+}
+
+/** Mirrors `models::BotConnectors` (TASK-022/023). Every connector is off by default. */
+export interface BotConnectors {
+  gmail: boolean;
 }
 
 /** What a memory fact is about. Mirrors `models::MemoryKind`. */
@@ -537,6 +549,7 @@ export const EMPTY_CONFIG: AgentConfig = {
   effort: null,
   extendedTools: false,
   memory: true,
+  connectors: { gmail: false },
 };
 
 export type Control = "user" | "agent";

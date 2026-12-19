@@ -131,6 +131,20 @@ pub fn list(store: &Mutex<Store>) -> Result<Vec<Connector>> {
     with_store(store, |s| s.connectors())
 }
 
+/// Whether Gmail is connected: a `gmail` row with status `connected`
+/// ("Sign-in expired" is not). The rule a run uses to attach Kbot's Gmail
+/// server (TASK-023 D9), the same as the server's own check. A database
+/// error counts as not connected. Takes the store lock itself.
+pub fn gmail_connected(store: &Mutex<Store>) -> bool {
+    match list(store) {
+        Ok(rows) => rows.iter().any(|c| c.id == GMAIL && c.status == ConnectorStatus::Connected),
+        Err(e) => {
+            eprintln!("Gmail status unreadable: {e}");
+            false
+        }
+    }
+}
+
 /// At startup (review r3 C2): undo steps owed before a restart are lost, so
 /// the keychain may hold a refresh token that isn't the sign-in the row
 /// names (a cancelled sign-in's, say). Such a token is never used: it is
@@ -2348,5 +2362,22 @@ mod tests {
         let failing: google::Opener = Arc::new(|_: &str| Err("no browser".to_string()));
         let google = Google::new(Endpoints::google(), Arc::new(MemoryStore::default()), failing);
         assert_eq!(open_help(&google, "setup"), Err("Couldn't open your browser: no browser".to_string()));
+    }
+
+    /// TASK-023 U10: only a `connected` row counts.
+    #[test]
+    fn gmail_connected_only_when_connected() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        assert!(!gmail_connected(&store), "no row");
+        store.lock().unwrap().set_connector_client(GMAIL, "my-kbot-123", "client-1").unwrap();
+        assert!(!gmail_connected(&store), "client only");
+        store.lock().unwrap().set_connector_connected(GMAIL, EMAIL, SCOPE, 1).unwrap();
+        assert!(gmail_connected(&store), "connected");
+        store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Reconnect).unwrap();
+        assert!(!gmail_connected(&store), "sign-in expired");
+        store.lock().unwrap().set_connector_status(GMAIL, ConnectorStatus::Connected).unwrap();
+        assert!(gmail_connected(&store));
+        store.lock().unwrap().clear_connector_connection(GMAIL).unwrap();
+        assert!(!gmail_connected(&store), "disconnected");
     }
 }
