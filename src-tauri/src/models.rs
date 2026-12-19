@@ -468,10 +468,22 @@ pub struct AgentConfig {
     /// a new CLI session (see `commands::same_session`).
     #[serde(default = "default_true")]
     pub memory: bool,
+    /// Connectors this bot may use (TASK-022). Off unless the user turns
+    /// them on (TASK-023), including configs saved before it existed.
+    pub connectors: BotConnectors,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Connectors a bot may use (A.8), stored in its config. Every one is off by
+/// default; there is no switch yet (TASK-023).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BotConnectors {
+    /// The Gmail tools of Kbot's MCP server.
+    pub gmail: bool,
 }
 
 impl Default for AgentConfig {
@@ -490,6 +502,7 @@ impl Default for AgentConfig {
             effort: None,
             extended_tools: false,
             memory: true,
+            connectors: BotConnectors::default(),
         }
     }
 }
@@ -1362,6 +1375,24 @@ mod tests {
         let off: AgentConfig = serde_json::from_str(r#"{"memory":false}"#).unwrap();
         assert!(!off.memory);
         assert_eq!(serde_json::to_value(AgentConfig::default()).unwrap()["memory"], true);
+    }
+
+    // TASK-022 M13 (AC-11)
+    #[test]
+    fn bot_connectors_default_off() {
+        let old: AgentConfig = serde_json::from_str(r#"{"instructions":"Hi","memory":true}"#).unwrap();
+        assert!(!old.connectors.gmail);
+        assert!(!AgentConfig::default().connectors.gmail);
+        assert!(!AgentConfig::for_new_bot().connectors.gmail);
+        let partial: AgentConfig = serde_json::from_str(r#"{"connectors":{}}"#).unwrap();
+        assert!(!partial.connectors.gmail);
+        let on: AgentConfig = serde_json::from_str(r#"{"connectors":{"gmail":true}}"#).unwrap();
+        assert!(on.connectors.gmail);
+        let value = serde_json::to_value(&on).unwrap();
+        assert_eq!(value["connectors"], serde_json::json!({ "gmail": true }));
+        let back: AgentConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back, on);
+        assert_eq!(serde_json::to_value(AgentConfig::default()).unwrap()["connectors"]["gmail"], false);
     }
 
     #[test]

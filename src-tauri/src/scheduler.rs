@@ -71,7 +71,7 @@ fn run_due(app: &AppHandle, started_at: i64, armed: &mut Armed) {
 pub fn start_job(app: &AppHandle, bot: &Bot, now: DateTime<Local>) -> bool {
     let state = app.state::<AppState>();
     let Some(schedule) = &bot.config.schedule else { return false };
-    let Some(ticket) = state.runs.start(app, &bot.id) else { return false };
+    let Some(ticket) = state.runs.start_job(app, &bot.id) else { return false };
     // Marked before the run starts, so a slow run isn't started twice.
     if !record_run(&state.store, &bot.id, now.timestamp_millis(), || events::bots_changed(app)) {
         return false;

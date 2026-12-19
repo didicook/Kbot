@@ -386,6 +386,8 @@ mod tests {
             effort: Some(Effort::High),
             extended_tools: true,
             memory: true,
+            // Travels with the bot (TASK-022 AC-11).
+            connectors: crate::models::BotConnectors { gmail: true },
         }
     }
 
