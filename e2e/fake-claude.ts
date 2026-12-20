@@ -41,6 +41,12 @@
 //   1 without the `system/init` event: a CLI that fails before the session
 //   starts. A file, not a flag, so a test can arm one run mid-test.
 //
+// - FAKE_CLAUDE_NO_RESULT_FILE (a path, TASK-021 review r1): while that file
+//   exists, the next chat run deletes it and exits 0 without a `result` line.
+//   File text "empty": right after the `system/init` event (no output);
+//   anything else: after streaming the reply and its `assistant` event
+//   (output cut before the result). A CLI that ends without finishing its turn.
+//
 // - FAKE_CLAUDE_TEAM (a path to a JSON file, read on every call; missing =
 //   stock answers, TASK-016) drives a team lead's structured calls, told
 //   apart by their `--json-schema`: **plan** (has "tasks"), **review** (has
@@ -54,10 +60,24 @@
 //   `holdFile` exists (or its folder is gone), so a test can press Stop while
 //   it is in flight.
 //
+// - Gmail (TASK-023): a chat run whose prompt's last line is `gmail: <query>`
+//   acts as a real MCP client of Kbot's Gmail tools server. With
+//   `--mcp-config`, it takes `mcpServers.kbot_gmail` (`url`,
+//   `headers.Authorization`) from that JSON, then `initialize`,
+//   `notifications/initialized`, `tools/list`, `gmail_search_threads {query}`
+//   and `gmail_get_thread` on the first thread (`answerFromGmail` in
+//   mcp-client.ts), and replies `Gmail answer: <subject of that thread>`
+//   (`Gmail error: <text>` on a tool error). Without `--mcp-config` (or
+//   without `kbot_gmail` in it) it replies `No Gmail tools.` Each such run
+//   appends `{cli: "claude", query, tools, reply}` to FAKE_GMAIL_LOG (JSON
+//   lines; `tools` = the MCP calls made, in order) if set.
+//
 // The prompt arrives on stdin as a stream-json user message
 // (`--input-format stream-json`).
 //
 // Every call's arguments are appended to FAKE_CLAUDE_LOG (JSON lines) if set.
+// Every call's `KBOT_MCP_TOKEN` (the value, or null when unset) is appended to
+// FAKE_CLAUDE_ENV_LOG (JSON lines of {args, KBOT_MCP_TOKEN}) if set (TASK-023).
 // Every `-p` call's arguments and prompt are appended to FAKE_CLAUDE_PROMPTS
 // (JSON lines of {args, prompt}) if set.
 
@@ -65,9 +85,13 @@ import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
+import { answerFromGmail, gmailQuery } from "./mcp-client.ts";
 
 const args = process.argv.slice(2);
 if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify(args) + "\n");
+if (process.env.FAKE_CLAUDE_ENV_LOG) {
+  appendFileSync(process.env.FAKE_CLAUDE_ENV_LOG, JSON.stringify({ args, KBOT_MCP_TOKEN: process.env.KBOT_MCP_TOKEN ?? null }) + "\n");
+}
 
 const out = (event: object) => process.stdout.write(JSON.stringify(event) + "\n");
 const flag = (name: string) => {
@@ -220,6 +244,11 @@ if (schema) {
 }
 
 const last = prompt.trim().split("\n").at(-1) ?? "";
+// A chat run that ends without a result (TASK-021 review r1).
+const noResultFile = process.env.FAKE_CLAUDE_NO_RESULT_FILE;
+const noResult = noResultFile && existsSync(noResultFile) ? readFileSync(noResultFile, "utf8").trim() || "cut" : undefined;
+if (noResultFile && noResult) rmSync(noResultFile, { force: true });
+if (noResult === "empty") process.exit(0);
 
 /** Asks like `--permission-prompt-tool stdio` and waits for Kbot's answer. */
 async function ask(tool: string, input: object) {
@@ -232,7 +261,19 @@ async function ask(tool: string, input: object) {
 }
 
 let reply = `Fake reply to: ${last}`;
-if (/ask me$/i.test(last)) {
+const gmail = gmailQuery(last);
+if (gmail !== null) {
+  // TASK-023: Kbot's Gmail server, if this run was given one.
+  const config = flag("--mcp-config");
+  const server: { url?: string; headers?: { Authorization?: string } } | undefined = config
+    ? JSON.parse(config).mcpServers?.kbot_gmail
+    : undefined;
+  const tools: string[] = [];
+  reply = server?.url
+    ? await answerFromGmail(server.url, (server.headers?.Authorization ?? "").replace(/^Bearer /, ""), gmail, tools)
+    : "No Gmail tools.";
+  if (process.env.FAKE_GMAIL_LOG) appendFileSync(process.env.FAKE_GMAIL_LOG, JSON.stringify({ cli: "claude", query: gmail, tools, reply }) + "\n");
+} else if (/ask me$/i.test(last)) {
   const question = "Coffee or tea?";
   const answer = await ask("AskUserQuestion", {
     questions: [
@@ -284,6 +325,7 @@ out({
 });
 stream({ type: "content_block_stop", index: 0 });
 out({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } });
+if (noResult) process.exit(0);
 out({
   type: "result",
   subtype: "success",

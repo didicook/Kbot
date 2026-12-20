@@ -1,0 +1,199 @@
+{
+  "id": "t-chain",
+  "historyId": "2001",
+  "messages": [
+    {
+      "id": "m-chain-1",
+      "threadId": "t-chain",
+      "labelIds": [
+        "INBOX"
+      ],
+      "snippet": "",
+      "historyId": "1001",
+      "internalDate": "1765965600000",
+      "sizeEstimate": 4096,
+      "payload": {
+        "partId": "",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Alice Example <alice@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "Bob Example <bob@example.com>"
+          },
+          {
+            "name": "Subject",
+            "value": "Q4 numbers"
+          },
+          {
+            "name": "Date",
+            "value": "Wed, 17 Dec 2025 10:00:00 +0000"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=\"UTF-8\""
+          }
+        ],
+        "body": {
+          "size": 69,
+          "data": "SGkgQm9iLA0KDQpDYW4geW91IHNlbmQgdGhlIFE0IG51bWJlcnMgYnkgRnJpZGF5Pw0KDQpUaGFua3MsDQpBbGljZQ0K"
+        }
+      }
+    },
+    {
+      "id": "m-chain-2",
+      "threadId": "t-chain",
+      "labelIds": [
+        "INBOX"
+      ],
+      "snippet": "",
+      "historyId": "1001",
+      "internalDate": "1765969200000",
+      "sizeEstimate": 4096,
+      "payload": {
+        "partId": "",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Bob Example <bob@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "Alice Example <alice@example.com>"
+          },
+          {
+            "name": "Subject",
+            "value": "Re: Q4 numbers"
+          },
+          {
+            "name": "Date",
+            "value": "Wed, 17 Dec 2025 11:00:00 +0000"
+          },
+          {
+            "name": "Content-Type",
+            "value": "text/plain; charset=\"UTF-8\""
+          }
+        ],
+        "body": {
+          "size": 197,
+          "data": "U3VyZSwgSSB3aWxsIHNlbmQgdGhlbSBvbiBUaHVyc2RheS4NCg0KT24gV2VkLCBEZWMgMTcsIDIwMjUgYXQgMTA6MDAgQU0gQWxpY2UgRXhhbXBsZSA8DQphbGljZUBleGFtcGxlLmNvbT4gd3JvdGU6DQoNCj4gSGkgQm9iLA0KPg0KPiBDYW4geW91IHNlbmQgdGhlIFE0IG51bWJlcnMgYnkgRnJpZGF5Pw0KPg0KPiBUaGFua3MsDQo-IEFsaWNlDQo"
+        }
+      }
+    },
+    {
+      "id": "m-chain-3",
+      "threadId": "t-chain",
+      "labelIds": [
+        "INBOX"
+      ],
+      "snippet": "",
+      "historyId": "1001",
+      "internalDate": "1765972800000",
+      "sizeEstimate": 4096,
+      "payload": {
+        "partId": "",
+        "mimeType": "multipart/alternative",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Alice Example <alice@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "Bob Example <bob@example.com>"
+          },
+          {
+            "name": "Subject",
+            "value": "Re: Q4 numbers"
+          },
+          {
+            "name": "Date",
+            "value": "Wed, 17 Dec 2025 12:00:00 +0000"
+          }
+        ],
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "0",
+            "mimeType": "text/html",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=\"UTF-8\""
+              }
+            ],
+            "body": {
+              "size": 683,
+              "data": "PGRpdiBkaXI9Imx0ciI-R3JlYXQsIFRodXJzZGF5IHdvcmtzIGZvciBtZS48L2Rpdj48YnI-PGRpdiBjbGFzcz0iZ21haWxfcXVvdGUiPjxkaXYgZGlyPSJsdHIiIGNsYXNzPSJnbWFpbF9hdHRyIj5PbiBXZWQsIERlYyAxNywgMjAyNSBhdCAxMTowMCBBTSBCb2IgRXhhbXBsZSAmbHQ7PGEgaHJlZj0ibWFpbHRvOmJvYkBleGFtcGxlLmNvbSI-Ym9iQGV4YW1wbGUuY29tPC9hPiZndDsgd3JvdGU6PGJyPjwvZGl2PjxibG9ja3F1b3RlIGNsYXNzPSJnbWFpbF9xdW90ZSIgc3R5bGU9Im1hcmdpbjowcHggMHB4IDBweCAwLjhleDtib3JkZXItbGVmdDoxcHggc29saWQgcmdiKDIwNCwyMDQsMjA0KTtwYWRkaW5nLWxlZnQ6MWV4Ij48ZGl2IGRpcj0ibHRyIj5TdXJlLCBJIHdpbGwgc2VuZCB0aGVtIG9uIFRodXJzZGF5LjwvZGl2Pjxicj48ZGl2IGNsYXNzPSJnbWFpbF9xdW90ZSI-PGRpdiBkaXI9Imx0ciIgY2xhc3M9ImdtYWlsX2F0dHIiPk9uIFdlZCwgRGVjIDE3LCAyMDI1IGF0IDEwOjAwIEFNIEFsaWNlIEV4YW1wbGUgd3JvdGU6PC9kaXY-PGJsb2NrcXVvdGUgY2xhc3M9ImdtYWlsX3F1b3RlIj5IaSBCb2IsPGJyPjxicj5DYW4geW91IHNlbmQgdGhlIFE0IG51bWJlcnMgYnkgRnJpZGF5Pzxicj48YnI-VGhhbmtzLDxicj5BbGljZTwvYmxvY2txdW90ZT48L2Rpdj48L2Jsb2NrcXVvdGU-PC9kaXY-DQo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "m-chain-4",
+      "threadId": "t-chain",
+      "labelIds": [
+        "INBOX",
+        "UNREAD"
+      ],
+      "snippet": "",
+      "historyId": "1001",
+      "internalDate": "1765976400000",
+      "sizeEstimate": 4096,
+      "payload": {
+        "partId": "",
+        "mimeType": "multipart/alternative",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Carol Example <carol@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "Alice Example <alice@example.com>, Bob Example <bob@example.com>"
+          },
+          {
+            "name": "Subject",
+            "value": "RE: Q4 numbers"
+          },
+          {
+            "name": "Date",
+            "value": "Wed, 17 Dec 2025 13:00:00 +0000"
+          }
+        ],
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "",
+            "mimeType": "text/html",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=\"UTF-8\""
+              }
+            ],
+            "body": {
+              "size": 670,
+              "data": "PGh0bWw-PGhlYWQ-PHN0eWxlPnAuTXNvTm9ybWFse21hcmdpbjowY207Zm9udC1zaXplOjExcHR9PC9zdHlsZT48L2hlYWQ-PGJvZHk-PGRpdiBjbGFzcz0iV29yZFNlY3Rpb24xIj48cCBjbGFzcz0iTXNvTm9ybWFsIj5IaSBhbGwsPC9wPjxwIGNsYXNzPSJNc29Ob3JtYWwiPlRoZSBudW1iZXJzIGFyZSBpbiB0aGUgc2hhcmVkIGZvbGRlciBub3cuPC9wPjxwIGNsYXNzPSJNc29Ob3JtYWwiPlJlZ2FyZHMsPGJyPkNhcm9sPC9wPjwvZGl2PjxkaXYgaWQ9ImFwcGVuZG9uc2VuZCI-PC9kaXY-PGhyIHN0eWxlPSJkaXNwbGF5OmlubGluZS1ibG9jazt3aWR0aDo5OCUiPjxkaXYgaWQ9ImRpdlJwbHlGd2RNc2ciIGRpcj0ibHRyIj48Yj5Gcm9tOjwvYj4gQWxpY2UgRXhhbXBsZSAmbHQ7YWxpY2VAZXhhbXBsZS5jb20mZ3Q7PGJyPjxiPlNlbnQ6PC9iPiBXZWRuZXNkYXksIERlY2VtYmVyIDE3LCAyMDI1IDEyOjAwIFBNPGJyPjxiPlRvOjwvYj4gQm9iIEV4YW1wbGUgJmx0O2JvYkBleGFtcGxlLmNvbSZndDs7IENhcm9sIEV4YW1wbGUgJmx0O2Nhcm9sQGV4YW1wbGUuY29tJmd0Ozxicj48Yj5TdWJqZWN0OjwvYj4gUmU6IFE0IG51bWJlcnM8L2Rpdj48ZGl2PjxkaXYgZGlyPSJsdHIiPkdyZWF0LCBUaHVyc2RheSB3b3JrcyBmb3IgbWUuPC9kaXY-PC9kaXY-PC9ib2R5PjwvaHRtbD4NCg"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

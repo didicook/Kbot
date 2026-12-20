@@ -1,0 +1,1 @@
+{"web":{"client_id":"1234567890-webclient.apps.googleusercontent.com","project_id":"my-kbot-123","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","client_secret":"fixture-web-secret-0002","redirect_uris":["https://example.com/callback"]}}

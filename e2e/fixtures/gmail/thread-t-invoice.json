@@ -1,0 +1,129 @@
+{
+  "id": "t-invoice",
+  "historyId": "1001",
+  "messages": [
+    {
+      "id": "m-invoice",
+      "threadId": "t-invoice",
+      "labelIds": [
+        "INBOX",
+        "Label_1"
+      ],
+      "snippet": "Please find the March invoice attached.",
+      "historyId": "1001",
+      "internalDate": "1765789200000",
+      "sizeEstimate": 4096,
+      "payload": {
+        "partId": "",
+        "mimeType": "multipart/mixed",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Billing <billing@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "test@example.com"
+          },
+          {
+            "name": "Subject",
+            "value": "Invoice for March"
+          },
+          {
+            "name": "Date",
+            "value": "Mon, 15 Dec 2025 09:00:00 +0000"
+          }
+        ],
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "0",
+            "mimeType": "multipart/alternative",
+            "filename": "",
+            "headers": [],
+            "body": {
+              "size": 0
+            },
+            "parts": [
+              {
+                "partId": "0.0",
+                "mimeType": "text/plain",
+                "filename": "",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/plain; charset=\"UTF-8\""
+                  }
+                ],
+                "body": {
+                  "size": 41,
+                  "data": "UGxlYXNlIGZpbmQgdGhlIE1hcmNoIGludm9pY2UgYXR0YWNoZWQuDQo"
+                }
+              },
+              {
+                "partId": "0.1",
+                "mimeType": "text/html",
+                "filename": "",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "text/html; charset=\"UTF-8\""
+                  }
+                ],
+                "body": {
+                  "size": 57,
+                  "data": "PGRpdj5QbGVhc2UgZmluZCB0aGUgPGI-TWFyY2ggaW52b2ljZTwvYj4gYXR0YWNoZWQuPC9kaXY-"
+                }
+              }
+            ]
+          },
+          {
+            "partId": "1",
+            "mimeType": "application/pdf",
+            "filename": "invoice-march.pdf",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "application/pdf; name=\"invoice-march.pdf\""
+              },
+              {
+                "name": "Content-Disposition",
+                "value": "attachment; filename=\"invoice-march.pdf\""
+              }
+            ],
+            "body": {
+              "attachmentId": "ANGjdJ-attachment-pdf-0001",
+              "size": 122880
+            }
+          },
+          {
+            "partId": "2",
+            "mimeType": "image/png",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "image/png"
+              },
+              {
+                "name": "Content-ID",
+                "value": "<logo@example.com>"
+              },
+              {
+                "name": "Content-Disposition",
+                "value": "inline"
+              }
+            ],
+            "body": {
+              "attachmentId": "ANGjdJ-attachment-png-0002",
+              "size": 2048
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

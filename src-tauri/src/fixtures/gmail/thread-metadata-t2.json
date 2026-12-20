@@ -1,0 +1,29 @@
+{
+  "id": "t2",
+  "messages": [
+    {
+      "id": "t2-a",
+      "labelIds": [
+        "INBOX"
+      ],
+      "internalDate": "1765873800000",
+      "payload": {
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Bob Example <bob@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "test@example.com"
+          }
+        ],
+        "body": {
+          "size": 40
+        }
+      }
+    }
+  ]
+}

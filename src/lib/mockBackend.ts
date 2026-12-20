@@ -36,6 +36,44 @@
 // 3 s), then posts "Long conversation: started fresh and kept what {bot}
 // remembers." before the reply of the next message or Run now. There are no
 // CLI sessions or prompts here (`<recent_conversation>` is desktop-only).
+// Connectors (TASK-018): one in-memory Gmail connector, starting with none
+// imported. `importGoogleClient` checks the text like Rust (same messages,
+// `src/lib/connectors.ts`); `connectGmail` waits 1.5 s, then connects as
+// test@example.com (Cancel or a second Connect during the wait rejects it
+// "Connection cancelled"). `?connect=denied|noscope|mismatch|invalid_client|timeout`
+// makes it reject after the wait with E8 / E9 / E7 / E10 / E6 instead;
+// `?connect=slow` waits 60 s, so Cancel can be hit by hand. `?keychain=fail`
+// makes import and connect reject "Couldn't save to the keychain: Fake
+// keychain error". Start states (TASK-019): `?gmail=none` (default; any
+// other value too), `?gmail=client` (client my-kbot-123), `?gmail=connected`
+// (test@example.com, client my-kbot-123), `?gmail=reconnect` (same, sign-in
+// expired); they combine with `?connect=` and `?keychain=`.
+// `importGoogleClientFile` (Import client JSON… / Change…) uses the browser's
+// own file picker, then imports the text like `importGoogleClient`; closing
+// the picker resolves `null`. `openConnectorHelp` opens the README address in
+// a new browser tab (`search`: Google's Gmail search help, TASK-021).
+// Emails in scheduled jobs (TASK-021): the Settings panel's Emails part follows
+// the mock connector (`?gmail=connected` shows the switch for a job without
+// emails). Saving a job with an empty custom search fails like Rust. Run now on
+// a job with emails, Gmail connected: "Daily job · Run now · 3 emails", then
+// the reply "Here's today's result for: <task> (Browser mock, 3 emails)";
+// `?jobEmails=<n>` sets the count (default 3), `?jobEmails=0` posts only "No
+// emails matched, so the job didn't run.". Gmail not connected (any other
+// `?gmail=`): only "Couldn't read Gmail: connect it again in Kbot Settings ›
+// Connectors.". The mock has no prompts, so the emails block is desktop-only.
+// Gmail per bot (TASK-023): the switch saves `connectors.gmail` like any
+// config field. The mock has no Gmail tools server, so a bot with Gmail on and
+// Gmail connected just replies as before; with Gmail not connected (`?gmail=`
+// none, client or reconnect) its next message or Run now first posts
+// "Gmail is off: connect it again in Kbot Settings › Connectors." once, like
+// `agent::GmailNotices` (again after Gmail worked or the switch changed).
+// Gmail permissions (TASK-024): the Permissions tab reads and saves an
+// in-memory map like `connectors.permissions` (every tool Always allow
+// until changed). `setGmailPermission` rejects "Import your Google client
+// first." with no client and "Unknown Gmail tool: {tool}" for a tool that
+// isn't a row. The map survives import, disconnect and reconnect; Remove
+// resets it, like deleting the row. The mock has no Gmail tools server, so
+// it never shows a Gmail approval card.
 
 import type { Backend } from "./api";
 import {
@@ -55,6 +93,25 @@ import {
   UPDATE_FAILED_PREFIX,
 } from "./memory";
 import {
+  ACCESS_DENIED,
+  CANCELLED,
+  EMPTY_SEARCH,
+  GMAIL_SCOPE,
+  INVALID_CLIENT,
+  JOB_NOT_CONNECTED,
+  keychainSave,
+  NO_CLIENT,
+  NO_GMAIL_SCOPE,
+  NO_EMAILS_MATCHED,
+  parseGoogleClient,
+  MAX_CLIENT_FILE,
+  NOT_A_CLIENT,
+  STATE_MISMATCH,
+  TIMED_OUT,
+} from "./connectors";
+import { HELP_URLS, isHelpTopic, UNKNOWN_HELP_TOPIC } from "./connectorsView";
+import { isGmailTool, unknownTool, withDefaults } from "./gmailPermissions";
+import {
   type AgentConfig,
   type AgentFile,
   type AntigravityModels,
@@ -66,6 +123,9 @@ import {
   type ClaudeStatus,
   type CodexModels,
   type CodexStatus,
+  type Connector,
+  type ConnectResult,
+  type ToolPermission,
   dateSchedule,
   exportFileName,
   type Imported,
@@ -186,6 +246,11 @@ const ANTIGRAVITY_MODELS: AntigravityModels = {
 };
 
 const query = new URLSearchParams(location.search);
+/** `?jobEmails=<n>` (TASK-021): emails a Run now with a feed gets; default 3. */
+const mockJobEmails = () => {
+  const n = Number(query.get("jobEmails") ?? 3);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 3;
+};
 const failAiSaves = query.get("saveConfig") === "fail";
 const slowAiSaves = query.get("saveConfig") === "slow";
 /** `?memwrite=slow` (TASK-011): Memory-tab writes wait 1 s, then check and apply. */
@@ -653,8 +718,19 @@ function setupCommand(botId: string) {
   if (b.setupState !== "done" && !b.teamId && !b.config.instructions.trim()) {
     b.setupState = "pending";
     // Like `setup::restart`, which keeps the saved config: the switches stay as they are.
-    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory } = b.config;
-    b.config = { ...structuredClone(EMPTY_CONFIG), provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory };
+    const { provider, model, codexModel, antigravityModel, effort, webAccess, extendedTools, memory, connectors } = b.config;
+    b.config = {
+      ...structuredClone(EMPTY_CONFIG),
+      provider,
+      model,
+      codexModel,
+      antigravityModel,
+      effort,
+      webAccess,
+      extendedTools,
+      memory,
+      connectors: structuredClone(connectors ?? EMPTY_CONFIG.connectors),
+    };
     emitBots();
     enter(botId, "kind");
   } else {
@@ -1339,6 +1415,125 @@ function importFile(file: KbotFile): Imported {
   return { id: t.id, botIds: [lead.id, ...members.map(({ b }) => b.id)], teamId: t.id };
 }
 
+// Connectors (TASK-018).
+
+/** `?gmail=` (TASK-019): the connector the mock starts with. */
+function startGmail(mode: string | null): Connector | null {
+  const client: Connector = {
+    id: "gmail",
+    projectId: "my-kbot-123",
+    clientId: "1234567890-abcdefg.apps.googleusercontent.com",
+    account: null,
+    scopes: null,
+    status: "client_only",
+    connectedAt: null,
+  };
+  const signedIn = { ...client, account: "test@example.com", scopes: GMAIL_SCOPE, connectedAt: Date.now() };
+  switch (mode) {
+    case "client":
+      return client;
+    case "connected":
+      return { ...signedIn, status: "connected" };
+    case "reconnect":
+      return { ...signedIn, status: "reconnect" };
+    default:
+      return null;
+  }
+}
+
+let gmail: Connector | null = startGmail(query.get("gmail"));
+/** `connectors.permissions` (TASK-024): only what was changed is saved. */
+let gmailPermissionsSaved: Record<string, ToolPermission> = {};
+
+/** Rust `agent::GMAIL_DISCONNECTED_LINE` (TASK-023 A4). */
+const GMAIL_DISCONNECTED_LINE = "Gmail is off: connect it again in Kbot Settings › Connectors.";
+/** Bots whose Gmail line is showing, like `agent::GmailNotices`. */
+const gmailShown = new Set<string>();
+
+/**
+ * Before a reply: a Claude or Codex bot with Gmail on while Gmail isn't
+ * connected gets the line once; Gmail working (or off) forgets it.
+ */
+function gmailNotice(botId: string) {
+  const b = bot(botId);
+  const provider = b.config.provider ?? appSettings.provider;
+  const on = (b.config.connectors?.gmail ?? false) && provider !== "antigravity";
+  if (!on || gmail?.status === "connected") {
+    gmailShown.delete(botId);
+    return;
+  }
+  if (gmailShown.has(botId)) return;
+  gmailShown.add(botId);
+  push(botId, { type: "system", text: GMAIL_DISCONNECTED_LINE });
+}
+const connectorListeners = new Set<(connectors: Connector[]) => void>();
+const connectorList = (): Connector[] => (gmail ? [structuredClone(gmail)] : []);
+const emitConnectors = () => connectorListeners.forEach((cb) => cb(connectorList()));
+const connectMode = query.get("connect");
+const failKeychain = query.get("keychain") === "fail";
+const FAKE_KEYCHAIN_ERROR = "Fake keychain error";
+/** The waiting `connectGmail`, if any. */
+let waitingConnect: { cancel: () => void } | null = null;
+
+/** Cancels the waiting sign-in (it rejects "Connection cancelled"); whether there was one. */
+function stopWaitingConnect(): boolean {
+  const waiting = waitingConnect;
+  waitingConnect = null;
+  waiting?.cancel();
+  return waiting !== null;
+}
+
+/** `importGoogleClient`'s checks and save (also used after the file picker). */
+function importClientText(json: string): Connector {
+  const client = parseGoogleClient(json);
+  if (failKeychain) throw new Error(keychainSave(FAKE_KEYCHAIN_ERROR));
+  stopWaitingConnect();
+  gmail = {
+    id: "gmail",
+    projectId: client.projectId,
+    clientId: client.clientId,
+    account: null,
+    scopes: null,
+    status: "client_only",
+    connectedAt: null,
+  };
+  emitConnectors();
+  return structuredClone(gmail);
+}
+
+/** The browser's file picker for `.json`: the picked file's text, or `null` if closed. */
+function pickClientFile(): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      input.remove();
+      if (!file) return resolve(null);
+      // Like Rust's read: too big or unreadable is not a client file.
+      if (file.size > MAX_CLIENT_FILE) return reject(new Error(NOT_A_CLIENT));
+      file.text().then(resolve, () => reject(new Error(NOT_A_CLIENT)));
+    });
+    input.addEventListener("cancel", () => {
+      input.remove();
+      resolve(null);
+    });
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+/** What `?connect=` makes the sign-in fail with, if anything. */
+const CONNECT_FAILURES: Record<string, string> = {
+  denied: ACCESS_DENIED,
+  noscope: NO_GMAIL_SCOPE,
+  mismatch: STATE_MISMATCH,
+  invalid_client: INVALID_CLIENT,
+  timeout: TIMED_OUT,
+};
+
 export const mockBackend: Backend = {
   listBots: async () => structuredClone(bots),
   getMessages: async (botId) => structuredClone(conversations.get(botId) ?? []),
@@ -1382,7 +1577,10 @@ export const mockBackend: Backend = {
     else if (/ask me|approval/i.test(text)) askPermission(botId, /ask me/i.test(text));
     else {
       const answer = `On it: “${text.trim()}”. (Browser mock, run \`npm run tauri dev\` for Claude.)`;
-      maybeRotate(botId, () => reply(botId, answer, () => measure(botId, [...text.trim()].length + [...answer].length)));
+      maybeRotate(botId, () => {
+        gmailNotice(botId);
+        reply(botId, answer, () => measure(botId, [...text.trim()].length + [...answer].length));
+      });
     }
     return { ...message };
   },
@@ -1542,6 +1740,13 @@ export const mockBackend: Backend = {
   updateBotConfig: async (botId, config: AgentConfig) => {
     const b = bot(botId);
     const old = b.config.schedule;
+    // Like `update_bot_config`: the feed's search is trimmed, an empty custom one refused.
+    config = structuredClone(config);
+    const feed = config.schedule?.gmail;
+    if (feed) {
+      feed.query = feed.query.trim();
+      if (!feed.sinceLastRun && feed.query === "") throw new Error(EMPTY_SEARCH);
+    }
     if (config.schedule) {
       validateSchedule(config.schedule);
       const s = config.schedule;
@@ -1552,6 +1757,8 @@ export const mockBackend: Backend = {
       JSON.stringify(b.config) !== JSON.stringify(config);
     if (failAiSaves && onlyAi) throw new Error("The bot's settings couldn't be written (mock)");
     if (slowAiSaves && onlyAi) await new Promise((r) => setTimeout(r, 1500));
+    // Like `commands::update_bot_config`: a changed Gmail switch shows the line again.
+    if (JSON.stringify(b.config.connectors) !== JSON.stringify(config.connectors)) gmailShown.delete(botId);
     b.config = structuredClone(config);
     emitBots();
     return structuredClone(b);
@@ -1561,11 +1768,35 @@ export const mockBackend: Backend = {
     const b = bot(botId);
     b.lastRunAt = Date.now();
     if (!b.config.schedule) throw new Error("This bot has no scheduled job.");
+    // Settings shows the new "Last run" even if the run posts nothing new (TASK-021 review r1).
+    emitBots();
     const s = b.config.schedule;
     const job = s.everyMinutes !== null ? `Every ${describeEvery(s.everyMinutes)}` : s.date !== null ? "Scheduled task" : "Daily job";
-    push(botId, { type: "system", text: `${job} · Run now` });
-    const result = `Here's today's result for: ${b.config.schedule?.task || b.config.description} (Browser mock)`;
-    maybeRotate(botId, () =>
+    const task = b.config.schedule?.task || b.config.description;
+    let header = `${job} · Run now`;
+    let result = `Here's today's result for: ${task} (Browser mock)`;
+    // TASK-021: a job with emails reads them first (A7).
+    if (s.gmail) {
+      if (gmail?.status !== "connected") {
+        push(botId, { type: "system", text: JOB_NOT_CONNECTED });
+        if (viewing !== botId) {
+          b.unread = true;
+          emitBots();
+        }
+        return;
+      }
+      const n = mockJobEmails();
+      if (n === 0) {
+        push(botId, { type: "system", text: NO_EMAILS_MATCHED });
+        return;
+      }
+      const count = n === 1 ? "1 email" : `${n} emails`;
+      header = `${job} · Run now · ${count}`;
+      result = `Here's today's result for: ${task} (Browser mock, ${count})`;
+    }
+    push(botId, { type: "system", text: header });
+    maybeRotate(botId, () => {
+      gmailNotice(botId);
       reply(
         botId,
         result,
@@ -1576,8 +1807,8 @@ export const mockBackend: Backend = {
           emitBots();
         },
         true,
-      ),
-    );
+      );
+    });
   },
   listTags: async () => sortedTags(),
   createTag: async (name, botId) => {
@@ -2006,6 +2237,68 @@ export const mockBackend: Backend = {
     return () => memoryListeners.delete(cb);
   },
   onOpenSettings: () => () => {},
+  connectors: async () => connectorList(),
+  importGoogleClient: async (json) => importClientText(json),
+  importGoogleClientFile: async () => {
+    const text = await pickClientFile();
+    return text === null ? null : importClientText(text);
+  },
+  openConnectorHelp: async (topic) => {
+    if (!isHelpTopic(topic)) throw new Error(UNKNOWN_HELP_TOPIC);
+    window.open(HELP_URLS[topic], "_blank", "noopener");
+  },
+  connectGmail: async () => {
+    if (!gmail) throw new Error(NO_CLIENT);
+    stopWaitingConnect();
+    return new Promise<ConnectResult>((resolve, reject) => {
+      const timer = setTimeout(
+        () => {
+          if (waitingConnect !== me) return;
+          waitingConnect = null;
+          const failure = connectMode ? CONNECT_FAILURES[connectMode] : undefined;
+          if (failure) return reject(new Error(failure));
+          if (failKeychain) return reject(new Error(keychainSave(FAKE_KEYCHAIN_ERROR)));
+          if (!gmail) return reject(new Error(CANCELLED));
+          gmail = { ...gmail, account: "test@example.com", scopes: GMAIL_SCOPE, status: "connected", connectedAt: Date.now() };
+          emitConnectors();
+          resolve({ account: "test@example.com", status: "connected" });
+        },
+        connectMode === "slow" ? 60_000 : 1500,
+      );
+      const me = {
+        cancel: () => {
+          clearTimeout(timer);
+          reject(new Error(CANCELLED));
+        },
+      };
+      waitingConnect = me;
+    });
+  },
+  cancelConnect: async () => stopWaitingConnect(),
+  disconnectGmail: async () => {
+    stopWaitingConnect();
+    if (!gmail) throw new Error(NO_CLIENT);
+    gmail = { ...gmail, account: null, scopes: null, status: "client_only", connectedAt: null };
+    emitConnectors();
+    return structuredClone(gmail);
+  },
+  removeGoogleClient: async () => {
+    stopWaitingConnect();
+    gmail = null;
+    gmailPermissionsSaved = {};
+    emitConnectors();
+  },
+  onConnectors: (cb) => {
+    connectorListeners.add(cb);
+    return () => connectorListeners.delete(cb);
+  },
+  gmailPermissions: async () => withDefaults(gmailPermissionsSaved),
+  setGmailPermission: async (tool, permission) => {
+    if (!isGmailTool(tool)) throw new Error(unknownTool(tool));
+    if (!gmail) throw new Error(NO_CLIENT);
+    gmailPermissionsSaved = withDefaults({ ...gmailPermissionsSaved, [tool]: permission });
+    return { ...gmailPermissionsSaved };
+  },
 };
 
 /**

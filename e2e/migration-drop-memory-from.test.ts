@@ -26,7 +26,9 @@ import { type TestContext, test } from "node:test";
 import { type Browser, contextMenu, createBot, launch, send, sidebarRow, waitForRunEnd, waitForText } from "./app.ts";
 import { FX, appliedMigrations, columns, dataSnapshot, seed0011, withDb } from "./migration-fixtures.ts";
 
-const ALL_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+// Every migration on this branch; 0013 (connectors, TASK-018) and 0014
+// (bots.gmail_after, TASK-021) run after 0012 on the same launch.
+const ALL_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 const NEW = 'button[aria-label="New"]';
 const dialog = '//*[@role="dialog"][starts-with(@aria-label, "Edit ")]';
@@ -129,9 +131,12 @@ test("TC-1: first launch on an empty data dir creates a schema without memory_fr
     assert.deepEqual(
       applied.map(([v]) => v),
       ALL_VERSIONS,
-      "versions 1..12 once each",
+      "versions 1..13 once each",
     );
-    assert.deepEqual(applied.at(-1), [12, "drop_memory_from"]);
+    assert.deepEqual(
+      applied.find(([v]) => v === 12),
+      [12, "drop_memory_from"],
+    );
   });
 });
 
@@ -157,7 +162,7 @@ test("TC-2: upgrading a 0011 database drops memory_from and records version 12",
   withDb(dataDir, (db) => {
     assert.ok(!columns(db, "bots").includes("memory_from"), `bots columns: ${columns(db, "bots")}`);
     const applied = appliedMigrations(db);
-    assert.equal(applied.length, 12);
+    assert.equal(applied.length, ALL_VERSIONS.length);
     assert.deepEqual(
       applied.find(([v]) => v === 12),
       [12, "drop_memory_from"],
@@ -176,7 +181,17 @@ test("TC-3: upgrading a 0011 database keeps every other bot and message value", 
   await session.close();
 
   const after = withDb(dataDir, dataSnapshot);
-  assert.deepEqual(after.bots, before.bots, "bots rows (every column but memory_from)");
+  // 0014 (TASK-021) adds bots.gmail_after: NULL (never searched) for every existing bot.
+  assert.deepEqual(
+    after.bots.map((b: { gmail_after?: unknown }) => b.gmail_after),
+    before.bots.map(() => null),
+    "gmail_after added, NULL",
+  );
+  assert.deepEqual(
+    after.bots.map(({ gmail_after: _, ...rest }: Record<string, unknown>) => rest),
+    before.bots,
+    "bots rows (every column but memory_from and the new gmail_after)",
+  );
   assert.equal(after.bots.length, 2);
   assert.deepEqual(after.tags, before.tags, "tag rows");
   const tagsOf = (id: string) => after.tags.filter((r: { bot_id: string }) => r.bot_id === id).map((r: { name: string }) => r.name);
@@ -247,7 +262,7 @@ test("TC-5: relaunching an upgraded database does not re-run the drop", async (t
   let session = await open(dataDir);
   await session.close();
   const first = migrationRows(dataDir);
-  assert.equal(first.length, 12);
+  assert.equal(first.length, ALL_VERSIONS.length);
 
   session = await open(dataDir);
   try {

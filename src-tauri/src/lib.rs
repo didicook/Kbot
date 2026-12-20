@@ -3,9 +3,16 @@ mod antigravity;
 mod claude;
 mod codex;
 mod commands;
+mod connectors;
 mod e2e_faults;
 mod e2e_window;
 mod events;
+mod gmail;
+#[cfg(test)]
+mod gmail_fake;
+mod google;
+mod job_emails;
+mod mcp_server;
 mod memory;
 mod migrate;
 mod models;
@@ -36,6 +43,14 @@ pub struct AppState {
     pub viewing: Mutex<Option<String>>,
     /// Memory compactions in flight and failures in a row (TASK-005).
     pub memory: memory::Compactions,
+    /// Google sign-in, the keychain and the access token (TASK-018).
+    pub google: google::Google,
+    /// The Gmail reader and its app-wide request slots (TASK-020).
+    pub gmail: gmail::Gmail,
+    /// Kbot's MCP server for the bots' Gmail tools (TASK-022); no port if it didn't start.
+    pub mcp: mcp_server::McpInfo,
+    /// The Gmail line last shown per bot (TASK-023), so it isn't repeated every run.
+    pub gmail_notices: agent::GmailNotices,
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
@@ -44,7 +59,9 @@ const SETTINGS_MENU_ID: &str = "settings";
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        // Opens Google's sign-in page from Rust (TASK-018); not granted to the webview.
+        .plugin(tauri_plugin_opener::init());
     // WebDriver server on TAURI_WEBDRIVER_PORT, used by the e2e tests in `e2e/`.
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
@@ -63,6 +80,15 @@ pub fn run() {
                 None => app.path().app_data_dir()?,
             };
             let store = store::Store::open(dir.clone())?;
+            let handle = app.handle().clone();
+            let open_url: google::Opener = std::sync::Arc::new(move |url: &str| {
+                use tauri_plugin_opener::OpenerExt;
+                handle.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+            });
+            let google = google::Google::for_app(&dir, open_url);
+            // TASK-022: bound before `manage` so the port is known. A failure
+            // is logged and the app runs without the Gmail tools.
+            let mcp = mcp_server::open();
             app.manage(AppState {
                 store: Mutex::new(store),
                 data_dir: dir,
@@ -73,6 +99,23 @@ pub fn run() {
                 antigravity: antigravity::Antigravity::default(),
                 viewing: Mutex::new(None),
                 memory: memory::Compactions::default(),
+                google,
+                gmail: gmail::Gmail::for_app(),
+                mcp: mcp_server::McpInfo { port: mcp.as_ref().map(|(_, port)| *port) },
+                gmail_notices: agent::GmailNotices::default(),
+            });
+            if let Some((listener, _)) = mcp {
+                tauri::async_runtime::spawn(mcp_server::serve(listener, mcp_server::AppDeps(app.handle().clone())));
+            }
+            // Undo steps owed when Kbot last quit are lost: never use a
+            // refresh token the connector row doesn't name (TASK-018, review r3).
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<AppState>();
+                let changed = || events::connectors_changed(&handle);
+                if let Err(e) = connectors::recover(&state.store, &state.google, &changed).await {
+                    eprintln!("Gmail connector check at startup: {e}");
+                }
             });
             // Restores the Dock badge for results left unread last time.
             events::bots_changed(app.handle());
@@ -158,6 +201,36 @@ pub fn run() {
             commands::flush_memory,
             commands::undo_memory,
             commands::remember,
+            commands::connectors,
+            commands::import_google_client,
+            commands::import_google_client_file,
+            commands::open_connector_help,
+            commands::connect_gmail,
+            commands::cancel_connect,
+            commands::disconnect_gmail,
+            commands::remove_google_client,
+            commands::gmail_permissions,
+            commands::set_gmail_permission,
+            // E2E-003: drives a token refresh in e2e tests; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_access_token,
+            // TASK-020: the Gmail reader against the fake Google; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_search,
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_thread,
+            #[cfg(feature = "e2e")]
+            commands::e2e_gmail_message,
+            // TASK-021: runs a job as the scheduler would; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_run_scheduled,
+            // TASK-022: act as a running bot's CLI against the MCP server; absent from release builds.
+            #[cfg(feature = "e2e")]
+            commands::e2e_mcp_url,
+            #[cfg(feature = "e2e")]
+            commands::e2e_mcp_start_run,
+            #[cfg(feature = "e2e")]
+            commands::e2e_mcp_end_run,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

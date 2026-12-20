@@ -1,6 +1,8 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
 import { mergeUntouchedAi } from "../lib/botAi";
+import { feedValid } from "../lib/gmailFeed";
+import { gmailSwitch } from "../lib/gmailSwitch";
 import { useAppSettings } from "../lib/hooks";
 import {
   type AgentConfig,
@@ -23,7 +25,9 @@ import {
   Toggle,
   validEvery,
 } from "./fields";
+import { useConnectors } from "./connectors/useConnectors";
 import { CloseIcon } from "./Icons";
+import { JobEmails } from "./JobEmails";
 
 const KINDS = ["Daily", "Interval", "On a date"] as const;
 
@@ -44,6 +48,10 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
   const app = useAppSettings();
   // The bot's own provider (Edit > AI Provider), else Kbot Settings'.
   const provider = draft.provider ?? app?.provider;
+  // Live through `kbot://connectors` (TASK-023).
+  const { list: connectors } = useConnectors();
+  const gmailOn = draft.connectors?.gmail ?? false;
+  const gmail = gmailSwitch(provider, connectors, gmailOn);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const dirty = JSON.stringify(draft) !== JSON.stringify(bot.config);
@@ -184,6 +192,13 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
                 onChange={(e) => setSchedule({ task: e.target.value })}
                 className={textArea}
               />
+              {/* Keyed so a reset draft starts the choice over (TASK-021). */}
+              <JobEmails
+                key={`${bot.id}:${JSON.stringify(bot.config.schedule?.gmail ?? null)}`}
+                name={`job-${bot.id}`}
+                feed={schedule.gmail ?? null}
+                onChange={(gmail) => setSchedule({ gmail })}
+              />
               {bot.lastRunAt && (
                 <p className="text-[12px] text-hint">Last run: {new Date(bot.lastRunAt).toLocaleString()}</p>
               )}
@@ -199,6 +214,14 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
             MCP servers &amp; tools
           </Toggle>
           <p className="-mt-1 pl-[23px] text-[12px] text-hint">{extendedToolsHint(provider)}</p>
+          <Toggle
+            checked={gmailOn}
+            disabled={gmail.disabled}
+            onChange={(on) => set({ connectors: { ...draft.connectors, gmail: on } })}
+          >
+            <span className={gmail.disabled ? "opacity-50" : ""}>Gmail</span>
+          </Toggle>
+          <p className="-mt-1 pl-[23px] text-[12px] text-hint">{gmail.hint}</p>
           <p className="text-[12px] text-hint">Folders it works with:</p>
           <FolderList folders={draft.workspaceFolders} onChange={(workspaceFolders) => set({ workspaceFolders })} />
         </Section>
@@ -245,7 +268,8 @@ export function SettingsPanel({ bot, running, onClose }: { bot: Bot; running: bo
             !dirty ||
             busy ||
             (schedule?.everyMinutes != null && !validEvery(schedule.everyMinutes)) ||
-            schedule?.date === ""
+            schedule?.date === "" ||
+            !feedValid(schedule?.gmail ?? null)
           }
           onClick={() => void act(save)}
           className={primaryButton}

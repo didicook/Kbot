@@ -1,6 +1,6 @@
 //! UI -> Rust commands, called from `src/lib/api.ts` via `invoke()`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 use tauri::{AppHandle, State};
@@ -10,10 +10,12 @@ use crate::claude::{self, ClaudeStatus};
 use crate::antigravity::{self, AntigravityModels, AntigravityStatus};
 use crate::codex::{self, CodexModels, CodexStatus};
 use crate::events;
+use crate::mcp_server;
 use crate::memory;
 use crate::models::{
-    AgentConfig, AppSettings, Avatar, Bot, BotImage, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
-    MessageBody, PermissionAnswer, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
+    AgentConfig, AppSettings, Avatar, Bot, BotImage, ConnectResult, Connector, Control, Flow, Memory, MemoryItem, MemoryItemPatch, MemoryKind, Message,
+    MessageBody, PermissionAnswer, PermissionOrigin, PermissionStatus, PlanEdit, SetupAnswer, SetupState, Tag, TaskAction, Team, TeamMode,
+    ToolPermission,
 };
 use crate::setup;
 use crate::sharing;
@@ -145,8 +147,15 @@ pub fn set_computer_control(
     Ok(message)
 }
 
+/// The error for a card that isn't pending any more.
+pub(crate) const ALREADY_ANSWERED: &str = "This was already answered.";
+/// The error for a card whose run (or wait) is over; the card shows Expired.
+const EXPIRED: &str = "This request expired: the run already ended.";
+
 /// Answers a `Permission` card: lets the waiting Claude Code use the tool,
-/// refuses it, or gives it the picked options of an `AskUserQuestion`.
+/// refuses it, or gives it the picked options of an `AskUserQuestion`. A
+/// card from Kbot's Gmail tools (TASK-024) answers the tool call waiting
+/// on it instead.
 #[tauri::command]
 pub fn answer_permission(
     app: AppHandle,
@@ -156,24 +165,58 @@ pub fn answer_permission(
     answer: PermissionAnswer,
 ) -> CmdResult<Message> {
     let mut store = state.store.lock().unwrap();
-    let message = store.messages(&bot_id).into_iter().find(|m| m.id == message_id).ok_or("Message not found.")?;
-    let MessageBody::Permission { request_id, input, status: PermissionStatus::Pending, .. } = message.body else {
-        return Err("This was already answered.".into());
+    let (message, sent) = answer_card(&mut store, &state.runs, &bot_id, &message_id, answer)?;
+    drop(store);
+    events::message_only(&app, &bot_id, message.clone());
+    match sent {
+        true => Ok(message),
+        false => Err(EXPIRED.into()),
+    }
+}
+
+/// `answer_permission` without the app: delivers the answer and saves the
+/// card's new status (`Expired` when nobody took the answer). The card and
+/// whether the answer was delivered; `Err` when nothing changed. Runs under
+/// the store lock; `Runs` takes only its own locks (store → runs).
+pub(crate) fn answer_card(
+    store: &mut Store,
+    runs: &crate::runs::Runs,
+    bot_id: &str,
+    message_id: &str,
+    answer: PermissionAnswer,
+) -> CmdResult<(Message, bool)> {
+    let message = store.messages(bot_id).into_iter().find(|m| m.id == message_id).ok_or("Message not found.")?;
+    let MessageBody::Permission { request_id, input, status: PermissionStatus::Pending, origin, .. } = message.body else {
+        return Err(ALREADY_ANSWERED.into());
     };
-    let (decision, status, picked) = match answer {
-        PermissionAnswer::Allow => (Ok(input), PermissionStatus::Approved, None),
-        PermissionAnswer::Deny => (Err("The user denied this.".to_string()), PermissionStatus::Denied, None),
-        PermissionAnswer::Answers { answers } => {
-            let mut input = input;
-            if let Some(fields) = input.as_object_mut() {
-                fields.insert("answers".into(), serde_json::json!(answers));
-            }
-            (Ok(input), PermissionStatus::Answered, Some(answers))
+    let (sent, status, picked) = match origin {
+        // Kbot's Gmail tools: the waiting call gets Approve or Deny.
+        PermissionOrigin::Kbot => {
+            let (allow, status) = match answer {
+                PermissionAnswer::Allow => (true, PermissionStatus::Approved),
+                PermissionAnswer::Deny => (false, PermissionStatus::Denied),
+                // The UI never sends it for a card without questions.
+                PermissionAnswer::Answers { .. } => return Err(ALREADY_ANSWERED.into()),
+            };
+            (runs.answer(bot_id, &request_id, allow), status, None)
+        }
+        PermissionOrigin::Cli => {
+            let (decision, status, picked) = match answer {
+                PermissionAnswer::Allow => (Ok(input), PermissionStatus::Approved, None),
+                PermissionAnswer::Deny => (Err(mcp_server::DENIED.to_string()), PermissionStatus::Denied, None),
+                PermissionAnswer::Answers { answers } => {
+                    let mut input = input;
+                    if let Some(fields) = input.as_object_mut() {
+                        fields.insert("answers".into(), serde_json::json!(answers));
+                    }
+                    (Ok(input), PermissionStatus::Answered, Some(answers))
+                }
+            };
+            // The run that asked is gone (stopped, or the app restarted).
+            (runs.send(bot_id, claude::permission_reply(&request_id, decision)), status, picked)
         }
     };
-    // The run that asked is gone (stopped, or the app restarted).
-    let sent = state.runs.send(&bot_id, claude::permission_reply(&request_id, decision));
-    let message = store.update_message(&bot_id, &message_id, |m| {
+    let message = store.update_message(bot_id, message_id, |m| {
         if let MessageBody::Permission { status: s, answers, .. } = &mut m.body {
             *s = if sent { status } else { PermissionStatus::Expired };
             if let (true, Some(picked)) = (sent, picked) {
@@ -181,12 +224,7 @@ pub fn answer_permission(
             }
         }
     })?;
-    drop(store);
-    events::message_only(&app, &bot_id, message.clone());
-    match sent {
-        true => Ok(message),
-        false => Err("This request expired: the run already ended.".into()),
-    }
+    Ok((message, sent))
 }
 
 /// Whether Claude Code is installed and signed in; `refresh` skips the cache ("Check again").
@@ -335,6 +373,9 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
     config.model = clean(config.model);
     config.codex_model = clean(config.codex_model);
     config.antigravity_model = clean(config.antigravity_model);
+    if let Some(feed) = config.schedule.as_mut().and_then(|s| s.gmail.as_mut()) {
+        feed.query = feed.query.trim().to_string();
+    }
     if let Some(schedule) = &config.schedule {
         schedule.validate()?;
     }
@@ -345,6 +386,10 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
             crate::scheduler::check_date(schedule, old.config.schedule.as_ref(), chrono::Local::now())?;
         }
         save_config(&store, &bot_id, &old.config, &config)?;
+        if old.config.connectors != config.connectors {
+            // A Gmail line is shown again after the switch was off (TASK-023 A4).
+            state.gmail_notices.forget(&bot_id);
+        }
         (store.bot(&bot_id)?, !old.config.memory && config.memory)
     };
     events::bots_changed(&app);
@@ -359,14 +404,25 @@ pub fn update_bot_config(app: AppHandle, state: State<AppState>, bot_id: String,
 /// session (no `--resume`). Saving the same config again changes nothing.
 /// The memory watermark is left alone, so turning memory back on still
 /// learns what was said while it was off (owner decision, TASK-005).
+/// Turning a job's emails on clears when it last searched Gmail, so its
+/// first run reads the last 24 hours (TASK-021, decision J1).
 fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentConfig) -> Result<(), String> {
     if old != config {
         store.set_config(bot_id, config)?;
         if !same_session(old, config) {
             store.forget_sessions(bot_id)?;
         }
+        if feed_turned_on(old, config) {
+            store.set_gmail_after(bot_id, None)?;
+        }
     }
     Ok(())
+}
+
+/// Whether a job's emails go from off (or no job) to on (TASK-021).
+fn feed_turned_on(old: &AgentConfig, new: &AgentConfig) -> bool {
+    let feed = |c: &AgentConfig| c.schedule.as_ref().is_some_and(|s| s.gmail.is_some());
+    !feed(old) && feed(new)
 }
 
 /// Whether a bot keeps its CLI sessions after its config changed from `old`
@@ -375,6 +431,8 @@ fn save_config(store: &Store, bot_id: &str, old: &AgentConfig, config: &AgentCon
 /// are passed on every run, so changing only them keeps the conversation
 /// (each provider has its own session). `memory` is not one of them: turning
 /// it on or off starts a new session with (or without) the memory block.
+/// A job's emails go only into its turn prompts, so they keep it too
+/// (TASK-021, decision J5).
 fn same_session(old: &AgentConfig, new: &AgentConfig) -> bool {
     let ai = |c: &AgentConfig| AgentConfig {
         provider: None,
@@ -382,6 +440,7 @@ fn same_session(old: &AgentConfig, new: &AgentConfig) -> bool {
         codex_model: None,
         antigravity_model: None,
         effort: None,
+        schedule: c.schedule.clone().map(|s| crate::models::Schedule { gmail: None, ..s }),
         ..c.clone()
     };
     ai(old) == ai(new)
@@ -480,10 +539,30 @@ pub fn run_now(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdRes
     if bot.config.schedule.is_none() {
         return Err("This bot has no scheduled job.".into());
     }
-    let ticket = state.runs.start(&app, &bot_id).ok_or(BUSY)?;
+    let ticket = state.runs.start_job(&app, &bot_id).ok_or(BUSY)?;
     state.store.lock().unwrap().set_last_run_at(&bot_id, chrono::Local::now().timestamp_millis())?;
+    // Settings shows the new "Last run" even if the run posts nothing new (review r1 finding 2).
+    events::bots_changed(&app);
     agent::spawn(app, ticket, Trigger::Job { manual: true, late: None });
     Ok(())
+}
+
+/// Runs a bot's job as the scheduler would (not "Run now"), now. e2e builds
+/// only (TASK-021 B7): lets tests check scheduled-run behaviour (the job's
+/// time in the header, the silent skip) without waiting for the clock. Same
+/// code path as `scheduler::run_due` (`start_job`). Not in `api.ts` /
+/// `mockBackend.ts`: test plumbing that never ships.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_run_scheduled(app: AppHandle, state: State<AppState>, bot_id: String) -> CmdResult<()> {
+    let bot = state.store.lock().unwrap().bot(&bot_id)?;
+    if bot.config.schedule.is_none() {
+        return Err("This bot has no scheduled job.".into());
+    }
+    match crate::scheduler::start_job(&app, &bot, chrono::Local::now()) {
+        true => Ok(()),
+        false => Err(BUSY.into()),
+    }
 }
 
 /// The chat on screen while the window is focused, `None` otherwise. That
@@ -1204,6 +1283,34 @@ mod tests {
         }
     }
 
+    /// TASK-023 U11 (AC-6): changing the Gmail switch (either way) starts a
+    /// new CLI conversation; saving it unchanged keeps it.
+    #[test]
+    fn gmail_switch_drops_sessions_either_way() {
+        use crate::models::{BotConnectors, Provider};
+        let off = AgentConfig::for_new_bot();
+        let on = AgentConfig { connectors: BotConnectors { gmail: true }, ..off.clone() };
+        assert!(!same_session(&off, &on));
+        assert!(!same_session(&on, &off));
+        assert!(same_session(&on, &on.clone()));
+        assert!(same_session(&off, &off.clone()));
+
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mail", BotImage::Bot01).unwrap();
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        for (from, to, kept) in [(&off, &on, false), (&on, &on, true), (&on, &off, false), (&off, &off, true)] {
+            store.set_session_id(id, Provider::Claude, Some("s1")).unwrap();
+            store.set_session_id(id, Provider::Codex, Some("t1")).unwrap();
+            let old = store.bot(id).unwrap().config;
+            assert_eq!(&old, from);
+            save_config(&store, id, &old, to).unwrap();
+            assert_eq!(store.session_id(id, Provider::Claude).unwrap(), kept.then(|| "s1".to_string()), "{from:?} -> {to:?}");
+            assert_eq!(store.session_id(id, Provider::Codex).unwrap(), kept.then(|| "t1".to_string()));
+            assert_eq!(store.bot(id).unwrap().config.connectors.gmail, to.connectors.gmail);
+        }
+    }
+
     /// Owner decision (plan Q1, TASK-005): turning memory back on doesn't skip
     /// what was said while it was off; those messages stay pending.
     #[test]
@@ -1231,6 +1338,65 @@ mod tests {
         assert_eq!((m.watermark_at, m.version), (Some(101), v), "the watermark didn't move");
         let pending: Vec<_> = store.pending_messages(id).unwrap().into_iter().map(|m| m.created_at).collect();
         assert_eq!(pending, [200, 201], "the off period is still to learn");
+    }
+
+    /// TASK-021 U12: changing only a job's emails keeps the CLI sessions.
+    #[test]
+    fn same_session_ignores_feed() {
+        use crate::models::{GmailFeed, Schedule};
+        let old = AgentConfig { schedule: Some(Schedule { task: "Brief me".into(), ..Schedule::default() }), ..AgentConfig::for_new_bot() };
+        let with =
+            |gmail: Option<GmailFeed>| AgentConfig { schedule: Some(Schedule { gmail, ..old.schedule.clone().unwrap() }), ..old.clone() };
+        let unread = GmailFeed::default();
+        let custom = GmailFeed { query: "from:a".into(), since_last_run: false, max: 10 };
+        assert!(same_session(&old, &with(Some(unread.clone()))), "off -> on");
+        assert!(same_session(&with(Some(unread.clone())), &with(Some(custom.clone()))), "changed");
+        assert!(same_session(&with(Some(custom)), &old), "on -> off");
+        // Other schedule fields and the instructions still start a new session.
+        let feed = with(Some(unread));
+        let later = AgentConfig { schedule: Some(Schedule { time: "09:00".into(), ..feed.schedule.clone().unwrap() }), ..feed.clone() };
+        assert!(!same_session(&feed, &later));
+        assert!(!same_session(&feed, &AgentConfig { instructions: "New".into(), ..feed.clone() }));
+        assert!(!same_session(&old, &AgentConfig { schedule: None, ..old.clone() }));
+
+        // Through `save_config`: the session survives a feed-only change.
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = Bot { config: old.clone(), ..new_bot("Feed", BotImage::Bot01).unwrap() };
+        store.insert_bot(bot.clone()).unwrap();
+        store.set_session_id(&bot.id, crate::models::Provider::Claude, Some("s1")).unwrap();
+        save_config(&store, &bot.id, &old, &feed).unwrap();
+        assert_eq!(store.session_id(&bot.id, crate::models::Provider::Claude).unwrap().as_deref(), Some("s1"));
+        assert_eq!(store.bot(&bot.id).unwrap().config, feed);
+    }
+
+    /// TASK-021 U13: turning emails on clears when the job last searched,
+    /// so its first run reads the last 24 hours; other changes keep it.
+    #[test]
+    fn feed_turned_on_clears_watermark() {
+        use crate::models::{GmailFeed, Schedule};
+        let off = AgentConfig { schedule: Some(Schedule::default()), ..AgentConfig::for_new_bot() };
+        let on = |query: &str| AgentConfig {
+            schedule: Some(Schedule { gmail: Some(GmailFeed { query: query.into(), ..GmailFeed::default() }), ..Schedule::default() }),
+            ..off.clone()
+        };
+        assert!(feed_turned_on(&off, &on("is:unread")));
+        assert!(feed_turned_on(&AgentConfig::for_new_bot(), &on("is:unread")), "no job -> a job with emails");
+        assert!(!feed_turned_on(&on("is:unread"), &on("from:a")), "on -> on");
+        assert!(!feed_turned_on(&on("is:unread"), &off), "on -> off");
+        assert!(!feed_turned_on(&off, &off));
+
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = Bot { config: off.clone(), ..new_bot("Feed", BotImage::Bot01).unwrap() };
+        store.insert_bot(bot.clone()).unwrap();
+        let id = bot.id.as_str();
+        store.set_gmail_after(id, Some(42)).unwrap();
+        save_config(&store, id, &off, &on("is:unread")).unwrap();
+        assert_eq!(store.gmail_after(id), Ok(None), "off -> on clears");
+        store.set_gmail_after(id, Some(42)).unwrap();
+        save_config(&store, id, &on("is:unread"), &on("from:a")).unwrap();
+        assert_eq!(store.gmail_after(id), Ok(Some(42)), "on -> on keeps");
+        save_config(&store, id, &on("from:a"), &off).unwrap();
+        assert_eq!(store.gmail_after(id), Ok(Some(42)), "on -> off keeps (harmless)");
     }
 
     #[test]
@@ -1330,4 +1496,284 @@ mod tests {
         assert_eq!(fact(&undone, &a).text, "Team lead is An.");
         assert!(store.undo_memory(&bot, Some(v)).is_err(), "the pre-edit version is stale");
     }
+
+    /// TASK-024 U7: Kbot's Gmail cards go to the waiting tool call; Claude
+    /// Code's still go to its stdin.
+    #[tokio::test]
+    async fn answer_kbot_card() {
+        use crate::runs::{RunKind, Runs};
+        let mut store = Store::open_in_memory().unwrap();
+        let bot = new_bot("Mail", BotImage::Bot01).unwrap();
+        let bot_id = bot.id.clone();
+        store.insert_bot(bot).unwrap();
+        let card = |request_id: &str, origin: PermissionOrigin| MessageBody::Permission {
+            request_id: request_id.into(),
+            tool: "Read Gmail thread".into(),
+            summary: "Q4 numbers".into(),
+            detail: String::new(),
+            input: serde_json::json!({"thread_id": "t1"}),
+            questions: Vec::new(),
+            status: PermissionStatus::Pending,
+            answers: Default::default(),
+            origin,
+        };
+        let status = |m: &Message| match &m.body {
+            MessageBody::Permission { status, .. } => *status,
+            _ => panic!(),
+        };
+        let runs = Runs::default();
+        let (secret, _) = runs.register(&bot_id, RunKind::Chat);
+        let grant = runs.grant(&secret).unwrap();
+        let push =
+            |store: &mut Store, request_id: &str, origin| store.push_message(&bot_id, Message::new(card(request_id, origin))).unwrap();
+
+        // Allow: the waiter gets true, the card shows Approved.
+        let m = push(&mut store, "kbot-1", PermissionOrigin::Kbot);
+        let waiter = grant.wait_for("kbot-1").unwrap();
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Allow).unwrap();
+        assert!(sent);
+        assert_eq!(status(&saved), PermissionStatus::Approved);
+        assert_eq!(waiter.await, Ok(true));
+        // Answered: a second click changes nothing.
+        assert_eq!(answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Deny).unwrap_err(), ALREADY_ANSWERED);
+        assert_eq!(answer_card(&mut store, &runs, &bot_id, "no-such", PermissionAnswer::Deny).unwrap_err(), "Message not found.");
+        // Deny: false, Denied.
+        let m = push(&mut store, "kbot-2", PermissionOrigin::Kbot);
+        let waiter = grant.wait_for("kbot-2").unwrap();
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Deny).unwrap();
+        assert!(sent);
+        assert_eq!(status(&saved), PermissionStatus::Denied);
+        assert_eq!(waiter.await, Ok(false));
+        // `Answers` on a Kbot card: refused, still pending, the waiter untouched.
+        let m = push(&mut store, "kbot-3", PermissionOrigin::Kbot);
+        let _waiter = grant.wait_for("kbot-3").unwrap();
+        let answers = PermissionAnswer::Answers { answers: Default::default() };
+        assert_eq!(answer_card(&mut store, &runs, &bot_id, &m.id, answers).unwrap_err(), ALREADY_ANSWERED);
+        assert_eq!(status(store.messages(&bot_id).iter().find(|x| x.id == m.id).unwrap()), PermissionStatus::Pending);
+        // Nobody waits (the run ended, or the wait timed out): Expired.
+        grant.close();
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Allow).unwrap();
+        assert!(!sent);
+        assert_eq!(status(&saved), PermissionStatus::Expired);
+        let m = push(&mut store, "kbot-never", PermissionOrigin::Kbot);
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Deny).unwrap();
+        assert!(!sent);
+        assert_eq!(status(&saved), PermissionStatus::Expired);
+        // A Claude Code card still goes to `runs.send` (Expired while the bot
+        // isn't running, as today), never to a Kbot waiter with the same id.
+        let (secret2, _) = runs.register(&bot_id, RunKind::Chat);
+        let mut kbot_waiter = runs.grant(&secret2).unwrap().wait_for("toolu_1").unwrap();
+        let m = push(&mut store, "toolu_1", PermissionOrigin::Cli);
+        let (saved, sent) = answer_card(&mut store, &runs, &bot_id, &m.id, PermissionAnswer::Allow).unwrap();
+        assert!(!sent);
+        assert_eq!(status(&saved), PermissionStatus::Expired);
+        assert!(kbot_waiter.try_recv().is_err(), "the Kbot waiter got nothing");
+        assert!(runs.answer(&bot_id, "toolu_1", true), "it still waits");
+        assert_eq!(mcp_server::DENIED, "The user denied this.");
+        assert_eq!(EXPIRED, "This request expired: the run already ended.");
+    }
+
+}
+
+// TASK-018: the Gmail connector. Errors are the exact texts of plan A5.
+
+fn connectors_changed(app: &AppHandle) -> impl Fn() + Send + Sync + use<> {
+    let app = app.clone();
+    move || events::connectors_changed(&app)
+}
+
+/// 0 or 1 connector; `[]` when no Google client is imported.
+#[tauri::command]
+pub fn connectors(state: State<AppState>) -> CmdResult<Vec<Connector>> {
+    Ok(crate::connectors::list(&state.store)?)
+}
+
+/// Checks and saves a Google client file's text; the connector, `client_only`.
+#[tauri::command]
+pub async fn import_google_client(app: AppHandle, state: State<'_, AppState>, json: String) -> CmdResult<Connector> {
+    Ok(crate::connectors::import(&state.store, &state.google, &json, &connectors_changed(&app)).await?)
+}
+
+/// "Import client JSON…" / "Change…" (TASK-019, decision U1): picks a file
+/// in the native dialog and imports it, so the client secret never passes
+/// through the webview. `None` when the dialog was closed without a file.
+#[tauri::command]
+pub async fn import_google_client_file(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> CmdResult<Option<Connector>> {
+    let Some(path) = pick_client_file(&window).await? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::connectors::import_file(&state.store, &state.google, &path, &connectors_changed(&app)).await?))
+}
+
+/// The native file dialog, limited to `.json`. Callback based: never blocks
+/// the main thread.
+#[cfg(not(feature = "e2e"))]
+async fn pick_client_file(window: &tauri::WebviewWindow) -> CmdResult<Option<std::path::PathBuf>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window.dialog().file().set_title("Import Google client").add_filter("Google client JSON", &["json"]).set_parent(window).pick_file(
+        move |file| {
+            let _ = tx.send(file);
+        },
+    );
+    match rx.await {
+        Ok(Some(file)) => file.into_path().map(Some).map_err(|_| crate::google::NOT_A_CLIENT.to_string()),
+        _ => Ok(None),
+    }
+}
+
+/// e2e builds never open a dialog: `KBOT_E2E_PICK_FILE` is the pick.
+#[cfg(feature = "e2e")]
+async fn pick_client_file(_window: &tauri::WebviewWindow) -> CmdResult<Option<std::path::PathBuf>> {
+    Ok(crate::e2e_faults::picked_client_file())
+}
+
+/// "How to set it up" / "See the README." / "Gmail search help": opens one
+/// of three fixed addresses in the system browser (`setup`, `publish`, `search`).
+#[tauri::command]
+pub fn open_connector_help(state: State<AppState>, topic: String) -> CmdResult<()> {
+    crate::connectors::open_help(&state.google, &topic)
+}
+
+/// Signs in to Gmail in the system browser; resolves when it ends.
+#[tauri::command]
+pub async fn connect_gmail(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ConnectResult> {
+    Ok(crate::connectors::connect(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+/// Cancels a waiting `connect_gmail`; whether one was waiting.
+#[tauri::command]
+pub fn cancel_connect(state: State<AppState>) -> bool {
+    crate::connectors::cancel(&state.google)
+}
+
+/// Forgets the Gmail sign-in, keeps the client.
+#[tauri::command]
+pub async fn disconnect_gmail(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Connector> {
+    Ok(crate::connectors::disconnect(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+/// Disconnects if needed, then deletes the client.
+#[tauri::command]
+pub async fn remove_google_client(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    Ok(crate::connectors::remove(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+/// TASK-024: what bots may do with each Gmail tool (`Allow` when not saved).
+#[tauri::command]
+pub fn gmail_permissions(state: State<AppState>) -> CmdResult<BTreeMap<String, ToolPermission>> {
+    Ok(crate::connectors::permissions(&state.store)?)
+}
+
+/// TASK-024: saves one Gmail tool's permission; the whole map.
+#[tauri::command]
+pub fn set_gmail_permission(
+    state: State<AppState>,
+    tool: String,
+    permission: ToolPermission,
+) -> CmdResult<BTreeMap<String, ToolPermission>> {
+    crate::connectors::set_permission(&state.store, &tool, permission)
+}
+
+/// e2e builds only (E2E-003, decision T3): asks for an access token exactly
+/// as a Gmail call will (cache, then refresh, then reconnect on
+/// `invalid_grant`), so tests can drive a refresh before TASK-020. Fires
+/// `kbot://connectors` on a status change. Not in `api.ts` / `mockBackend.ts`:
+/// it is test plumbing and never ships.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_access_token(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
+    Ok(crate::connectors::access_token(&state.store, &state.google, &connectors_changed(&app)).await?)
+}
+
+// TASK-020: the Gmail reader, e2e builds only (decision R2, like
+// `e2e_gmail_access_token`): each returns the reader's result and the
+// rendered `<emails>` block; errors are the reader's exact texts. Not in
+// `api.ts` / `mockBackend.ts`: test plumbing that never ships.
+
+#[cfg(feature = "e2e")]
+fn gmail_access<'a>(state: &'a AppState, on_change: &'a (dyn Fn() + Send + Sync)) -> crate::gmail::Access<'a> {
+    crate::gmail::Access { store: &state.store, google: &state.google, on_change }
+}
+
+/// `{ page: SearchPage, text }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_search(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    query: String,
+    max: u32,
+    page_token: Option<String>,
+) -> CmdResult<serde_json::Value> {
+    let on_change = connectors_changed(&app);
+    let page = state.gmail.search(&gmail_access(&state, &on_change), &query, max, page_token.as_deref()).await?;
+    Ok(serde_json::json!({ "text": crate::gmail::render_search(&page), "page": page }))
+}
+
+/// `{ page: ThreadPage, text }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    offset: Option<usize>,
+) -> CmdResult<serde_json::Value> {
+    let on_change = connectors_changed(&app);
+    let page = state.gmail.thread(&gmail_access(&state, &on_change), &thread_id, offset.unwrap_or(0)).await?;
+    Ok(serde_json::json!({ "text": crate::gmail::render_thread(&page), "page": page }))
+}
+
+/// `{ email: Email, text }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_gmail_message(app: AppHandle, state: State<'_, AppState>, message_id: String) -> CmdResult<serde_json::Value> {
+    let on_change = connectors_changed(&app);
+    let email = state.gmail.message(&gmail_access(&state, &on_change), &message_id).await?;
+    Ok(serde_json::json!({ "text": crate::gmail::render_emails(std::slice::from_ref(&email)), "email": email }))
+}
+
+// TASK-022: lets an e2e test act as the CLI of a running bot against Kbot's
+// MCP server (decision G3, like TASK-020's R2). Not in `api.ts` /
+// `mockBackend.ts`: test plumbing that never ships.
+
+/// Runs started by `e2e_mcp_start_run`, by secret; dropping one ends it.
+#[cfg(feature = "e2e")]
+static E2E_RUNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, crate::runs::Ticket>>> = std::sync::LazyLock::new(Default::default);
+
+/// The MCP server's URL, e.g. `http://127.0.0.1:51234/mcp`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_mcp_url(state: State<AppState>) -> CmdResult<String> {
+    state.mcp.url().ok_or_else(|| crate::mcp_server::UNAVAILABLE.to_string())
+}
+
+/// Starts a real run of `bot_id` (`kind`: `chat` or `job`); the bot shows as
+/// busy until `e2e_mcp_end_run`. `{ secret }`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_mcp_start_run(app: AppHandle, state: State<AppState>, bot_id: String, kind: String) -> CmdResult<serde_json::Value> {
+    let ticket = match kind.as_str() {
+        "chat" => state.runs.start(&app, &bot_id),
+        "job" => state.runs.start_job(&app, &bot_id),
+        _ => return Err("kind must be chat or job".into()),
+    }
+    .ok_or(BUSY)?;
+    let secret = ticket.mcp_secret.clone();
+    E2E_RUNS.lock().unwrap_or_else(|e| e.into_inner()).insert(secret.clone(), ticket);
+    Ok(serde_json::json!({ "secret": secret }))
+}
+
+/// Ends a run started by `e2e_mcp_start_run`; its secret stops working.
+/// `false` if no such run.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_mcp_end_run(secret: String) -> CmdResult<bool> {
+    let ticket = E2E_RUNS.lock().unwrap_or_else(|e| e.into_inner()).remove(&secret);
+    Ok(ticket.is_some())
 }

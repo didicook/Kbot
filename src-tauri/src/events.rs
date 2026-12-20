@@ -20,6 +20,7 @@ pub const SETTINGS: &str = "kbot://settings";
 pub const CLEARED: &str = "kbot://cleared";
 pub const OPEN_SETTINGS: &str = "kbot://open-settings";
 pub const MEMORY: &str = "kbot://memory";
+pub const CONNECTORS: &str = "kbot://connectors";
 
 /// Emits a message upsert plus the refreshed bot list (preview/time changed).
 pub fn message(app: &AppHandle, bot_id: &str, message: Message) {
@@ -95,4 +96,11 @@ pub fn open_settings(app: &AppHandle) {
 /// A bot's memory (summary or facts) changed; the payload is `{ botId }`.
 pub fn memory_changed(app: &AppHandle, bot_id: &str) {
     let _ = app.emit(MEMORY, MemoryEvent { bot_id: bot_id.to_string() });
+}
+
+/// The Gmail connector changed (TASK-018); the payload is the same list
+/// `connectors` returns.
+pub fn connectors_changed(app: &AppHandle) {
+    let connectors = app.state::<AppState>().store.lock().unwrap().connectors().unwrap_or_default();
+    let _ = app.emit(CONNECTORS, connectors);
 }

@@ -1,0 +1,12 @@
+{
+  "web": {
+    "client_id": "web-id.apps.googleusercontent.com",
+    "project_id": "my-kbot-123",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "client_secret": "SECRET-W-e2e",
+    "redirect_uris": [
+      "https://example.com/callback"
+    ]
+  }
+}

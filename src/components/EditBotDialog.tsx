@@ -1,9 +1,11 @@
 import { Fragment, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { backend, errorText } from "../lib/api";
+import { gmailSwitch } from "../lib/gmailSwitch";
 import { useAppSettings, useBots, useTags } from "../lib/hooks";
 import { type AgentConfig, type Bot, extendedToolsHint, MAX_NAME, MAX_TAG_NAME, type Tag, TAG_COLORS } from "../lib/types";
 import { BotAvatar } from "./avatars/BotAvatar";
 import { aiOf, type BotAi, BotAiFields } from "./BotAiFields";
+import { useConnectors } from "./connectors/useConnectors";
 import { FolderList, Switch } from "./fields";
 import {
   CheckIcon,
@@ -21,16 +23,20 @@ import { MemoryTab } from "./MemoryTab";
 import { TagDot, tagStyle, tagsOf } from "./tags";
 
 /** The parts of `AgentConfig` that "Agent Info" changes. */
-type Info = Pick<AgentConfig, "description" | "instructions" | "workspaceFolders" | "webAccess" | "extendedTools">;
+type Info = Pick<
+  AgentConfig,
+  "description" | "instructions" | "workspaceFolders" | "webAccess" | "extendedTools" | "connectors"
+>;
 /** The parts of `AgentConfig` that "Edit" in a bot's menu changes: Agent Info, AI Provider and the memory switch. */
 type Draft = Info & BotAi & Pick<AgentConfig, "memory">;
 
-const infoOf = ({ description, instructions, workspaceFolders, webAccess, extendedTools }: Info): Info => ({
+const infoOf = ({ description, instructions, workspaceFolders, webAccess, extendedTools, connectors }: Info): Info => ({
   description,
   instructions,
   workspaceFolders,
   webAccess,
   extendedTools,
+  connectors,
 });
 
 const draftOf = (config: AgentConfig): Draft => ({ ...infoOf(config), ...aiOf(config), memory: config.memory });
@@ -52,7 +58,7 @@ const usageText = (n: number) => (n === 0 ? "Unused" : n === 1 ? "1 bot" : `${n}
 
 /**
  * "Edit" in a bot's menu. "Agent Info" changes its name, description,
- * instructions, folders, web search and MCP servers & tools, "AI Provider"
+ * instructions, folders, web search, MCP servers & tools and Gmail, "AI Provider"
  * its own AI agent, model and effort, and "Memory" the memory switch, kept
  * until Save; the rest of "Memory" and "Tags" save as you go.
  */
@@ -73,6 +79,10 @@ export function EditBotDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const provider = draft.provider ?? app?.provider;
+  // Live through `kbot://connectors`: connecting Gmail meanwhile enables the switch.
+  const { list: connectors } = useConnectors();
+  const gmailOn = draft.connectors?.gmail ?? false;
+  const gmail = gmailSwitch(provider, connectors, gmailOn);
   const renamed = name.trim() !== bot.name;
   const infoChanged = renamed || JSON.stringify(infoOf(draft)) !== JSON.stringify(infoOf(bot.config));
   const aiChanged = JSON.stringify(aiOf(draft)) !== JSON.stringify(aiOf(bot.config));
@@ -225,6 +235,18 @@ export function EditBotDialog({
                     <span className="flex flex-col gap-0.5">
                       <span className="text-[14px] text-ink">MCP servers &amp; tools</span>
                       <span className="text-[12px] text-hint">{extendedToolsHint(provider)}</span>
+                    </span>
+                  </Switch>
+                </div>
+                <div className="rounded-xl border border-modal-line py-0.5 pr-3.5 pl-4">
+                  <Switch
+                    checked={gmailOn}
+                    disabled={gmail.disabled}
+                    onChange={(on) => set({ connectors: { ...draft.connectors, gmail: on } })}
+                  >
+                    <span className="flex flex-col gap-0.5">
+                      <span className={`text-[14px] text-ink ${gmail.disabled ? "opacity-50" : ""}`}>Gmail</span>
+                      <span className="text-[12px] text-hint">{gmail.hint}</span>
                     </span>
                   </Switch>
                 </div>

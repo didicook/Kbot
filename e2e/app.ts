@@ -17,6 +17,9 @@ const PORT = 4455;
 /** Stands in for Claude Code; see the file for the env vars it reads. */
 export const FAKE_CLAUDE = join(import.meta.dirname, "fake-claude.ts");
 
+/** Stands in for the Codex CLI (`codex`, via KBOT_CODEX_BIN); see the file for the env vars it reads. */
+export const FAKE_CODEX = join(import.meta.dirname, "fake-codex.ts");
+
 /** Stands in for the Antigravity CLI (`agy`); see the file for the env vars it reads. */
 export const FAKE_AGY = join(import.meta.dirname, "fake-agy.ts");
 
@@ -90,6 +93,23 @@ export type Browser = Awaited<ReturnType<typeof launch>>["browser"];
  */
 export async function focusWindow(browser: Browser) {
   await browser.execute(() => window.dispatchEvent(new Event("focus")));
+}
+
+/**
+ * Runs `requestAnimationFrame` callbacks in the hidden e2e window, as a shown
+ * window would. The e2e build keeps its window out of view (E2E-001), and on
+ * this macOS WebKit reports the page as hidden (`document.visibilityState`
+ * "hidden"), so it never runs a frame: app code that waits for the next frame
+ * (e.g. AiChip keeping focus in the popover after "Use Kbot Settings") never
+ * runs. This hands those callbacks to a timer instead. Call it after `launch`;
+ * a page reload undoes it. Does nothing when the page is shown.
+ */
+export async function runFrames(browser: Browser) {
+  await browser.execute(() => {
+    if (document.visibilityState !== "hidden") return;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => window.setTimeout(() => cb(performance.now()), 0);
+    window.cancelAnimationFrame = (id: number) => window.clearTimeout(id);
+  });
 }
 
 export const sidebarRow = (name: string) => `//nav//button[.//p[normalize-space()="${name}"]]`;

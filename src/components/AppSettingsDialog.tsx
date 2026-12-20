@@ -20,17 +20,33 @@ import {
   useCodexModels,
   withSaved,
 } from "./aiFields";
-import { CircleIcon, CloseIcon, MoonIcon, SparkleIcon, SunIcon } from "./Icons";
+import { ConnectorsTab } from "./connectors/ConnectorsTab";
+import { ChevronLeftIcon, CircleIcon, CloseIcon, MoonIcon, PlugIcon, SparkleIcon, SunIcon } from "./Icons";
 
 const TABS = [
   { id: "general", label: "General", icon: <CircleIcon /> },
   { id: "providers", label: "AI Providers", icon: <SparkleIcon /> },
+  { id: "connectors", label: "Connectors", icon: <PlugIcon /> },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 
-/** Kbot > Settings… (⌘,): app-wide preferences, saved as soon as they change. */
-export function AppSettingsDialog({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = useState<Tab>("general");
+/**
+ * Kbot > Settings… (⌘,): app-wide preferences, saved as soon as they change.
+ * `initialTab` / `initialConnector` open it elsewhere than General (TASK-021:
+ * "Set up Gmail" opens Connectors › Gmail).
+ */
+export function AppSettingsDialog({
+  onClose,
+  initialTab = "general",
+  initialConnector = null,
+}: {
+  onClose: () => void;
+  initialTab?: Tab;
+  initialConnector?: string | null;
+}) {
+  const [tab, setTab] = useState<Tab>(initialTab);
+  // Settings › Connectors: the connector whose detail view is open.
+  const [connector, setConnector] = useState<string | null>(initialTab === "connectors" ? initialConnector : null);
   const [settings, setSettings] = useState<AppSettings>();
   const [error, setError] = useState<string>();
 
@@ -46,7 +62,8 @@ export function AppSettingsDialog({ onClose }: { onClose: () => void }) {
   }, []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // Escape closes, unless a dialog over Settings used it (`preventDefault`).
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
@@ -83,7 +100,10 @@ export function AppSettingsDialog({ onClose }: { onClose: () => void }) {
               type="button"
               role="tab"
               aria-selected={t.id === tab}
-              onClick={() => setTab(t.id)}
+              onClick={() => {
+                setTab(t.id);
+                setConnector(null);
+              }}
               className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[14px] font-medium text-ink ${
                 t.id === tab ? "bg-row-active" : "hover:bg-row-hover"
               }`}
@@ -100,9 +120,21 @@ export function AppSettingsDialog({ onClose }: { onClose: () => void }) {
           className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-y-auto pt-6 pr-7 pb-7 pl-8"
         >
           <div className="flex shrink-0 items-center justify-between pb-3.5">
-            <h2 id="settings-tab-title" className="text-[18px] font-semibold text-ink">
-              {TABS.find((t) => t.id === tab)?.label}
-            </h2>
+            {tab === "connectors" && connector ? (
+              <button
+                type="button"
+                id="settings-tab-title"
+                onClick={() => setConnector(null)}
+                className="-ml-1.5 flex items-center gap-1 rounded-lg py-0.5 pr-2 pl-1 text-[15px] font-medium text-ink hover:bg-bubble"
+              >
+                <ChevronLeftIcon />
+                Connectors
+              </button>
+            ) : (
+              <h2 id="settings-tab-title" className="text-[18px] font-semibold text-ink">
+                {TABS.find((t) => t.id === tab)?.label}
+              </h2>
+            )}
             <button
               type="button"
               aria-label="Close settings"
@@ -114,6 +146,7 @@ export function AppSettingsDialog({ onClose }: { onClose: () => void }) {
           </div>
           {settings && tab === "general" && <General settings={settings} save={save} />}
           {settings && tab === "providers" && <Providers settings={settings} save={save} />}
+          {tab === "connectors" && <ConnectorsTab open={connector} onOpen={setConnector} />}
           {error && <p className="text-[12.5px] text-danger">{error}</p>}
         </div>
       </div>

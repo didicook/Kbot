@@ -87,6 +87,7 @@ test("a new bot is set up in the chat, then replies through Claude Code", async 
       monthly: false,
       task: "Write today's brief.",
       notify: true,
+      gmail: null, // emails off by default (TASK-021)
     });
     assert.equal(config.description, "Brief me on AI news every morning");
     assert.equal(config.webAccess, true);

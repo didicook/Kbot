@@ -337,6 +337,18 @@ export interface Schedule {
   monthly: boolean;
   task: string;
   notify: boolean;
+  /** Emails read before each run and added to its prompt (TASK-021); null = off. */
+  gmail: GmailFeed | null;
+}
+
+/** Mirrors `models::GmailFeed` (TASK-021, A.8): saved in the bot's config. */
+export interface GmailFeed {
+  /** Gmail search text: "is:unread", "newer_than:1d" or the user's own. */
+  query: string;
+  /** Adds `after:<last search>` (first run: the last 24 hours). */
+  sinceLastRun: boolean;
+  /** Emails per run, newest first (10 / 25 / 50 / 100 in the panel). */
+  max: number;
 }
 
 export interface AgentConfig {
@@ -371,6 +383,18 @@ export interface AgentConfig {
    * said while it was off (background flush, TASK-005).
    */
   memory: boolean;
+  /**
+   * Connectors this bot may use (TASK-022). The Gmail switch is in Edit ›
+   * Agent Info and the settings panel's Access (TASK-023); changing it starts
+   * a new CLI session. Read it as `config.connectors?.gmail ?? false`: old
+   * drafts and the mock's imported bots may lack it.
+   */
+  connectors: BotConnectors;
+}
+
+/** Mirrors `models::BotConnectors` (TASK-022/023). Every connector is off by default. */
+export interface BotConnectors {
+  gmail: boolean;
 }
 
 /** What a memory fact is about. Mirrors `models::MemoryKind`. */
@@ -489,6 +513,7 @@ export const DEFAULT_SCHEDULE: Schedule = {
   monthly: false,
   task: "",
   notify: true,
+  gmail: null,
 };
 
 /** Mirrors `Schedule::MIN_EVERY`, `MAX_EVERY` and `DEFAULT_EVERY`. */
@@ -524,6 +549,7 @@ export const EMPTY_CONFIG: AgentConfig = {
   effort: null,
   extendedTools: false,
   memory: true,
+  connectors: { gmail: false },
 };
 
 export type Control = "user" | "agent";
@@ -570,6 +596,11 @@ export type MessageBody =
       status: PermissionStatus;
       /** Picked option labels by question text (comma-separated if several). */
       answers: Record<string, string>;
+      /**
+       * Who asked (TASK-024): the CLI, or Kbot's own Gmail tools server.
+       * Missing on cards saved before TASK-024, which are the CLI's.
+       */
+      origin?: PermissionOrigin;
     }
   /** In a member's chat: a brief or review from its team's orchestrator. */
   | { type: "brief"; from: string; to: string; text: string; review: boolean }
@@ -585,7 +616,11 @@ export type Question = {
   multiSelect: boolean;
 };
 
-export type PermissionStatus = "pending" | "approved" | "denied" | "answered" | "expired";
+/** `timedOut`: Kbot's Gmail tools stopped waiting for an answer (TASK-024). */
+export type PermissionStatus = "pending" | "approved" | "denied" | "answered" | "expired" | "timedOut";
+
+/** Mirrors `models::PermissionOrigin` (TASK-024). */
+export type PermissionOrigin = "cli" | "kbot";
 
 export type PermissionAnswer =
   | { type: "allow" }
@@ -647,3 +682,41 @@ export type ClaudeStatus =
   | { state: "loggedOut" }
   | { state: "notSubscription"; authMethod: string }
   | { state: "ready"; subscription: string; email: string | null };
+
+/** Mirrors `models::ConnectorStatus` (TASK-018). */
+export type ConnectorStatus = "client_only" | "connected" | "reconnect";
+
+/**
+ * Mirrors `models::Connector` (TASK-018): the Gmail connector. Never carries
+ * the client secret or a token (they stay in the OS keychain).
+ */
+export interface Connector {
+  /** `"gmail"`. */
+  id: string;
+  projectId: string;
+  clientId: string;
+  /** The signed-in Google account; kept in `reconnect` so the UI can say who. */
+  account: string | null;
+  /** Granted scopes, space-separated. */
+  scopes: string | null;
+  status: ConnectorStatus;
+  connectedAt: number | null;
+}
+
+/**
+ * Mirrors `models::ToolPermission` (TASK-024): what bots may do with one
+ * Gmail tool. `allow` = Always allow, `ask` = Needs approval, `block` = Blocked.
+ */
+export type ToolPermission = "allow" | "ask" | "block";
+
+/** What `connect_gmail` resolves with. */
+export interface ConnectResult {
+  account: string;
+  status: ConnectorStatus;
+}
+
+/**
+ * A help link of the Connectors screen (TASK-019): a fixed README section;
+ * `search` is Google's Gmail search help (TASK-021).
+ */
+export type HelpTopic = "setup" | "publish" | "search";

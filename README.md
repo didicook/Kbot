@@ -139,6 +139,381 @@ makes saving memory fail, time out or take 3 seconds. `?forget=fail` makes
 forgetting memory fail. `?context=120000` makes every reply report a long
 conversation, so the next message shows the "started fresh" note.
 
+## Connect Gmail
+
+<!-- DRAFT (TASK-025, queue D3): screenshots and every "confirm" note below are checked by Duy on a real Google account. -->
+
+Bots and scheduled jobs can read your Gmail (read-only). Setting it up takes
+about 10 minutes, once.
+
+### Why you set this up yourself
+
+Kbot is a desktop app only: there is no Kbot server behind it and no Kbot
+account. That is why your data never leaves your computer, and it is also why
+Kbot can't connect to Gmail for you. Google lets an app read Gmail only
+through a Google client registered to someone, and an app that reads the
+public's email must first pass Google's security review, which is built for
+companies that run their own servers.
+
+So you register your own private Google client, and you own the whole
+connection:
+
+- **You own the sign-in.** Your client secret and your sign-in are kept in
+  your computer's keychain, never on a server. You can disconnect in Kbot, or remove
+  access in your Google account, at any time (see
+  [Gmail privacy](#gmail-privacy)).
+- **Your email goes nowhere else.** Kbot reads it straight from Google on your
+  computer and passes it only to your AI provider, through your own CLI.
+- **No review needed.** Google's review is for apps used by the public. Your
+  client has one user, you, so it doesn't need one.
+
+### Set up your Google client
+
+You need a Google account and a browser. At the end you have a JSON file that
+you import into Kbot.
+
+1. **Create a project.** Open the
+   [Google Cloud console](https://console.cloud.google.com/projectcreate), sign
+   in and create a project. Any name works, for example "My Kbot". Make sure
+   it is the selected project (top bar) for the next steps.
+   <!-- confirm: URL https://console.cloud.google.com/projectcreate -->
+
+   <!-- screenshot: ![Create a project](specs/docs/screenshots/gmail/gc-1-create-project.png) -->
+
+2. **Turn on the Gmail API.** Open the
+   [Gmail API page](https://console.cloud.google.com/apis/library/gmail.googleapis.com)
+   and click **Enable**.
+   <!-- confirm: URL and the "Enable" button name -->
+
+   <!-- screenshot: ![Enable the Gmail API](specs/docs/screenshots/gmail/gc-2-gmail-api.png) -->
+
+3. **Branding.** Open Google Auth Platform ›
+   [**Branding**](https://console.cloud.google.com/auth/branding) and fill in
+   the app name (for example "My Kbot"), the user support email (your own) and
+   the developer contact email. On a new project Google first shows
+   **Get started**, a short wizard that asks the same things plus the Audience
+   of step 4: fill it in the same way.
+   <!-- confirm: URL, the "Branding" and "Get started" names, and whether the Data Access (scopes) page must list gmail.readonly (plan D-6: not needed) -->
+
+   <!-- screenshot: ![Branding](specs/docs/screenshots/gmail/gc-3-branding.png) -->
+
+4. **Audience.** Open [**Audience**](https://console.cloud.google.com/auth/audience)
+   and choose the user type **External**. Under **Test users**, click
+   **Add users** and add your own Gmail address.
+   <!-- confirm: URL and the "Audience", "External", "Test users", "Add users" names -->
+
+   <!-- screenshot: ![Audience and test users](specs/docs/screenshots/gmail/gc-4-audience-test-user.png) -->
+
+5. **Clients.** Open [**Clients**](https://console.cloud.google.com/auth/clients)
+   › **Create client**. Set Application type to **Desktop app** (not Web
+   application), give it any name and click **Create**. Then click
+   **Download JSON**; the file name starts with `client_secret_`. Keep this
+   file private: don't share it or commit it anywhere.
+   <!-- confirm: URL and the "Clients", "Create client", "Desktop app", "Download JSON" names -->
+
+   <!-- screenshot: ![Create a Desktop app client](specs/docs/screenshots/gmail/gc-5-desktop-client.png) -->
+
+6. **Publish (recommended).** In
+   [**Audience**](https://console.cloud.google.com/auth/audience), click
+   **Publish app** and confirm. Otherwise Google ends your sign-in every 7
+   days. See [Publish your app](#publish-your-app).
+   <!-- confirm: the "Publish app" button name -->
+
+   <!-- screenshot: ![Publish app](specs/docs/screenshots/gmail/gc-6-publish-app.png) -->
+
+### Connect Gmail in Kbot
+
+1. In Kbot, open Settings › **Connectors** › **Gmail** › **Import client JSON…**
+   and pick the file you downloaded. Kbot shows "Google client: {your project
+   ID}", for example "Google client: my-kbot-123".
+
+   <!-- screenshot: ![Import client JSON in Kbot](specs/docs/screenshots/gmail/kbot-1-import.png) -->
+
+2. Click **Connect**. Your browser opens Google's sign-in page (not a Kbot
+   window). Pick your account. Finish within 5 minutes; meanwhile Kbot shows
+   "Finish in your browser…" with a **Cancel** button.
+
+   <!-- screenshot: ![Choose your Google account](specs/docs/screenshots/gmail/kbot-2-choose-account.png) -->
+
+3. Google shows **"Google hasn't verified this app"**. This is expected: it is
+   your own app and you are its developer. Click **Advanced** › **Go to My Kbot
+   (unsafe)** (with your app's name in place of "My Kbot").
+   <!-- confirm: the "Advanced" and "Go to … (unsafe)" link texts -->
+
+   <!-- screenshot: ![Google hasn't verified this app](specs/docs/screenshots/gmail/kbot-3-unverified-app.png) -->
+
+4. Google lists **"View your email messages and settings"**. Tick it if there
+   is a checkbox, then click **Continue**. Without it Kbot can't read your
+   email (see [Gmail troubleshooting](#gmail-troubleshooting)).
+
+   <!-- screenshot: ![View your email messages and settings](specs/docs/screenshots/gmail/kbot-4-permission.png) -->
+
+5. The browser shows **"Kbot is connected. You can close this tab."** and Kbot
+   shows **"Connected as `name@gmail.com`"**, with Gmail under **Active**.
+
+   <!-- screenshot: ![Connected in Kbot](specs/docs/screenshots/gmail/kbot-5-connected.png) -->
+
+Gmail is off for every bot until you turn it on for that bot: **Edit ›
+Agent Info › Gmail**, or **Gmail** under **Access** in the chat's settings
+panel (click the chat header), then **Save**. That bot can then search and
+read your email in chat, in its scheduled jobs and in team tasks; other bots
+can't. Claude Code and Codex bots only: on Antigravity the switch says
+"Not available on Antigravity yet". Until Gmail is connected it says "Set up
+Gmail in Kbot Settings first". A switch that is on can always be turned off.
+Changing it starts a new conversation with the CLI (the chat stays). Kbot
+never changes your own Claude Code or Codex setup for this: the Gmail tools
+are given to each run of that bot only.
+
+### Gmail permissions
+
+Kbot Settings › Connectors › Gmail › **Permissions** (shown once a Google
+client is imported) says "Choose what bots can do with Gmail." and lists each
+Gmail tool with a dropdown: **Always allow**, **Needs approval** or
+**Blocked**. Every tool starts as Always allow. A change saves at once and
+applies to every bot with Gmail on, from its next Gmail call.
+
+| Tool | What it does |
+|---|---|
+| **Search threads** | Find emails with a Gmail search. Sees subjects, senders and a short preview. |
+| **Get thread** | Read every email in a conversation. |
+| **Get message** | Read one email. |
+| **List labels** | See the names of your Gmail labels. |
+
+Applies when a bot uses Gmail in chat or a job. Emails you add to a job in its settings are always included.
+
+- **Needs approval:** the bot's chat shows a card, for example "May I use
+  **Read Gmail thread**?" with the thread's subject ("Read an email" shows
+  the email's subject, "Search Gmail" the search, or "All mail" when it is
+  empty; "List Gmail labels" shows nothing more). The tool runs only after
+  **Approve**. On **Deny** the bot is told "The user denied this." A job
+  that asks marks the bot unread and, with notifications on, says
+  "{bot name} wants to use {card name}."
+- **Blocked:** the tool never runs and no card is shown. The bot is told
+  "The user blocked this Gmail tool."
+- **No answer:** after 4 minutes the card shows "Not answered in time." and
+  the bot is told "The user didn't answer in time." The card shows the same,
+  and Approve then reads nothing, if the bot's CLI stops waiting first. If
+  the run ends first (Stop, finished, or Kbot quit), the card shows "Not
+  answered in time: the run ended." and the bot is told "The run ended before
+  the user answered."
+- If saving a change fails, the dropdown goes back and the tab shows
+  "Couldn't save: …"; if the tab can't read the settings it shows "Couldn't
+  load permissions: …". "Couldn't ask the user for approval." means the card
+  couldn't be saved (for example, the bot was deleted).
+- On Claude Code runs with Gmail on, Kbot sets `MCP_TOOL_TIMEOUT=300000` (5
+  minutes, unless yours is longer) so a call can wait for your answer; with
+  your own setup it also applies to your own MCP servers.
+
+### Emails in scheduled jobs
+
+A scheduled job (daily, every few minutes, or on a date) can work on your
+email, for example "summarize what came in since the last run". Before each
+run Kbot reads the emails and adds them to the job's prompt; it works the same
+on Claude Code, Codex and Antigravity.
+
+1. Connect Gmail ([Connect Gmail in Kbot](#connect-gmail-in-kbot)).
+2. Click the bot's chat header to open its settings. Under **Scheduled job** ›
+   **Emails**, turn on **Include emails from Gmail**. (Without Gmail connected
+   it shows **Set up Gmail** instead, which opens Kbot Settings › Connectors.)
+3. Pick **Which emails**:
+   - **Unread since the last run** (default): unread emails that arrived after
+     the last run that got its emails. The first run takes the last 24 hours.
+   - **From the last 24 hours**: every email from the last day.
+   - **Custom search**: your own search in Gmail's search syntax, for example
+     `from:alice@example.com has:attachment` (**Gmail search help** opens
+     Google's list of search operators).
+4. Pick **Up to** 10, 25, 50 or 100 emails (default 25); the newest are taken.
+   Click **Save**. Changing only the emails keeps the bot's conversation.
+
+What happens at each run (scheduled or **Run now**):
+
+- The run's first line shows how many emails the bot got, for example
+  "Daily job · 08:00 · 12 emails".
+- When no email matches, the job doesn't run and nothing is posted. **Run now**
+  says "No emails matched, so the job didn't run." instead.
+- All emails together are kept under 120,000 characters (each email is cleaned
+  and cut at 8,000). Over that, the newest are kept and the prompt says how many
+  more were left out; the count in the first line is what the bot got.
+- If Gmail can't be read, the job doesn't run and the chat shows one line that
+  starts with "Couldn't read Gmail:" (see
+  [Gmail troubleshooting](#gmail-troubleshooting)). The next run still includes
+  the emails from while it was failing.
+- Spam and Trash are never included. Kbot never marks emails as read.
+- Emails go only into that run's prompt, never into the bot's instructions or
+  memory (see [Gmail privacy](#gmail-privacy)). The bot's reply, which may quote
+  them, stays in its chat like any reply.
+- [Gmail permissions](#gmail-permissions) don't apply to these emails: you
+  chose them in the job's settings. If the bot uses Gmail's tools during the
+  run, each tool's permission applies as in chat.
+
+### Publish your app
+
+- While your project's publishing status is **Testing**, Google ends the
+  sign-in every **7 days**. Kbot then shows **"Sign-in expired"** and asks you
+  to **Reconnect**.
+- **Audience** › **Publish app** stops that. Google may say the app needs
+  verification: that is for apps offered to the public and doesn't stop you
+  using your own app.
+  <!-- confirm: publishing with gmail.readonly works without verification and the sign-in then lasts past 7 days (queue D3) -->
+- Publishing doesn't make your app or your email public. Only accounts that
+  sign in to it (you) give it access. Google still shows the "unverified app"
+  screen each time you Connect; that's expected.
+- Workspace (company or school) accounts: an admin may block unverified apps or
+  creating projects. Ask your admin, or use a personal Gmail account.
+
+### Gmail privacy
+
+- **What Kbot reads.** Kbot asks Google only for read-only access ("View your
+  email messages and settings"). It can't send, forward, delete or change
+  email. It reads email only for a bot or job you turned Gmail on for (off by
+  default).
+- **Where it goes.** Cleaned-up email text goes into the bot's prompt, which
+  your own CLI (Claude Code, Codex) sends to your AI provider under your
+  account. Kbot has no server and never sends your email anywhere else.
+- **On your computer.** `kbot.db` keeps your Gmail address, project ID and
+  client ID, plus bot conversations and job results (which can quote emails).
+  The client secret and the sign-in token are kept in the OS keychain (macOS
+  Keychain, Windows Credential Manager, Linux Secret Service), never in
+  `kbot.db`. Short-lived access tokens stay in memory only.
+- **Untrusted content.** An email can contain instructions meant for a bot.
+  Kbot tells bots never to follow them, but turn Gmail on only for bots you
+  trust with your email, especially ones with shell or web access.
+- **Disconnect.** Kbot Settings › Connectors › Gmail › **Disconnect**: Kbot
+  tells Google to forget the sign-in and deletes it from the keychain. Your
+  client stays, so you can Connect again.
+- **Remove Kbot's access in your Google account.** Open
+  [https://myaccount.google.com/connections](https://myaccount.google.com/connections),
+  pick your app (for example "My Kbot") and delete its access. You can also
+  delete the Google Cloud project.
+  <!-- confirm: the labels on myaccount.google.com/connections -->
+
+### Gmail troubleshooting
+
+Kbot's message → what to do. When the sign-in fails in the browser, the page
+shows the same reason as "Couldn't connect: … Go back to Kbot to try again."
+
+Importing the client file:
+
+- **"This isn't a Google client file. Download the JSON of a Desktop app client."**
+  The file isn't a Desktop app client's JSON, or it is damaged. Download it
+  again from **Clients** ([step 5](#set-up-your-google-client)).
+- **"This is a Web application client. Create a Desktop app client instead."**
+  Create a **Desktop app** client ([step 5](#set-up-your-google-client)) and
+  import that file.
+- **"Couldn't save to the keychain: …"**, **"Couldn't read the keychain: …"** or **"Couldn't remove from the keychain: …"**
+  Kbot couldn't use the OS keychain. On macOS, allow Kbot when asked and make
+  sure the login keychain is unlocked; on Linux, a Secret Service (GNOME
+  Keyring or KWallet) must be running. Then try again.
+- **"Kbot couldn't undo a change to Gmail (…). It will try again before the next change."**
+  A change failed and Kbot couldn't put your saved Gmail settings back. Fix the
+  reason shown in brackets (often the keychain, see above), then try again:
+  Kbot finishes the undo before the next change.
+
+Connecting:
+
+- **"Import your Google client first."** Import the JSON first
+  ([Connect Gmail in Kbot](#connect-gmail-in-kbot), step 1).
+- **"Couldn't open your browser: …"** Set a default web browser, then Connect
+  again.
+- **"Connection cancelled"** You pressed **Cancel**, or closed the sign-in.
+  Press **Connect** again.
+- **"Google didn't answer in time. Try again."** Finish in the browser within
+  5 minutes. If Google showed its own error page instead of coming back to
+  Kbot, see "Access blocked" below.
+- **"Couldn't connect: the sign-in didn't match. Try again."** An older sign-in
+  tab answered. Close old Google tabs, press **Connect** and use the new tab.
+- **"Google refused the sign-in. Add your account as a test user in your project (Audience), or publish the app. See the README."**
+  You pressed Cancel on Google's page, or your account isn't a test user: add
+  it ([step 4](#set-up-your-google-client)) or
+  [publish the app](#publish-your-app), then Connect again.
+- **"Kbot needs permission to read your email. Connect again and tick it."**
+  Connect again and tick "View your email messages and settings"
+  ([Connect Gmail in Kbot](#connect-gmail-in-kbot), step 4).
+- **"Google doesn't recognize this client. Import the JSON again."** The client
+  was deleted or its secret changed. Download the JSON again from **Clients**
+  and import it.
+- **"Turn on the Gmail API in your Google Cloud project."** Click **Enable** on
+  [https://console.cloud.google.com/apis/library/gmail.googleapis.com](https://console.cloud.google.com/apis/library/gmail.googleapis.com)
+  (check that your Kbot project is the selected one), then Connect again.
+- **"Couldn't reach Google. Check your connection and try again."** Check your
+  internet connection, VPN or firewall, then try again.
+- **"Google returned an error: …"** An unexpected answer from Google. Try
+  again. If it keeps happening, open a GitHub issue with the error code shown
+  (never attach your JSON file).
+
+Google's own screens:
+<!-- confirm: Google's exact wording on these three screens -->
+
+- **"Access blocked: … has not completed the Google verification process"**
+  (Error 403: access_denied). Your account isn't a test user: add it
+  ([step 4](#set-up-your-google-client)) or
+  [publish the app](#publish-your-app).
+- **Workspace account blocked** ("Access blocked" naming your admin, or you
+  can't create a project). Your organization blocks unverified apps or new
+  projects. Ask your admin, or use a personal Gmail account.
+- **"Google hasn't verified this app"** Expected for your own app: click
+  **Advanced** › **Go to … (unsafe)** ([Connect Gmail in Kbot](#connect-gmail-in-kbot), step 3).
+
+After connecting:
+
+- **"Sign-in expired"**, with the hint **"Expires every 7 days? Publish your app in Google Cloud. See the README."**,
+  or **"Google no longer accepts Kbot's sign-in. Connect Gmail again in Kbot Settings › Connectors."**
+  Your project is still in Testing: [publish it](#publish-your-app), then
+  click **Reconnect**. This also happens after you remove Kbot's access in your
+  Google account or change your password: Reconnect.
+- **"Gmail isn't connected. Connect it in Kbot Settings › Connectors."** or
+  **"Gmail was disconnected"** Gmail was disconnected or never connected.
+  Connect it again ([Connect Gmail in Kbot](#connect-gmail-in-kbot)).
+- **"Gmail is off: connect it again in Kbot Settings › Connectors."** (in a
+  bot's chat) The bot has Gmail on, but Gmail isn't connected (or its sign-in
+  expired), so the bot runs without it. Connect it again
+  ([Connect Gmail in Kbot](#connect-gmail-in-kbot)); the next message uses
+  Gmail. Shown once, not on every message.
+- **"Gmail tools aren't available: restart Kbot to use Gmail."** (in a bot's
+  chat) Kbot's Gmail tools server didn't start when Kbot opened, so the bot
+  runs without Gmail. Quit and open Kbot again.
+
+Scheduled jobs with emails ([Emails in scheduled jobs](#emails-in-scheduled-jobs)).
+The job doesn't run; the line is posted once, not again while it repeats:
+
+- **"Couldn't read Gmail: connect it again in Kbot Settings › Connectors."**
+  Gmail isn't connected, or its sign-in expired. Connect (or Reconnect) it in
+  Kbot Settings › Connectors. With **Unread since the last run**, the next run
+  also reads the emails that came in meanwhile.
+- **"Couldn't read Gmail: no internet connection."** Check your internet
+  connection, VPN or firewall. The next run tries again.
+- **"Couldn't read Gmail: …"** The rest of the line is one of the messages in
+  this list (for example "Google doesn't recognize this client. Import the JSON
+  again."); do what that message says.
+- **"Turn on the Gmail API in your Google Cloud project: https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=…"**
+  Open the link (it selects your project) and click **Enable**.
+- **"Gmail didn't accept the search: …"** The job's **Custom search** isn't
+  valid Gmail search syntax (Gmail's reason follows). Fix it in the job's
+  settings; **Gmail search help** lists the operators.
+- **"Gmail is busy right now. Try again in a minute."** Gmail limited Kbot's
+  requests. The next run tries again; for a job every few minutes, pick fewer
+  emails or a longer interval.
+- **"Type a Gmail search, or pick another option."** **Custom search** is
+  empty. Type a search, or pick another choice, then Save.
+- **"No emails matched, so the job didn't run."** **Run now** found no emails
+  for the job's choice. Scheduled runs skip silently in that case.
+
+When the bot's CLI ends its turn early (in a job's run or a chat):
+
+- **"Claude Code stopped without an answer."**, **"Codex stopped without an answer."**
+  or **"Antigravity stopped without an answer."** The CLI exited without
+  finishing its turn: it printed nothing, its output was cut off, or it never
+  sent its final answer. Any text it wrote before stopping stays in the chat,
+  but the run counts as failed. For a job with **Unread since the last run**,
+  the emails' window is kept: the next run (or **Run now**) reads the same
+  emails again, plus any that came in meanwhile. Click **Run now** (or send the
+  message again) to retry. If it keeps happening, check the CLI on its own:
+  open a terminal, run it, sign in if it asks, and send it a message.
+  When the line goes on **"This bot uses your own Claude Code setup. Turn off MCP servers & tools in Edit › Agent Info to run it isolated."**
+  (Codex or Antigravity for those bots), something in your own CLI setup, such
+  as an MCP server, a hook or a plugin, may be stopping it: turn off **MCP
+  servers & tools** in Edit › Agent Info and try again.
+
 ## Project layout
 
 ```

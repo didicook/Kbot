@@ -1,0 +1,38 @@
+{
+  "id": "m2",
+  "threadId": "t1",
+  "labelIds": [
+    "INBOX"
+  ],
+  "snippet": "Thanks Alice, looks good",
+  "historyId": "1002",
+  "internalDate": "1765969200000",
+  "sizeEstimate": 1024,
+  "payload": {
+    "partId": "",
+    "mimeType": "text/plain",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Test User <test@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "alice@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "Re: Q4 report"
+      },
+      {
+        "name": "Date",
+        "value": "Wed, 17 Dec 2025 11:00:00 +0000"
+      }
+    ],
+    "body": {
+      "size": 26,
+      "data": "VGhhbmtzIEFsaWNlLCBsb29rcyBnb29kLgo"
+    }
+  }
+}

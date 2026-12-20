@@ -2,7 +2,9 @@
 //! (see `claude.rs`, `codex.rs`, `antigravity.rs`, picked in Kbot > Settings…) driven from its own async task; its output is streamed into the chat through
 //! `kbot://message` upserts, so the window never blocks on the model.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone};
@@ -11,13 +13,16 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::antigravity::{self, AntigravityStatus};
-use crate::claude::{self, ClaudeStatus, Event, Exit, RunSpec, Session, Tools};
+use crate::claude::{self, ClaudeStatus, Event, Exit, McpServer, RunSpec, Session, Tools};
 use crate::codex::{self, CodexStatus};
 use crate::e2e_window;
 use crate::events;
+use crate::gmail::Access;
+use crate::job_emails::{self, JobEmails};
 use crate::memory::Rotation;
 use crate::models::{
-    AgentConfig, AppSettings, Bot, Effort, Message, MessageBody, PermissionStatus, Provider, Question, Schedule, Weekday,
+    AgentConfig, AppSettings, Bot, Effort, GmailFeed, Message, MessageBody, PermissionOrigin, PermissionStatus, Provider, Question,
+    Schedule, Weekday,
 };
 use crate::runs::Ticket;
 use crate::store::TurnMemory;
@@ -41,6 +46,9 @@ pub struct Outcome {
     pub stopped: bool,
     /// The CLI reported an error or quit unexpectedly.
     pub failed: bool,
+    /// The CLI never ran: a job whose emails matched nothing or couldn't be
+    /// read (TASK-021).
+    pub skipped: bool,
 }
 
 /// Appends a message to a bot's chat and tells the UI.
@@ -228,13 +236,15 @@ fn json_spec(
         json_schema: Some(schema),
         cwd,
         extended_tools: extended,
+        // Never Kbot's Gmail server (TASK-023 D7).
+        mcp: None,
     }
 }
 
 /// Whether a turn's result starts an after-turn compaction (TASK-005 T1):
-/// only a finished turn, not a stopped or failed one.
+/// only a finished turn, not a stopped, failed or skipped one.
 pub fn compacts_after(result: &Result<Outcome, String>) -> bool {
-    matches!(result, Ok(outcome) if !outcome.stopped && !outcome.failed)
+    matches!(result, Ok(outcome) if !outcome.stopped && !outcome.failed && !outcome.skipped)
 }
 
 /// Starts a run for `ticket.bot_id` in the background. A turn that finished
@@ -279,18 +289,37 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
     let bot_id = ticket.bot_id.as_str();
     let state = app.state::<AppState>();
     let bot = state.store.lock().unwrap().bot(bot_id)?;
+    // A job with a Gmail feed reads its emails first (TASK-021, decision J14):
+    // a skipped or failed read posts no header, rotates nothing, runs no CLI.
+    let mut emails: Option<(String, usize, i64)> = None;
+    if let (Trigger::Job { manual, .. }, Some(feed)) = (&trigger, bot.config.schedule.as_ref().and_then(|s| s.gmail.as_ref())) {
+        let read = read_job_emails(app, bot_id, feed);
+        let read = tokio::select! {
+            read = read => read,
+            () = ticket.cancel.notified() => {
+                post(app, bot_id, MessageBody::System { text: "Stopped".into() });
+                return Ok(Outcome { stopped: true, ..Outcome::default() });
+            }
+        };
+        match read {
+            JobEmails::Failed(line) => {
+                post_gmail_error(app, &bot, line);
+                return Ok(Outcome { skipped: true, failed: true, ..Outcome::default() });
+            }
+            JobEmails::Empty { searched_at } => {
+                set_gmail_after(app, bot_id, searched_at);
+                if *manual {
+                    post(app, bot_id, MessageBody::System { text: job_emails::NO_EMAILS.into() });
+                }
+                return Ok(Outcome { skipped: true, ..Outcome::default() });
+            }
+            JobEmails::Ready { part, count, searched_at } => emails = Some((part, count, searched_at)),
+        }
+    }
     if let (Trigger::Job { manual, late }, Some(schedule)) = (&trigger, &bot.config.schedule) {
-        let (job, at) = match (schedule.every_minutes, schedule.date.is_some()) {
-            (Some(n), _) => (format!("Every {}", describe_every(n)), Local::now().format("%H:%M").to_string()),
-            (None, true) => ("Scheduled task".to_string(), schedule.time.clone()),
-            (None, false) => ("Daily job".to_string(), schedule.time.clone()),
-        };
-        let when = match (manual, late) {
-            (true, _) => "Run now".to_string(),
-            (false, Some(due)) => format!("Due {due}, running late"),
-            (false, None) => at,
-        };
-        post(app, bot_id, MessageBody::System { text: format!("{job} \u{b7} {when}") });
+        let now = Local::now().format("%H:%M").to_string();
+        let header = job_header(schedule, *manual, late.as_deref(), &now, emails.as_ref().map(|e| e.1));
+        post(app, bot_id, MessageBody::System { text: header });
     }
     let settings = app_settings(app);
     let provider = settings.provider_for(&bot.config);
@@ -318,8 +347,20 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         (false, Some(id)) => Session::Resume(id),
     };
     let resume = matches!(session, Session::Resume(_));
+    // Kbot's Gmail server for this run, decided once (TASK-023 B5.3). Not
+    // under the store lock: `gmail_connected` takes it.
+    let connected = crate::connectors::gmail_connected(&state.store);
+    let gmail = gmail_for_run(&bot.config, provider, connected, state.mcp.url(), &ticket.mcp_secret);
+    if let Some(text) = state.gmail_notices.line(bot_id, &gmail) {
+        post(app, bot_id, MessageBody::System { text: text.into() });
+    }
+    let mcp = match gmail {
+        GmailRun::Server(server) => Some(server),
+        _ => None,
+    };
     let memory = turn_memory(app, &bot, provider, resume);
-    let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now()));
+    let part = emails.as_ref().map(|e| e.0.as_str());
+    let base_prompt = crate::memory::with_recent(recent.as_deref(), prompt(&trigger, &bot.config, Local::now(), part));
     // Recorded as seen once the CLI takes the turn (`Event::Init`).
     let seen = memory.as_ref().map(|m| m.version);
     let mut spec = RunSpec {
@@ -333,6 +374,7 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         json_schema: None,
         cwd: workdir(app, bot_id),
         extended_tools: bot.config.extended_tools,
+        mcp,
     };
     let mut input = ticket.input.lock().await;
     let job = matches!(trigger, Trigger::Job { .. });
@@ -377,6 +419,15 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         if matches!(exit, Exit::Finished { success: false, .. }) && !reply.got_result {
             reply.failed = true;
         }
+        // A job with emails whose CLI exited without finishing its turn (empty
+        // or cut-off output) didn't answer: say so, and keep its emails for
+        // the next run (review r1 finding 3).
+        if emails.is_some()
+            && let Some(text) = no_answer_text(&exit, provider, bot.config.extended_tools, reply.got_result)
+        {
+            post(app, bot_id, MessageBody::System { text });
+            reply.failed = true;
+        }
         if reply.failed {
             // Maybe signed out or switched to an API key: re-check so the UI can react.
             match provider {
@@ -401,7 +452,138 @@ async fn run(app: &AppHandle, ticket: &Ticket, trigger: Trigger, may_rotate: boo
         if job && !stopped {
             mark_unread(app, bot_id);
         }
-        return Ok(Outcome { text: reply.text, stopped, failed: reply.failed });
+        // "Since the last run" moves on only once a run got its emails and answered (J1, A3 rule 4).
+        if let Some(searched_at) = emails.as_ref().map(|e| e.2)
+            && answered(&exit, reply.got_result, reply.failed)
+        {
+            set_gmail_after(app, bot_id, searched_at);
+        }
+        return Ok(Outcome { text: reply.text, stopped, failed: reply.failed, skipped: false });
+    }
+}
+
+/// A job's first system line (A4): "Daily job · 08:00", "Every 30 min ·
+/// 10:30", "Scheduled task · Due today at 09:30, running late", "… · Run
+/// now", with " · 12 emails" when the run got emails. `now` is "HH:MM".
+fn job_header(schedule: &Schedule, manual: bool, late: Option<&str>, now: &str, emails: Option<usize>) -> String {
+    let (job, at) = match (schedule.every_minutes, schedule.date.is_some()) {
+        (Some(n), _) => (format!("Every {}", describe_every(n)), now.to_string()),
+        (None, true) => ("Scheduled task".to_string(), schedule.time.clone()),
+        (None, false) => ("Daily job".to_string(), schedule.time.clone()),
+    };
+    let when = match (manual, late) {
+        (true, _) => "Run now".to_string(),
+        (false, Some(due)) => format!("Due {due}, running late"),
+        (false, None) => at,
+    };
+    match emails {
+        Some(n) if n > 0 => format!("{job} \u{b7} {when} \u{b7} {}", job_emails::count_text(n)),
+        _ => format!("{job} \u{b7} {when}"),
+    }
+}
+
+/// Reads a job's emails with the app's Gmail reader (TASK-020), from where
+/// "since the last run" starts (`job_emails::window_start`: a first
+/// attempt's window is saved before it searches, review r1 finding 1).
+async fn read_job_emails(app: &AppHandle, bot_id: &str, feed: &GmailFeed) -> JobEmails {
+    let state = app.state::<AppState>();
+    let now_ms = Local::now().timestamp_millis();
+    let after = job_emails::window_start(&state.store.lock().unwrap(), bot_id, feed, now_ms);
+    let on_change = {
+        let app = app.clone();
+        move || events::connectors_changed(&app)
+    };
+    let access = Access { store: &state.store, google: &state.google, on_change: &on_change };
+    let (access, gmail) = (&access, &state.gmail);
+    job_emails::fetch(feed, after, now_ms, |q: String, max| async move { gmail.recent(access, &q, max).await }).await
+}
+
+/// Posts a Gmail error line (A5), with a notification if the job notifies
+/// and the unread mark, unless the chat's latest message is the same line
+/// (decision J2).
+fn post_gmail_error(app: &AppHandle, bot: &Bot, line: String) {
+    let last = app.state::<AppState>().store.lock().unwrap().last_message(&bot.id);
+    let last = last.inspect_err(|e| eprintln!("gmail {}: couldn't read the last message: {e}", bot.id)).ok().flatten();
+    if job_emails::is_repeat(last.as_ref(), &line) {
+        return;
+    }
+    post(app, &bot.id, MessageBody::System { text: line.clone() });
+    if bot.config.schedule.as_ref().is_some_and(|s| s.notify) {
+        notify(app, &bot.name, line);
+    }
+    mark_unread(app, &bot.id);
+}
+
+fn set_gmail_after(app: &AppHandle, bot_id: &str, searched_at: i64) {
+    if let Err(e) = app.state::<AppState>().store.lock().unwrap().set_gmail_after(bot_id, Some(searched_at)) {
+        eprintln!("gmail {bot_id}: saving when the job searched failed: {e}");
+    }
+}
+
+/// The line when a bot has Gmail on but Gmail isn't connected (TASK-023 A4).
+pub const GMAIL_DISCONNECTED_LINE: &str = "Gmail is off: connect it again in Kbot Settings \u{203a} Connectors.";
+/// The line when Gmail is connected but Kbot's Gmail tools server didn't start (TASK-023 D6).
+pub const GMAIL_UNAVAILABLE_LINE: &str = "Gmail tools aren't available: restart Kbot to use Gmail.";
+
+/// What a run gets for Gmail (TASK-023 A3.1 / A4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GmailRun {
+    /// Switch off, or a provider without MCP (Antigravity): nothing, no line.
+    Off,
+    /// Kbot's Gmail server for this run.
+    Server(McpServer),
+    /// On, but Gmail isn't connected: no server, `GMAIL_DISCONNECTED_LINE`.
+    Disconnected,
+    /// On and connected, but the server didn't start: no server, `GMAIL_UNAVAILABLE_LINE`.
+    Unavailable,
+}
+
+/// Whether a run of a bot with `config` on `provider` gets Kbot's Gmail
+/// server: the switch is on, the CLI can take an MCP server (Claude Code,
+/// Codex), Gmail is `connected` and the server has a `url`. `secret` is the
+/// run's `Ticket.mcp_secret`.
+pub fn gmail_for_run(config: &AgentConfig, provider: Provider, connected: bool, url: Option<String>, secret: &str) -> GmailRun {
+    if !config.connectors.gmail || provider == Provider::Antigravity {
+        return GmailRun::Off;
+    }
+    if !connected {
+        return GmailRun::Disconnected;
+    }
+    match url {
+        Some(url) => GmailRun::Server(McpServer { url, secret: secret.to_string() }),
+        None => GmailRun::Unavailable,
+    }
+}
+
+/// The Gmail line last shown per bot since launch (TASK-023 A4, D4). In
+/// memory only, so a restart shows it again. Ids aren't reused, so a deleted
+/// bot's entry is harmless.
+#[derive(Default)]
+pub struct GmailNotices(Mutex<HashMap<String, &'static str>>);
+
+impl GmailNotices {
+    /// The line to post before this run's reply, if any. `Off` and `Server`
+    /// forget the bot, so the next problem is shown again; the same problem
+    /// twice in a row is shown once; a different one is shown.
+    pub fn line(&self, bot_id: &str, run: &GmailRun) -> Option<&'static str> {
+        let mut shown = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let text = match run {
+            GmailRun::Off | GmailRun::Server(_) => {
+                shown.remove(bot_id);
+                return None;
+            }
+            GmailRun::Disconnected => GMAIL_DISCONNECTED_LINE,
+            GmailRun::Unavailable => GMAIL_UNAVAILABLE_LINE,
+        };
+        match shown.insert(bot_id.to_string(), text) {
+            Some(previous) if previous == text => None,
+            _ => Some(text),
+        }
+    }
+
+    /// The bot's Gmail switch changed: its next problem is shown again.
+    pub fn forget(&self, bot_id: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(bot_id);
     }
 }
 
@@ -489,6 +671,26 @@ fn exit_text(exit: &Exit, provider: Provider, extended: bool, got_result: bool, 
     }
 }
 
+/// Whether a turn answered (TASK-021 A3 rule 4, review r1 finding 3): the
+/// CLI reported a finished turn (`Event::Result`: Claude Code's and
+/// Antigravity's `result` line, Codex's `turn.completed`), not an error, and
+/// it wasn't stopped. A process that exits 0 after empty, unrecognized or
+/// cut-off output never answered.
+fn answered(exit: &Exit, got_result: bool, failed: bool) -> bool {
+    !matches!(exit, Exit::Stopped) && got_result && !failed
+}
+
+/// The system line for a CLI that exited 0 without finishing its turn, if
+/// that's what happened (a non-zero exit gets `exit_text`'s line).
+fn no_answer_text(exit: &Exit, provider: Provider, extended: bool, got_result: bool) -> Option<String> {
+    match exit {
+        Exit::Finished { success: true, .. } if !got_result => {
+            Some(failure_text(format!("{} stopped without an answer.", provider.cli()), provider, extended))
+        }
+        _ => None,
+    }
+}
+
 /// The system line for a usage limit; never gets the isolation hint.
 fn usage_limit_text(resets_at: Option<i64>) -> String {
     let when = resets_at
@@ -521,7 +723,7 @@ fn failure_text(text: String, provider: Provider, extended: bool) -> String {
     )
 }
 
-fn notify(app: &AppHandle, title: &str, body: String) {
+pub(crate) fn notify(app: &AppHandle, title: &str, body: String) {
     // E2E-002: an e2e build never shows a banner; it records it for the tests.
     if !e2e_window::SHOWS_NOTIFICATIONS {
         eprintln!("e2e: notification not shown: {title}");
@@ -537,7 +739,7 @@ fn notify(app: &AppHandle, title: &str, body: String) {
 }
 
 /// Marks `bot_id` unread (sidebar dot, Dock badge) unless its chat is on screen.
-fn mark_unread(app: &AppHandle, bot_id: &str) {
+pub(crate) fn mark_unread(app: &AppHandle, bot_id: &str) {
     let state = app.state::<AppState>();
     if state.viewing.lock().unwrap().as_deref() == Some(bot_id) {
         return;
@@ -822,6 +1024,7 @@ fn permission_card(request_id: String, tool: String, input: Value) -> MessageBod
         questions,
         status: PermissionStatus::Pending,
         answers: Default::default(),
+        origin: PermissionOrigin::Cli,
     }
 }
 
@@ -910,8 +1113,9 @@ pub fn system_prompt(bot: &Bot, memory_block: &str) -> String {
     s
 }
 
-/// The text sent to Claude for one turn.
-pub fn prompt<Tz: TimeZone>(trigger: &Trigger, config: &AgentConfig, now: DateTime<Tz>) -> String
+/// The text sent to Claude for one turn. A job's `emails` (its prompt part,
+/// TASK-021) follow its task after one blank line; never in the system prompt.
+pub fn prompt<Tz: TimeZone>(trigger: &Trigger, config: &AgentConfig, now: DateTime<Tz>, emails: Option<&str>) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -934,7 +1138,10 @@ where
             }
         }
     };
-    format!("{time}\n\n{body}")
+    match emails {
+        Some(part) => format!("{time}\n\n{body}\n\n{part}"),
+        None => format!("{time}\n\n{body}"),
+    }
 }
 
 /// "15 min", "1 hour", "2 hours" or "90 min".
@@ -1235,6 +1442,8 @@ mod tests {
             instructions: "Be kind.".into(),
             extended_tools: true,
             workspace_folders: vec!["/Users/me/notes".into()],
+            // TASK-023 U9: Gmail on doesn't reach structured calls either.
+            connectors: crate::models::BotConnectors { gmail: true },
             ..AgentConfig::default()
         });
         assert!(with_memory.config.memory);
@@ -1264,10 +1473,79 @@ mod tests {
             // This flag also drives `as_bot_error`: `ask_json` (onboarding,
             // /setup) never gets the isolation hint, even with tools on.
             assert_eq!(spec.extended_tools, as_bot);
+            // Never Kbot's Gmail server (TASK-023 D7).
+            assert_eq!(spec.mcp, None, "as_bot={as_bot}");
             // Nor anywhere in the CLI's arguments.
             let args = spec.args().join("\n");
             assert!(!args.contains("# Memory") && !args.contains("What you remember from earlier conversations"), "{args}");
+            assert!(!args.contains("--mcp-config") && !args.contains("kbot_gmail"), "{args}");
         }
+    }
+
+    /// TASK-023 U7: who gets Kbot's Gmail server, in A3.1's order.
+    #[test]
+    fn gmail_for_run_rules() {
+        let on = AgentConfig { connectors: crate::models::BotConnectors { gmail: true }, ..AgentConfig::default() };
+        let off = AgentConfig::default();
+        let url = || Some("http://127.0.0.1:5/mcp".to_string());
+        let all = [Provider::Claude, Provider::Codex, Provider::Antigravity];
+        // Switch off: nothing, whatever the rest.
+        for provider in all {
+            for connected in [false, true] {
+                for u in [url(), None] {
+                    assert_eq!(gmail_for_run(&off, provider, connected, u, "s"), GmailRun::Off, "{provider:?}");
+                }
+            }
+            // Also for an older config without `connectors`.
+            let old: AgentConfig = serde_json::from_str(r#"{"description":"x"}"#).unwrap();
+            assert_eq!(gmail_for_run(&old, provider, true, url(), "s"), GmailRun::Off);
+        }
+        // Antigravity: never, even with the switch on.
+        for connected in [false, true] {
+            for u in [url(), None] {
+                assert_eq!(gmail_for_run(&on, Provider::Antigravity, connected, u, "s"), GmailRun::Off);
+            }
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(gmail_for_run(&on, provider, false, url(), "s"), GmailRun::Disconnected, "{provider:?}");
+            assert_eq!(gmail_for_run(&on, provider, false, None, "s"), GmailRun::Disconnected, "{provider:?}");
+            assert_eq!(gmail_for_run(&on, provider, true, None, "s"), GmailRun::Unavailable, "{provider:?}");
+            assert_eq!(
+                gmail_for_run(&on, provider, true, url(), "the-run-secret"),
+                GmailRun::Server(McpServer { url: "http://127.0.0.1:5/mcp".into(), secret: "the-run-secret".into() }),
+                "{provider:?}"
+            );
+        }
+    }
+
+    /// TASK-023 U8: the Gmail line once per situation, per bot (A4, D4).
+    #[test]
+    fn gmail_line_once_per_session() {
+        assert_eq!(GMAIL_DISCONNECTED_LINE, "Gmail is off: connect it again in Kbot Settings \u{203a} Connectors.");
+        assert_eq!(GMAIL_UNAVAILABLE_LINE, "Gmail tools aren't available: restart Kbot to use Gmail.");
+        let server = GmailRun::Server(McpServer { url: "u".into(), secret: "s".into() });
+        let notices = GmailNotices::default();
+        let line = |bot: &str, run: &GmailRun| notices.line(bot, run);
+
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
+        assert_eq!(line("a", &GmailRun::Disconnected), None, "not again while it stays the same");
+        assert_eq!(line("a", &server), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE), "worked in between");
+        assert_eq!(line("a", &GmailRun::Unavailable), Some(GMAIL_UNAVAILABLE_LINE), "the reason changed");
+        assert_eq!(line("a", &GmailRun::Unavailable), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE), "changed back");
+        assert_eq!(line("a", &GmailRun::Off), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE), "switch was off in between");
+        // Saving a changed switch forgets it too, even without a run in between.
+        notices.forget("a");
+        assert_eq!(line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
+        // Bot b is independent of bot a.
+        assert_eq!(line("b", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
+        assert_eq!(line("a", &GmailRun::Disconnected), None);
+        assert_eq!(line("b", &GmailRun::Off), None);
+        assert_eq!(line("a", &GmailRun::Disconnected), None, "b's change leaves a alone");
+        // A restart (a new `GmailNotices`) shows it again.
+        assert_eq!(GmailNotices::default().line("a", &GmailRun::Disconnected), Some(GMAIL_DISCONNECTED_LINE));
     }
 
     /// TASK-002 AC-2.2: `ask_json_as_bot` (team planning, reviews and the
@@ -1384,7 +1662,7 @@ mod tests {
     #[test]
     fn memory_update_goes_in_front_of_the_prompt() {
         let now = FixedOffset::east_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 11, 14, 5, 0).unwrap();
-        let p = prompt(&Trigger::UserMessage("the user's message".into()), &AgentConfig::default(), now);
+        let p = prompt(&Trigger::UserMessage("the user's message".into()), &AgentConfig::default(), now, None);
         assert_eq!(with_memory_update(None, p.clone()), p);
         let update = "<memory_update>\nThe user cleared what you remember. Don't rely on the earlier # Memory section any more.\n</memory_update>";
         assert_eq!(
@@ -1417,13 +1695,207 @@ mod tests {
             schedule: Some(Schedule { task: "Brief me".into(), ..Schedule::default() }),
             ..AgentConfig::default()
         };
-        let p = prompt(&Trigger::Job { manual: false, late: None }, &config, now);
+        let p = prompt(&Trigger::Job { manual: false, late: None }, &config, now, None);
         assert!(p.starts_with("[Monday, October 26, 2026, 08:00 (UTC+07:00)]"));
         assert!(p.contains("It's time for your daily job"));
         assert!(p.ends_with("Brief me"));
         let late = Trigger::Job { manual: false, late: Some("yesterday at 09:30".into()) };
-        assert!(prompt(&late, &config, now).contains("Your daily job was due yesterday at 09:30 and is running late."));
-        assert!(prompt(&Trigger::UserMessage("hi".into()), &config, now).ends_with("\n\nhi"));
+        assert!(prompt(&late, &config, now, None).contains("Your daily job was due yesterday at 09:30 and is running late."));
+        assert!(prompt(&Trigger::UserMessage("hi".into()), &config, now, None).ends_with("\n\nhi"));
+    }
+
+    /// TASK-021 U8: the job's first line, with the email count (A4).
+    #[test]
+    fn header_with_count() {
+        let daily = Schedule::default();
+        let interval = Schedule { every_minutes: Some(30), ..Schedule::default() };
+        let dated = Schedule { time: "09:30".into(), ..Schedule::on_date(chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()) };
+        let h = |s: &Schedule, manual: bool, late: Option<&str>, n: Option<usize>| job_header(s, manual, late, "10:30", n);
+        // No feed: today's lines.
+        assert_eq!(h(&daily, false, None, None), "Daily job \u{b7} 08:00");
+        assert_eq!(h(&daily, true, None, None), "Daily job \u{b7} Run now");
+        assert_eq!(h(&interval, false, None, None), "Every 30 min \u{b7} 10:30");
+        assert_eq!(h(&dated, false, None, None), "Scheduled task \u{b7} 09:30");
+        assert_eq!(h(&dated, false, Some("today at 09:30"), None), "Scheduled task \u{b7} Due today at 09:30, running late");
+        // With emails.
+        assert_eq!(h(&daily, false, None, Some(12)), "Daily job · 08:00 · 12 emails");
+        assert_eq!(h(&daily, true, None, Some(3)), "Daily job · Run now · 3 emails");
+        assert_eq!(h(&interval, false, None, Some(1)), "Every 30 min · 10:30 · 1 email");
+        assert_eq!(h(&dated, false, None, Some(5)), "Scheduled task · 09:30 · 5 emails");
+        assert_eq!(h(&dated, false, Some("today at 09:30"), Some(2)), "Scheduled task · Due today at 09:30, running late · 2 emails");
+        assert_eq!(h(&interval, true, None, Some(1)), "Every 30 min · Run now · 1 email");
+        assert_eq!(h(&daily, false, None, Some(0)), "Daily job · 08:00", "no count for 0");
+    }
+
+    /// TASK-021 U9: the emails follow the task in the turn prompt; the
+    /// system prompt never has them and doesn't change with the feed (AC-8).
+    #[test]
+    fn prompt_with_emails() {
+        let now = FixedOffset::east_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 19, 8, 0, 0).unwrap();
+        let feed = crate::models::GmailFeed::default();
+        let with_feed = AgentConfig {
+            schedule: Some(Schedule { task: "Summarize my inbox".into(), gmail: Some(feed), ..Schedule::default() }),
+            ..AgentConfig::default()
+        };
+        let part = "Emails for this run, newest first (Gmail search: is:unread after:1):\n\n<emails>\nx\n</emails>";
+        let job = Trigger::Job { manual: false, late: None };
+        let p = prompt(&job, &with_feed, now, Some(part));
+        assert!(p.ends_with(&format!("Summarize my inbox\n\n{part}")), "{p}");
+        assert_eq!(p, format!("{}\n\n{part}", prompt(&job, &with_feed, now, None)));
+        // Without emails the prompt is exactly today's.
+        assert_eq!(
+            prompt(&job, &with_feed, now, None),
+            "[Saturday, December 19, 2026, 08:00 (UTC+07:00)]\n\nIt's time for your daily job. Do it now and post the result.\n\nSummarize my inbox"
+        );
+        // The same prompt on every provider: it is built before the provider is picked.
+        let without_feed =
+            AgentConfig { schedule: Some(Schedule { gmail: None, ..with_feed.schedule.clone().unwrap() }), ..with_feed.clone() };
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let config = AgentConfig { provider: Some(provider), ..with_feed.clone() };
+            assert_eq!(prompt(&job, &config, now, Some(part)), p, "{provider:?}");
+            let sys = system_prompt(&bot(config.clone()), "");
+            assert!(!sys.contains("<emails>") && !sys.contains(crate::gmail::UNTRUSTED_NOTICE), "{provider:?}");
+            let plain = AgentConfig { provider: Some(provider), ..without_feed.clone() };
+            assert_eq!(sys, system_prompt(&bot(plain), ""), "{provider:?}");
+        }
+    }
+
+    /// What `Reply::on_event` records from a turn's events: a finished turn
+    /// (`got_result`) and an error result (`failed`).
+    fn completion(events: &[Event]) -> (bool, bool) {
+        let got_result = events.iter().any(|e| matches!(e, Event::Result { .. }));
+        let failed = events.iter().any(|e| matches!(e, Event::Result { is_error: true, .. }));
+        (got_result, failed)
+    }
+
+    /// Review r1 finding 3: "since the last run" moves on only when the CLI
+    /// finished its turn. Exiting 0 after empty, unrecognized or cut-off
+    /// output (each provider's real lines, the last one cut) is no answer:
+    /// it posts a line and fails the run, so the emails are read again.
+    #[test]
+    fn answered_needs_a_finished_turn() {
+        let ok = Exit::Finished { success: true, stderr: String::new() };
+        let claude_done = [
+            r#"{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"2 emails need you."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"2 emails need you.","session_id":"s1"}"#,
+        ];
+        let codex_done = [
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"2 emails need you."}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        ];
+        let agy_done = [
+            r#"{"event":"init","conversation_id":"a1","init":{"model":"m"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"a1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"2 emails need you.\n"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"a1","status":"SUCCESS","response":"2 emails need you.\n","num_turns":1}}"#,
+        ];
+        let parse = |provider: Provider, lines: &[&str]| -> Vec<Event> {
+            let mut agy = crate::antigravity::Parser::default();
+            lines
+                .iter()
+                .flat_map(|l| match provider {
+                    Provider::Claude => claude::parse_line(l),
+                    Provider::Codex => codex::parse_line(l),
+                    Provider::Antigravity => agy.line(l),
+                })
+                .collect()
+        };
+        for (provider, done) in
+            [(Provider::Claude, &claude_done[..]), (Provider::Codex, &codex_done[..]), (Provider::Antigravity, &agy_done[..])]
+        {
+            // A normal finished reply.
+            let (got, failed) = completion(&parse(provider, done));
+            assert!(answered(&ok, got, failed), "{provider:?} finished");
+            assert_eq!(no_answer_text(&ok, provider, false, got), None, "{provider:?}");
+            // Empty output, or only lines it doesn't know.
+            for lines in [&[][..], &["", "Warning: not json", r#"{"type":"something_new"}"#][..]] {
+                let (got, failed) = completion(&parse(provider, lines));
+                assert!(!answered(&ok, got, failed), "{provider:?} {lines:?}");
+                assert_eq!(
+                    no_answer_text(&ok, provider, false, got),
+                    Some(format!("{} stopped without an answer.", provider.cli())),
+                    "{provider:?}"
+                );
+            }
+            // Cut off: the reply streamed, then the output ended mid-line, before the result.
+            let last = done[done.len() - 1];
+            let mut cut: Vec<&str> = done[..done.len() - 1].to_vec();
+            cut.push(&last[..last.len() / 2]);
+            let events = parse(provider, &cut);
+            assert!(events.iter().any(|e| matches!(e, Event::Text(_) | Event::TextDelta(_))), "{provider:?} had text");
+            let (got, failed) = completion(&events);
+            assert!(!answered(&ok, got, failed), "{provider:?} cut off");
+            assert!(no_answer_text(&ok, provider, true, got).unwrap().contains("Turn off MCP servers"), "the isolation hint");
+            // Stopped, or the CLI reported an error: never answered, and the error has its own line.
+            let (got, _) = completion(&parse(provider, done));
+            assert!(!answered(&Exit::Stopped, got, false), "{provider:?} stopped");
+            assert!(!answered(&ok, got, true), "{provider:?} error result");
+            assert_eq!(no_answer_text(&Exit::Stopped, provider, false, false), None);
+            // A non-zero exit already gets `exit_text`'s line, not a second one.
+            let crashed = Exit::Finished { success: false, stderr: "boom".into() };
+            assert_eq!(no_answer_text(&crashed, provider, false, false), None);
+            assert!(!answered(&crashed, false, false));
+        }
+    }
+
+    /// Review r1 finding 3, with a real process: Claude Code's reader says
+    /// `Finished { success: true }` for a CLI that exits 0 after empty or
+    /// cut-off output, so that exit alone can't mean the turn answered.
+    #[tokio::test]
+    async fn claude_exit_zero_without_result_is_not_answered() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kbot-r1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = r#"{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}"#;
+        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"2 emails"}]}}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"2 emails","session_id":"s1"}"#;
+        let cases = [
+            ("empty", String::new(), false),
+            ("cut", format!("printf '%s\\n' '{init}' '{text}'; printf '%s' '{}'", &result[..40]), false),
+            ("done", format!("printf '%s\\n' '{init}' '{text}' '{result}'"), true),
+        ];
+        for (name, body, want) in cases {
+            let bin = dir.join(format!("claude-{name}"));
+            std::fs::write(&bin, format!("#!/bin/sh\nread line\n{body}\nexit 0\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let spec = RunSpec {
+                prompt: "hi".into(),
+                system_prompt: String::new(),
+                session: Session::Ephemeral,
+                tools: Tools::None,
+                add_dirs: Vec::new(),
+                model: None,
+                effort: None,
+                json_schema: None,
+                cwd: dir.join("cwd"),
+                extended_tools: false,
+                mcp: None,
+            };
+            let mut events = Vec::new();
+            let exit = claude::run(&bin, &spec, std::sync::Arc::new(tokio::sync::Notify::new()), None, |e| {
+                events.push(e);
+                true
+            })
+            .await
+            .unwrap();
+            assert!(matches!(exit, Exit::Finished { success: true, .. }), "{name}: {exit:?}");
+            let (got, failed) = completion(&events);
+            assert_eq!(answered(&exit, got, failed), want, "{name}");
+            assert_eq!(no_answer_text(&exit, Provider::Claude, false, got).is_none(), want, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TASK-021 U10: a skipped job run never folds the chat into memory.
+    #[test]
+    fn compacts_after_skips() {
+        assert!(compacts_after(&Ok(Outcome::default())));
+        assert!(!compacts_after(&Ok(Outcome { skipped: true, ..Outcome::default() })));
+        assert!(!compacts_after(&Ok(Outcome { skipped: true, failed: true, ..Outcome::default() })));
+        assert!(!compacts_after(&Ok(Outcome { stopped: true, ..Outcome::default() })));
+        assert!(!compacts_after(&Err("x".into())));
     }
 
     #[test]

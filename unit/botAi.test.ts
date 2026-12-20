@@ -24,7 +24,7 @@ import {
   sameAi,
   teamLead,
 } from "../src/lib/botAi.ts";
-import type { AgentConfig, AntigravityModels, AppSettings, Bot, CodexModels } from "../src/lib/types.ts";
+import { type AgentConfig, type AntigravityModels, type AppSettings, type Bot, type CodexModels, EMPTY_CONFIG } from "../src/lib/types.ts";
 
 const APP: AppSettings = {
   provider: "claude",
@@ -294,6 +294,7 @@ describe("mergeUntouchedAi (chat settings panel Save vs. AI chip picks)", () => 
     effort: null,
     extendedTools: true,
     memory: true,
+    connectors: { gmail: false },
   };
   const cfg = (patch: Partial<AgentConfig>): AgentConfig => ({ ...BASE, ...patch });
 
@@ -332,6 +333,19 @@ describe("mergeUntouchedAi (chat settings panel Save vs. AI chip picks)", () => 
     assert.equal(merged.webAccess, false);
     assert.deepEqual(merged.workspaceFolders, []);
     assert.equal(merged.extendedTools, true);
+  });
+
+  test("the Gmail switch comes from the draft (TASK-023 U14)", () => {
+    const draft = cfg({ connectors: { gmail: true } });
+    const saved = cfg({ connectors: { gmail: false }, model: "claude-opus-5-5" });
+    const merged = mergeUntouchedAi(draft, BASE, saved);
+    assert.deepEqual(merged.connectors, { gmail: true });
+    assert.equal(merged.model, "claude-opus-5-5");
+    assert.deepEqual(mergeUntouchedAi(cfg({}), BASE, cfg({ connectors: { gmail: true } })).connectors, { gmail: false });
+  });
+
+  test("EMPTY_CONFIG has Gmail off", () => {
+    assert.deepEqual(EMPTY_CONFIG.connectors, { gmail: false });
   });
 
   test("with nothing saved meanwhile it is the draft", () => {

@@ -1,0 +1,83 @@
+{
+  "id": "t1",
+  "historyId": "1002",
+  "messages": [
+    {
+      "id": "m1",
+      "threadId": "t1",
+      "labelIds": [
+        "INBOX",
+        "UNREAD"
+      ],
+      "snippet": "Hi, the Q4 report is attached",
+      "historyId": "1001",
+      "internalDate": "1765965600000",
+      "sizeEstimate": 2048,
+      "payload": {
+        "partId": "",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Alice Example <alice@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "test@example.com"
+          },
+          {
+            "name": "Subject",
+            "value": "Q4 report"
+          },
+          {
+            "name": "Date",
+            "value": "Wed, 17 Dec 2025 10:00:00 +0000"
+          }
+        ],
+        "body": {
+          "size": 53,
+          "data": "SGksIHRoZSBRNCByZXBvcnQgaXMgYXR0YWNoZWQuIExldCBtZSBrbm93LgotLSBBbGljZQo"
+        }
+      }
+    },
+    {
+      "id": "m2",
+      "threadId": "t1",
+      "labelIds": [
+        "INBOX"
+      ],
+      "snippet": "Thanks Alice, looks good",
+      "historyId": "1002",
+      "internalDate": "1765969200000",
+      "sizeEstimate": 1024,
+      "payload": {
+        "partId": "",
+        "mimeType": "text/plain",
+        "filename": "",
+        "headers": [
+          {
+            "name": "From",
+            "value": "Test User <test@example.com>"
+          },
+          {
+            "name": "To",
+            "value": "alice@example.com"
+          },
+          {
+            "name": "Subject",
+            "value": "Re: Q4 report"
+          },
+          {
+            "name": "Date",
+            "value": "Wed, 17 Dec 2025 11:00:00 +0000"
+          }
+        ],
+        "body": {
+          "size": 26,
+          "data": "VGhhbmtzIEFsaWNlLCBsb29rcyBnb29kLgo"
+        }
+      }
+    }
+  ]
+}

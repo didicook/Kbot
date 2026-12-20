@@ -145,6 +145,7 @@ fn recent_conversation_rules() {
             questions: Vec::new(),
             status: PermissionStatus::Pending,
             answers: Default::default(),
+            origin: Default::default(),
         }),
         msg(4, MessageBody::Computer { prompt: "Open the page".into(), control: Control::User }),
         reply(5, "  "),
