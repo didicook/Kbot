@@ -146,12 +146,26 @@ conversation, so the next message shows the "started fresh" note.
 Bots and scheduled jobs can read your Gmail (read-only). Setting it up takes
 about 10 minutes, once.
 
-### Why your own Google client
+### Why you set this up yourself
 
-Kbot has no Google app of its own. You create a private one that only you use. Your email goes only to your AI provider, through your own CLI.
+Kbot is a desktop app only: there is no Kbot server behind it and no Kbot
+account. That is why your data never leaves your computer, and it is also why
+Kbot can't connect to Gmail for you. Google lets an app read Gmail only
+through a Google client registered to someone, and an app that reads the
+public's email must first pass Google's security review, which is built for
+companies that run their own servers.
 
-Google asks apps that read email for the public to pass a costly review. Your
-own app needs none of that, because you are its only user.
+So you register your own private Google client, and you own the whole
+connection:
+
+- **You own the sign-in.** Your client secret and your sign-in are kept in
+  your computer's keychain, never on a server. You can disconnect in Kbot, or remove
+  access in your Google account, at any time (see
+  [Gmail privacy](#gmail-privacy)).
+- **Your email goes nowhere else.** Kbot reads it straight from Google on your
+  computer and passes it only to your AI provider, through your own CLI.
+- **No review needed.** Google's review is for apps used by the public. Your
+  client has one user, you, so it doesn't need one.
 
 ### Set up your Google client
 

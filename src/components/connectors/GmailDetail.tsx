@@ -103,6 +103,10 @@ export function GmailDetail({ gmail }: { gmail: Connector | undefined }) {
         <p className="text-[13.5px] leading-[20px] text-ink">
           Gmail needs your own Google client. It takes about 10 minutes, once.
         </p>
+        <p className="text-[13px] leading-[19px] text-hint">
+          Kbot has no server, so it can't sign in to Google for you. With your own client, your sign-in stays on
+          this computer and only you can use it.
+        </p>
         <div className="text-[13px]">
           <HelpLink onClick={() => openHelp("setup")}>How to set it up</HelpLink>
         </div>
